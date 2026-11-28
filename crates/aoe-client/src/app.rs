@@ -965,6 +965,22 @@ impl AoeApp {
                         return;
                     }
                 }
+                // Soldiers attack a live animal (the attack task has no class limit);
+                // villagers in the same selection hunt it.
+                if target_ent.kind.is_wildlife() && target_ent.is_alive_combat_target() {
+                    let soldiers: Vec<EntityId> =
+                        mobile.iter().copied().filter(|u| !villagers.contains(u)).collect();
+                    if !soldiers.is_empty() {
+                        self.pending_commands
+                            .push((PlayerId::PLAYER1, Command::AttackUnit { units: soldiers, target: tid }));
+                        if villagers.is_empty() {
+                            let color = Color32::from_rgb(245, 70, 60);
+                            self.target_flashes.push(TargetFlash { entity_id: tid, color, ttl: 0.45 });
+                            self.ripples.push(ClickRipple { world_pos: target_ent.pos, color, ttl: 0.45 });
+                            return;
+                        }
+                    }
+                }
                 if target_ent.kind.resource_yield().is_some()
                     && !villagers.is_empty()
                     && (target_ent.kind != UnitKind::Farm || target_ent.owner == PlayerId::PLAYER1)

@@ -3679,6 +3679,21 @@ impl World {
         }
     }
 
+    /// `object_group` of `owner`'s master `master` (-1 when unknown).
+    fn master_class(&self, owner: PlayerId, master: i16) -> i16 {
+        match self.tech.get(owner.0 as usize).and_then(|t| t.master(master)) {
+            Some(m) => m.class,
+            // No DAT: villager task masters are civilians, everything else is not.
+            None => {
+                if matches!(master, 83 | 118 | 119 | 120 | 121 | 122 | 123 | 124 | 156 | 251 | 259) {
+                    4
+                } else {
+                    -1
+                }
+            }
+        }
+    }
+
     /// `area_effect_range` / `area_effect_level` of `owner`'s master `master`.
     fn master_area(&self, owner: PlayerId, master: i16) -> (f32, u8) {
         self.tech
@@ -3732,6 +3747,13 @@ impl World {
         for id in hits {
             if self.hit_roll(owner, master) {
                 self.apply_damage(id, attacker, raw, master);
+                // `area_attack`: a victim killed by the blast loses what it held (food of
+                // an animal), whoever the attacker.
+                if let Some(i) = self.entity_index(id)
+                    && self.entities[i].hp < 1.0
+                {
+                    self.entities[i].resource_left = 0.0;
+                }
             }
         }
     }
@@ -3919,6 +3941,15 @@ impl World {
         if self.entities[t_idx].hp <= 0.0 {
             self.entities[t_idx].hp = 0.0;
             if tk.is_wildlife() {
+                // `TRIBE_Combat_Object::damage` → `produceWhenKilledBy`: a hunted animal
+                // (group 9) or predator (10) keeps its food only when a civilian (group 4,
+                // villager / hunter) kills it; any other killer leaves an empty carcass.
+                let variant = self.entities[t_idx].variant;
+                let t_class = self.stats_for(t_owner).placement(tk, variant).class;
+                let k_class = src_owner.map_or(-1, |o| self.master_class(o, src_master));
+                if matches!(t_class, 9 | 10) && k_class != 4 {
+                    self.entities[t_idx].resource_left = 0.0;
+                }
                 self.entities[t_idx].is_carcass = true;
                 self.entities[t_idx].is_skeleton_corpse = false;
                 self.entities[t_idx].death_timer = 0.0;

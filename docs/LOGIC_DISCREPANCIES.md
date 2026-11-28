@@ -853,3 +853,14 @@ Ported from `tech.cpp` (`TRIBE_Player_Tech`), `do_command_research`, `TRIBE_Acti
     - "need 30 more wood" for missing resources.
   - Locked buildings, units and researches are shown greyed with these lines.
   - This is a UI aid only: the original hides them.
+
+## Animals killed by soldiers (2026-11-28)
+
+- Soldiers can attack wildlife. In the client, right-clicking a live animal with soldiers
+  selected attacks it; villagers in the same selection hunt it.
+- `TRIBE_Combat_Object::damage` → `produceWhenKilledBy`: a hunted animal (group 9) or a
+  predator (group 10) keeps its food only when the killer is a civilian (group 4: villager or
+  hunter task masters).
+- A kill by any other unit sets the carcass food to 0, so the carcass rots away at once and
+  gives no meat.
+- `area_attack` empties every victim it kills, whoever the attacker.

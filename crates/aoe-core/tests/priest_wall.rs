@@ -165,3 +165,37 @@ fn resource_cheat_only_with_cheats() {
     }
 }
 
+
+/// Kills a fresh gazelle with `killer` and returns the carcass food right after death.
+fn carcass_food(dat: &DatFile, killer: UnitKind) -> f32 {
+    let mut w = world(dat, false);
+    let at = tc_pos(&w) + Vec2::new(0.0, 8.0);
+    let k = unit(&mut w, P1, killer, at);
+    let g = w.spawn_entity(PlayerId::GAIA, UnitKind::Gazelle, at + Vec2::new(1.0, 0.0), 0, 1.0, ((at.x + 1.0) as i32, at.y as i32));
+    let full = w.entity(g).unwrap().resource_left;
+    assert!(full > 0.0);
+    let cmd = if killer == UnitKind::Villager {
+        Command::Gather { units: vec![k], target: g }
+    } else {
+        Command::AttackUnit { units: vec![k], target: g }
+    };
+    w.step(&[(P1, cmd)]);
+    for _ in 0..20 * 60 {
+        // Hold the gazelle still.
+        let i = w.entity_index(g).unwrap();
+        if w.entities[i].is_carcass {
+            return w.entities[i].resource_left;
+        }
+        w.entities[i].pos = at + Vec2::new(1.0, 0.0);
+        w.entities[i].state = EntityState::Idle;
+        w.step(&[]);
+    }
+    panic!("{killer:?} never killed the gazelle");
+}
+
+#[test]
+fn only_villagers_get_meat_from_a_kill() {
+    let Some(dat) = dat() else { return };
+    assert!(carcass_food(&dat, UnitKind::Villager) > 0.0, "a hunter's kill keeps its food");
+    assert_eq!(carcass_food(&dat, UnitKind::Clubman), 0.0, "a soldier's kill has no food");
+}
