@@ -280,3 +280,37 @@ mod tests {
         );
     }
 }
+
+/// Stored frame of a sprite with `angle_count` facets for a world angle, as the original
+/// picks it: `RGE_Moving_Object::set_angle` (`facet = (angle - π/4)·n/2π + 0.5`) then
+/// `RGE_Sprite::get_facetindex` (DAT `mirroring_mode` is the sprite's `mirror_flag`).
+/// This view is the original's turned 90°, so the angle is turned by 90° first to get
+/// the frame that shows the same screen direction here.
+pub fn angle_to_facet_n(facing_angle: f32, angle_count: u16, mirroring_mode: i8) -> (usize, bool) {
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
+    let n = angle_count.max(1) as i32;
+    if n <= 1 {
+        return (0, false);
+    }
+    let a = (facing_angle + FRAC_PI_2).rem_euclid(TAU);
+    let mut t = (a - FRAC_PI_4) * n as f32 / TAU + 0.5;
+    if t < 0.0 {
+        t += n as f32;
+    }
+    let facet = (t as i32).rem_euclid(n);
+    let mirror = mirroring_mode as i32;
+    if mirror == 0 {
+        return (facet as usize, false);
+    }
+    if n == 2 {
+        return (0, facet != 0);
+    }
+    let q = n >> 2;
+    if facet > mirror || facet < q {
+        let half = n >> 1;
+        let i = if facet > half { half - facet + n } else { half - facet };
+        ((i - q).max(0) as usize, true)
+    } else {
+        ((facet - q) as usize, false)
+    }
+}

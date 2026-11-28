@@ -138,7 +138,7 @@ hệ thống sau cần làm lại theo mô hình gốc:
   `chance = rand()*100/0x7fff` và chỉ áp nếu `chance <= base_hit_chance`.
 - **Rust:** luôn trúng.
 
-### 2.4 [P0] Missile là object vật lý và có thể trượt
+### 2.4 [P0] Missile là object vật lý và có thể trượt — **ĐÃ SỬA (2026-11-28, xem cuối file)**
 - **Rust:** projectile bám theo target mỗi tick và **luôn** trúng khi `progress >= 1`
   (`world.rs:1987`). Tốc độ cố định 14.0 (`world.rs:1908`).
 - **Gốc:** `RGE_Combat_Object::attack` (`com_obj.cpp:195`) tạo `RGE_Missile_Object` từ master
@@ -154,7 +154,7 @@ hệ thống sau cần làm lại theo mô hình gốc:
 - **Hệ quả cho RL:** micro né mũi tên, sức mạnh tương đối của archer với unit nhanh, và đánh trúng
   nhầm đều sai hết.
 
-### 2.5 [P0] Nhịp đánh theo frame animation
+### 2.5 [P0] Nhịp đánh theo frame animation — **ĐÃ SỬA (2026-11-28, xem cuối file)**
 - **Rust:** `attack_cooldown` hết là áp sát thương ngay. Mũi tên bay ngay lập tức.
 - **Gốc:** `RGE_Action_Attack` (`act_atak.cpp`):
   - state 6: `ready_to_attack()`. Phải `turn_towards` xong (quay đủ facet), mục tiêu phải nằm trong
@@ -906,3 +906,51 @@ Ported from `tech.cpp` (`TRIBE_Player_Tech`), `do_command_research`, `TRIBE_Acti
   50704+icon_set (building `button_pict`), `btntech.shp` 50729 (tech `icon`), `itemicon.shp`
   50731 (wood 0, stone 1, food 2, gold 3, pop 4, range 6, attack 7, armor 8, progress 9).
   Names, costs and missing requirements are in the tooltips.
+
+## Missiles, fire frame, attack ground, wall facets (2026-11-28)
+
+- **Missile (`act_misl.cpp`, `misl_obj.cpp`, `com_obj.cpp:195/237`).** A projectile is now the
+  launcher's `missile_id` master:
+  - It starts at the weapon offset rotated by the launcher's angle, at height
+    `weapon_offset_z`.
+  - Its speed, `missile_type`, `targetting_type`, `missile_hit_info`, `ballistics_ratio`,
+    radius and graphic come from the DAT. For example, the catapult stone flies at 2.7 tiles/s,
+    not the old fixed 14.
+  - State 3 locks the direction at launch. It aims at the target's middle height
+    (`radius_z/2`), leads a moving target for `targetting_type` 1 (the hunter's spear), and sets
+    up the ballistic arc.
+  - Each step it moves `speed·dt`. `timer` adds up the distance flown, and the missile dies at
+    `max_range = sqrt(rx²+ry²) + weapon_range + 6`.
+  - Each step the `make_object_collision_list` box test (±3 tiles, both boxes plus the step
+    length, height window) decides the hit. `missile_hit_info` 0 hits only the target, 1 hits
+    any non-Gaia enemy, and 2 hits an enemy or else blasts.
+  - Landing (z ≤ 0) does `area_attack`. That only matters for a blast weapon.
+  - A missile whose target walked away flies past and misses.
+  - Once the launcher is gone, the missile's own master is the source (`source = this->obj`).
+  - The ground is flat (z = 0); the engine has no unit elevation yet.
+- **Fire frame (`RGE_Action_Attack` states 6→7).** When ready, the timer resets and the fight
+  sprite starts. The blow or missile comes when the sprite reaches `fire_missile_at_frame`
+  (`frame_num/2` if 0), timed from the DAT sprite (`frame_num`, `frame_duration`).
+  - Examples: Bowman 0.35 s, Stone Thrower 0.2 s, Clubman 0.7 s.
+  - A melee unit keeps its fight sprite looping and strikes the next time the loop passes that
+    frame. A missile unit restarts it for each shot.
+  - Any other action drops a blow that is still pending.
+  - Towers still fire at once.
+- **Attack ground (`TRIBE_Command_Attack_Ground`, `RGE_Combat_Object::attack(x,y,z,1)`).** This
+  is `Command::AttackGround` and `EntityState::AttackGround`.
+  - The unit walks into range (`sqrt(rx²+ry²) + range + 0.3`) and fires at the spot again and
+    again.
+  - `indirect_fire_flag` starts at 2. It drops by 1 on each walk into range, so it is 1 after the
+    first walk. At 0, the attack ends after the next shot.
+  - The UI offers the command, like `scr_game.cpp:2566`, only when every selected unit has a
+    missile and a blast radius (the Stone Thrower line). Button: btncmd frame 12. Hotkey: T.
+- **Client.**
+  - **Missile sprites.** Missiles draw the missile master's sprite. The facet comes from
+    `set_angle` + `get_facetindex` (the arrow has 72 facets, the bolt 8). They are lifted by
+    `z·16 px`, and their shadow layer stays on the ground.
+  - **Attack animation.** It now runs from the real attack start (`fight_t`), so the stone
+    leaves at the top of the arm swing.
+  - **Wall frames.** This view is the original turned 90° (screen x = x−y here, x+y there), so
+    the east-west and north-south wall frames are swapped when drawn.
+  - **Attack-move icon.** Attack-move is not in the original. Its icon is now the soldiers
+    (frame 4); frame 12 is Attack Ground.

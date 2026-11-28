@@ -28,6 +28,9 @@ pub enum Command {
     /// Delete key (`TRIBE_Command::do_command_cancel_build` → `cancel_object`): a foundation
     /// is cancelled with a partial refund, anything else just dies.
     Delete { target: EntityId },
+    /// `TRIBE_Command_Attack_Ground` → `RGE_Combat_Object::attack(x, y, 0, 1)`: keep
+    /// firing at a spot (the UI offers it to missile units with a blast radius).
+    AttackGround { units: Vec<EntityId>, target: Vec2 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

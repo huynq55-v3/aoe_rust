@@ -24,7 +24,9 @@ pub const CMD_BACK: usize = 1;
 pub const CMD_BUILD: usize = 2;
 pub const CMD_STOP: usize = 3;
 pub const CMD_CANCEL: usize = 10;
-pub const CMD_ATTACK: usize = 12;
+/// Stand ground's soldiers, used for this client's attack-move (not in the original).
+pub const CMD_ATTACK_MOVE: usize = 4;
+pub const CMD_ATTACK_GROUND: usize = 12;
 
 // `itemicon.shp` frames (`TRIBE_Panel_Object::draw_item`).
 pub const ITEM_POP: usize = 4;

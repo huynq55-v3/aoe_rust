@@ -23,6 +23,10 @@ pub enum EntityState {
     Move(Vec2),
     AttackMove(Vec2),
     AttackUnit(EntityId),
+    /// `RGE_Action_Attack` at a point (attack ground). `indirect` is
+    /// `indirect_fire_flag`: 2 when made, one less each time the unit has to walk into
+    /// range; at 0 the attack ends after the next shot.
+    AttackGround { pos: Vec2, indirect: u8, fired: bool },
     Gather {
         target: EntityId,
         kind: UnitKind,
@@ -199,6 +203,13 @@ pub struct Entity {
     /// food left in total (timer + the produced stock waiting for a farmer).
     #[serde(default)]
     pub farm_timer: f32,
+    /// `need_to_attack` of `RGE_Action_Attack` state 7: seconds until the fight sprite
+    /// reaches its fire frame.
+    #[serde(default)]
+    pub swing: Option<f32>,
+    /// Seconds since the fight sprite started (`None`: another sprite is shown).
+    #[serde(default)]
+    pub fight_t: Option<f32>,
 }
 
 impl Entity {
@@ -225,25 +236,74 @@ impl Entity {
     }
 }
 
+/// `RGE_Missile_Object` driven by `RGE_Action_Missile` (`act_misl.cpp`): the flight
+/// direction is fixed at launch, the height follows the ballistic arc, and the missile
+/// only does damage when its box touches a valid object (or lands, for a blast weapon).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Projectile {
     pub id: u32,
     pub seq: u64,
     pub owner: PlayerId,
+    /// `target_obj2` (launcher); cleared once it is gone or dying.
     pub attacker: Option<EntityId>,
     pub start: Vec2,
     pub pos: Vec2,
     pub prev_pos: Vec2,
+    /// `world_z` above the ground (the engine's ground is flat).
+    #[serde(default)]
+    pub z: f32,
+    #[serde(default)]
+    pub prev_z: f32,
+    /// Aim point at launch (`intercept`).
     pub target_pos: Vec2,
+    /// `target_obj`; cleared once it is gone or dying. `None` from the start for
+    /// attack ground.
     pub target_entity: Option<EntityId>,
     pub damage: f32,
     /// Launcher's master id: `RGE_Action_Missile` calls the launcher's `do_attack`, so the
     /// hit uses the launcher's weapons (owner's current master).
     #[serde(default = "no_master")]
     pub src_master: i16,
+    /// The missile's own master (`missile_id`); its weapons are used once the launcher
+    /// is gone.
+    #[serde(default = "no_master")]
+    pub missile_master: i16,
+    /// Missile master `speed` (tiles per second).
     pub speed: f32,
-    pub progress: f32,
-    pub arc_height: f32,
+    #[serde(default)]
+    pub missile_type: u8,
+    #[serde(default)]
+    pub hit_info: u8,
+    /// Missile master `radius_x/y` and `radius_z`.
+    #[serde(default)]
+    pub radius: f32,
+    #[serde(default)]
+    pub radius_z: f32,
+    /// `velocity_x/y/z`: unit direction for missile type 0, per-step for type 3.
+    #[serde(default)]
+    pub vel: [f32; 3],
+    #[serde(default)]
+    pub ballistic_velocity: f32,
+    #[serde(default)]
+    pub ballistic_acceleration: f32,
+    /// `timer`: distance flown; the missile dies at `max_range`.
+    #[serde(default)]
+    pub timer: f32,
+    #[serde(default)]
+    pub max_range: f32,
+    /// Flight direction (`new_angle(atan2(vy, vx))`), for the sprite facet.
+    #[serde(default)]
+    pub angle: f32,
+    /// Seconds since launch (sprite animation).
+    #[serde(default)]
+    pub age: f32,
+    /// Removed at the end of the step.
+    #[serde(default)]
+    pub dead: bool,
+    /// Missile master `standing_graphic` (-1 without a DAT).
+    #[serde(default = "no_master")]
+    pub graphic: i16,
+    /// Fallback SLP when there is no graphic.
     pub slp_id: u32,
 }
 
@@ -335,6 +395,8 @@ pub struct World {
     techs: Arc<Vec<DatTech>>,
     /// DAT terrain restriction tables (`world->terrains`), empty without a DAT.
     terrain_tables: Arc<Vec<Vec<f32>>>,
+    /// DAT sprites: `frame_num` and seconds per frame, by graphic id.
+    sprite_timing: Arc<HashMap<i16, (u16, f32)>>,
     pub players: Vec<PlayerState>, // 0 = Gaia, 1..=N = active players
     pub entities: Vec<Entity>,
     pub projectiles: Vec<Projectile>,
@@ -401,12 +463,26 @@ struct PendingDmg {
 struct PendingProj {
     owner: PlayerId,
     attacker: EntityId,
-    start: Vec2,
+    /// Attack ground (`RGE_Combat_Object::attack(x, y, z, ...)`) has no target object.
+    target_id: Option<EntityId>,
     target_pos: Vec2,
-    target_id: EntityId,
     damage: f32,
     slp_id: u32,
     src_master: i16,
+}
+
+struct MissileSpec {
+    master: i16,
+    offset: (f32, f32, f32),
+    max_range: f32,
+    speed: f32,
+    missile_type: u8,
+    targetting_type: u8,
+    hit_info: u8,
+    ballistics_ratio: f32,
+    radius: f32,
+    radius_z: f32,
+    graphic: i16,
 }
 
 fn no_master() -> i16 {
@@ -537,6 +613,9 @@ impl World {
             effects: Arc::new(effects),
             techs: Arc::new(techs),
             terrain_tables: Arc::new(dat.map_or_else(Vec::new, |d| d.terrain_restrictions.clone())),
+            sprite_timing: Arc::new(dat.map_or_else(HashMap::new, |d| {
+                d.graphics.iter().map(|(&id, g)| (id as i16, (g.frame_count.max(1), g.frame_duration))).collect()
+            })),
             players,
             entities: Vec::with_capacity(spawns.len() + 64),
             projectiles: Vec::new(),
@@ -1193,6 +1272,8 @@ impl World {
             wall_facet: 2,
             action_pos: Vec2::ZERO,
             farm_timer: 0.0,
+            swing: None,
+            fight_t: None,
         });
         self.id_to_index.insert(id, idx);
         self.add_entity_to_obstruction(idx);
@@ -1893,7 +1974,7 @@ impl World {
             }
         }
 
-        self.projectiles.retain(|pr| pr.progress < 1.0);
+        self.projectiles.retain(|pr| !pr.dead);
         self.prune_dead_and_rebuild_index();
         self.recompute_pop_and_caps();
 
@@ -1929,7 +2010,7 @@ impl World {
             ents.iter().flatten().copied().filter(|&i| self.has_unit_ai(i)).collect();
         let mut projs: Vec<Vec<usize>> = vec![Vec::new(); n];
         for (i, pr) in self.projectiles.iter().enumerate().rev() {
-            if pr.progress < 1.0 {
+            if !pr.dead {
                 projs[(pr.owner.0 as usize).min(n - 1)].push(i);
             }
         }
@@ -2153,6 +2234,33 @@ impl World {
             }
             Command::AttackMove { units, target } => {
                 self.issue_group_move(player, units, *target, true);
+            }
+            Command::AttackGround { units, target } => {
+                let (w, h) = (self.map.width as f32, self.map.height as f32);
+                let pos = Vec2::new(target.x.clamp(0.0, w - 0.001), target.y.clamp(0.0, h - 0.001));
+                let mut valid = Vec::with_capacity(units.len());
+                for &uid in units {
+                    if let Some(idx) = self.entity_index(uid)
+                        && self.entities[idx].owner == player
+                        && self.entities[idx].kind.is_mobile()
+                        && self.entities[idx].kind != UnitKind::Villager
+                        && self.entities[idx].kind != UnitKind::Priest
+                        && !self.entities[idx].is_dying()
+                    {
+                        valid.push(idx);
+                    }
+                }
+                self.assign_pathing_group(&valid);
+                for idx in valid {
+                    let range = self.stats_for(player).get(self.entities[idx].kind).range.max(0.4);
+                    let e = &mut self.entities[idx];
+                    // `first_in_stack`: a unit that can move starts with a move into range
+                    // (state 4), which takes the flag from 2 to 1.
+                    e.state = EntityState::AttackGround { pos, indirect: 1, fired: false };
+                    e.stuck_ticks = 0;
+                    e.attack_engaged = false;
+                    self.start_move_to(idx, pos, None, range);
+                }
             }
             Command::AttackUnit { units, target } => {
                 let Some(t_idx) = self.entity_index(*target) else {
@@ -2849,6 +2957,9 @@ impl World {
                 e.anim_time += dt;
             }
             e.attack_cooldown = (e.attack_cooldown - dt).max(0.0);
+            if let Some(t) = e.fight_t {
+                e.fight_t = Some(t + dt);
+            }
             e.hit_flash = (e.hit_flash - dt * 3.0).max(0.0);
             e.flee_cooldown = (e.flee_cooldown - dt).max(0.0);
         }
@@ -2857,6 +2968,62 @@ impl World {
         let mut projectiles = Vec::new();
         self.update_entity_body(idx, nearby_buf, &mut damages, &mut projectiles);
         self.flush_combat(damages, projectiles);
+    }
+
+    /// `RGE_Action_Attack` states 6 → 7: when `ready` (timer run out, target in range)
+    /// the attack timer is reset and the fight sprite starts; the blow lands or the
+    /// missile leaves when the sprite passes `fire_missile_at_frame` (its middle frame if
+    /// 0). A ranged unit shows its wait sprite between shots, so its fight sprite starts
+    /// over each time; a melee unit keeps looping it and strikes the next time the loop
+    /// passes that frame. Returns true on the step the attack happens.
+    fn attack_swing(&mut self, idx: usize, ready: bool, reload: f32, ranged: bool, master: i16) -> bool {
+        let dt = self.clock.dt;
+        if let Some(d) = self.entities[idx].swing {
+            let d = d - dt;
+            if d <= 0.0 {
+                self.entities[idx].swing = None;
+                return true;
+            }
+            self.entities[idx].swing = Some(d);
+            return false;
+        }
+        if !ready {
+            return false;
+        }
+        let (fire_t, cycle) = self.fight_timing(self.entities[idx].owner, master);
+        let e = &mut self.entities[idx];
+        e.attack_cooldown = reload;
+        let delay = match e.fight_t {
+            Some(t) if !ranged && cycle > 0.0 => {
+                let d = (fire_t - t.rem_euclid(cycle)).rem_euclid(cycle);
+                if d <= 0.0 { cycle } else { d }
+            }
+            _ => {
+                e.fight_t = Some(0.0);
+                fire_t
+            }
+        };
+        if delay <= 0.0 {
+            return true;
+        }
+        e.swing = Some(delay);
+        false
+    }
+
+    /// Seconds from the start of `master`'s fight sprite to its fire frame, and the
+    /// sprite's length (0, 0 without a DAT: the attack happens at once).
+    pub fn fight_timing(&self, owner: PlayerId, master: i16) -> (f32, f32) {
+        let Some(m) = self.tech.get(owner.0 as usize).and_then(|t| t.master(master)) else {
+            return (0.0, 0.0);
+        };
+        let Some(&(frames, dur)) = self.sprite_timing.get(&m.attack_graphic) else {
+            return (0.0, 0.0);
+        };
+        let mut f = m.combat_ext.fire_missile_at_frame;
+        if f == 0 {
+            f = (frames as f32 * 0.5) as i16;
+        }
+        (f.max(0) as f32 * dur, frames as f32 * dur)
     }
 
     fn update_entity_body(
@@ -2921,9 +3088,8 @@ impl World {
                 projectiles.push(PendingProj {
                     owner,
                     attacker: tower_id,
-                    start: pos + Vec2::new(0.0, -0.5),
                     target_pos: tpos,
-                    target_id: tid,
+                    target_id: Some(tid),
                     damage: atk,
                     slp_id: st.projectile_slp,
                     src_master,
@@ -2958,6 +3124,19 @@ impl World {
         }
 
         let state = self.entities[idx].state.clone();
+        // Any other action drops a pending blow and the fight sprite.
+        let attacking = match state {
+            EntityState::AttackMove(_) | EntityState::AttackUnit(_) | EntityState::AttackGround { .. } => {
+                self.entities[idx].attack_engaged
+            }
+            EntityState::Gather { .. } => self.entities[idx].villager_action == VillagerAction::Proceeding,
+            _ => false,
+        };
+        if !attacking {
+            let e = &mut self.entities[idx];
+            e.swing = None;
+            e.fight_t = None;
+        }
         match state {
             EntityState::Idle => {
                 // Target acquisition for idle units is unit AI (`run_unit_ai`).
@@ -3014,15 +3193,15 @@ impl World {
                         let e = &mut self.entities[idx];
                         e.facing_angle = move_angle_toward(e.facing_angle, tgt_ang, 18.0 * dt);
                         // `RGE_Action_Attack`: closer than `minimum_weapon_range` it does not fire.
-                        if e.attack_cooldown <= 0.0 && !(st.min_range > 0.0 && gap < st.min_range) {
-                            e.attack_cooldown = eff_reload;
+                        let ready = e.attack_cooldown <= 0.0 && !(st.min_range > 0.0 && gap < st.min_range);
+                        if self.attack_swing(idx, ready, eff_reload, st.is_ranged, src_master) {
+                            let e = &self.entities[idx];
                             if st.is_ranged {
                                 projectiles.push(PendingProj {
                                     owner,
                                     attacker: e.id,
-                                    start: pos,
                                     target_pos: tpos,
-                                    target_id: enemy_id,
+                                    target_id: Some(enemy_id),
                                     damage: eff_atk,
                                     slp_id: st.projectile_slp,
                                     src_master,
@@ -3061,6 +3240,71 @@ impl World {
                             self.entities[idx].state = EntityState::Idle;
                             self.entities[idx].idle_ai_ms = 1500;
                         }
+                    }
+                }
+            }
+            EntityState::AttackGround { pos: gpos, indirect, fired } => {
+                let st = self.stats_for(owner).get(kind).clone();
+                let (eff_range, eff_reload, eff_atk) = self.effective_combat_params(owner, kind, &st);
+                let range = eff_range.max(0.4);
+                let pos = self.entities[idx].pos;
+                let dist = pos.distance(gpos);
+                // `ready_to_attack` for a point: `distance_to_position` against
+                // `sqrt(rx² + ry²) + range + 0.3`.
+                let reach = st.radius * std::f32::consts::SQRT_2 + range + 0.3;
+                if !self.entities[idx].attack_engaged {
+                    // State 4: the move into range.
+                    if dist > reach {
+                        match self.step_move_to(idx, gpos, None, range) {
+                            MoveOutcome::InProgress => return,
+                            MoveOutcome::Arrived | MoveOutcome::Failed => {}
+                        }
+                    }
+                    if self.entities[idx].pos.distance(gpos) > reach {
+                        // The move failed (state 13).
+                        self.stop_moving(idx);
+                        let e = &mut self.entities[idx];
+                        e.state = EntityState::Idle;
+                        e.idle_ai_ms = 1500;
+                        return;
+                    }
+                } else if dist > reach {
+                    // Out of range again (`set_state(4)`): walk, one step closer to ending.
+                    let indirect = indirect.saturating_sub(1);
+                    self.entities[idx].attack_engaged = false;
+                    self.entities[idx].state = EntityState::AttackGround { pos: gpos, indirect, fired };
+                    self.start_move_to(idx, gpos, None, range);
+                    return;
+                }
+                let pos = self.entities[idx].pos;
+                let dist = pos.distance(gpos);
+                self.stop_moving(idx);
+                self.entities[idx].attack_engaged = true;
+                let tgt_ang = angle_between(pos, gpos);
+                let e = &mut self.entities[idx];
+                e.facing_angle = move_angle_toward(e.facing_angle, tgt_ang, 18.0 * dt);
+                // Closer than `minimum_weapon_range` it waits without firing.
+                let ready = e.attack_cooldown <= 0.0 && dist >= st.min_range;
+                if ready && e.swing.is_none() && fired && indirect == 0 {
+                    // State 7 → 2: the attack is over.
+                    e.state = EntityState::Idle;
+                    e.attack_engaged = false;
+                    e.idle_ai_ms = 1500;
+                    return;
+                }
+                if self.attack_swing(idx, ready, eff_reload, st.is_ranged, src_master) {
+                    let e = &mut self.entities[idx];
+                    e.state = EntityState::AttackGround { pos: gpos, indirect, fired: true };
+                    if st.is_ranged {
+                        projectiles.push(PendingProj {
+                            owner,
+                            attacker: e.id,
+                            target_pos: gpos,
+                            target_id: None,
+                            damage: eff_atk,
+                            slp_id: st.projectile_slp,
+                            src_master,
+                        });
                     }
                 }
             }
@@ -3109,15 +3353,15 @@ impl World {
                     let e = &mut self.entities[idx];
                     e.facing_angle = move_angle_toward(e.facing_angle, tgt_ang, 18.0 * dt);
                     // `RGE_Action_Attack`: closer than `minimum_weapon_range` it does not fire.
-                    if e.attack_cooldown <= 0.0 && !(st.min_range > 0.0 && gap < st.min_range) {
-                        e.attack_cooldown = eff_reload;
+                    let ready = e.attack_cooldown <= 0.0 && !(st.min_range > 0.0 && gap < st.min_range);
+                    if self.attack_swing(idx, ready, eff_reload, st.is_ranged, src_master) {
+                        let e = &self.entities[idx];
                         if st.is_ranged {
                             projectiles.push(PendingProj {
                                 owner,
                                 attacker: e.id,
-                                start: pos,
                                 target_pos: tpos,
-                                target_id,
+                                target_id: Some(target_id),
                                 damage: eff_atk,
                                 slp_id: st.projectile_slp,
                                 src_master,
@@ -3246,14 +3490,14 @@ impl World {
                                 e.facing_angle =
                                     move_angle_toward(e.facing_angle, tgt_ang, 18.0 * dt);
                                 e.villager_action = VillagerAction::Proceeding;
-                                if e.attack_cooldown <= 0.0 {
-                                    e.attack_cooldown = hunt_reload;
+                                let ready = e.attack_cooldown <= 0.0;
+                                let hunter = VillagerRole::Hunter.dat_id();
+                                if self.attack_swing(idx, ready, hunt_reload, true, hunter) {
                                     projectiles.push(PendingProj {
                                         owner,
                                         attacker: my_id,
-                                        start: pos,
                                         target_pos: t_pos,
-                                        target_id: target,
+                                        target_id: Some(target),
                                         damage: 4.5,
                                         slp_id: 243,
                                         src_master: VillagerRole::Hunter.dat_id(),
@@ -3840,30 +4084,171 @@ impl World {
             }
         }
         for p in projectiles {
-            let pid = self.next_proj_id;
-            self.next_proj_id += 1;
-            let seq = self.alloc_seq();
-            let dist = p.start.distance(p.target_pos).max(0.5);
-            // New objects go to the head of the owner's list (`RGE_Object_List::add_node`),
-            // so they are not updated until the next step.
-            self.projectiles.push(Projectile {
-                id: pid,
-                seq,
-                owner: p.owner,
-                attacker: Some(p.attacker),
-                start: p.start,
-                pos: p.start,
-                prev_pos: p.start,
-                target_pos: p.target_pos,
-                target_entity: Some(p.target_id),
-                damage: p.damage,
-                src_master: p.src_master,
-                speed: 14.0,
-                progress: 0.0,
-                arc_height: (dist * 0.12).clamp(0.15, 1.1),
-                slp_id: p.slp_id,
-            });
+            self.launch_missile(p);
         }
+    }
+
+    /// Launcher and missile master data for `RGE_Combat_Object::attack`: the missile
+    /// master, weapon offset, `max_range` and the missile's flight parameters.
+    fn missile_spec(&self, owner: PlayerId, launcher: i16, kind: UnitKind) -> MissileSpec {
+        let tech = self.tech.get(owner.0 as usize);
+        let l = tech.and_then(|t| t.master(launcher)).filter(|m| m.unit_type >= 50);
+        let m = l.and_then(|l| tech.and_then(|t| t.master(l.combat_ext.missile_id)));
+        if let (Some(l), Some(m)) = (l, m) {
+            let me = m.missile_ext.clone().unwrap_or_default();
+            let (rx, ry) = l.collision_size;
+            return MissileSpec {
+                master: m.id,
+                offset: l.combat_ext.weapon_offset,
+                // `sqrt(rx² + ry²) + weapon_range - (-6)`.
+                max_range: (rx * rx + ry * ry).sqrt() + l.max_range + 6.0,
+                speed: m.speed,
+                missile_type: me.missile_type,
+                targetting_type: me.targetting_type,
+                hit_info: me.missile_hit_info,
+                ballistics_ratio: me.ballistics_ratio,
+                radius: m.collision_size.0,
+                radius_z: m.static_ext.radius_z,
+                graphic: m.standing_graphic,
+            };
+        }
+        // No DAT: the shipped arrow (9) / catapult stone (34) / spear (100) values.
+        let st = self.stats_for(owner).get(kind);
+        let (speed, ratio, radius, offset, master, targetting) = match kind {
+            UnitKind::StoneThrower => {
+                (2.7, 0.5, 0.01, (0.0, 0.16, 3.19), 34, 0)
+            }
+            UnitKind::WatchTower => (8.0, 0.05, 0.1, (0.0, 0.0, 3.0), 9, 0),
+            UnitKind::Villager => (6.0, 0.1, 0.1, (0.0, 0.5, 2.0), 100, 1),
+            _ => (8.0, 0.05, 0.1, (0.0, 0.5, 1.5), 9, 0),
+        };
+        MissileSpec {
+            master,
+            offset,
+            max_range: st.radius * std::f32::consts::SQRT_2 + st.range + 6.0,
+            speed,
+            missile_type: 0,
+            targetting_type: targetting,
+            hit_info: 0,
+            ballistics_ratio: ratio,
+            radius,
+            radius_z: 0.0,
+            graphic: -1,
+        }
+    }
+
+    /// `radius_z` of an object's master (its height for missile collisions).
+    fn object_height(&self, e: &Entity) -> f32 {
+        self.tech
+            .get(e.owner.0 as usize)
+            .and_then(|t| t.master(Self::master_id(e)))
+            .map_or(if e.kind.is_building() { 2.0 } else { 1.5 }, |m| m.static_ext.radius_z)
+    }
+
+    /// `RGE_Combat_Object::attack` → `make_new_obj(missile_id)` at the rotated weapon
+    /// offset, then `RGE_Action_Missile::set_state(3)`: aim (with lead for targetting
+    /// type 1), lock the direction and set up the ballistic arc. New objects go to the
+    /// head of the owner's list (`RGE_Object_List::add_node`), so the missile is not
+    /// updated until the next step.
+    fn launch_missile(&mut self, p: PendingProj) {
+        let Some(a_idx) = self.entity_index(p.attacker) else {
+            return;
+        };
+        let (a_pos, a_angle, a_kind) = {
+            let a = &self.entities[a_idx];
+            (a.pos, a.facing_angle, a.kind)
+        };
+        let spec = self.missile_spec(p.owner, p.src_master, a_kind);
+        let (c, s) = (a_angle.cos(), a_angle.sin());
+        let (ox, oy, oz) = spec.offset;
+        let (w, h) = (self.map.width as f32, self.map.height as f32);
+        let start = Vec2::new(
+            (a_pos.x + c * oy - s * ox).clamp(0.0, w - 0.001),
+            (a_pos.y + s * oy + c * ox).clamp(0.0, h - 0.001),
+        );
+        let z0 = oz;
+        // `intercept`: a target object is aimed at its middle height.
+        let target = p.target_id.and_then(|t| self.entity_index(t));
+        let (tx, ty, tz) = match target {
+            Some(ti) => {
+                let t = &self.entities[ti];
+                (t.pos.x, t.pos.y, self.object_height(t) * 0.5)
+            }
+            None => (p.target_pos.x, p.target_pos.y, 0.0),
+        };
+        let (mut dx, mut dy, dz) = (tx - start.x, ty - start.y, tz - z0);
+        let mut d = (dx * dx + dy * dy + dz * dz).sqrt();
+        if spec.targetting_type == 1
+            && let Some(ti) = target
+        {
+            let t = &self.entities[ti];
+            let dt = self.clock.dt.max(1e-6);
+            let mut tspeed = t.pos.distance(t.prev_pos) / dt;
+            if tspeed > 0.0 {
+                // Stone throwers lead a fast target as if it moved at 1 tile/s.
+                if matches!(p.src_master, 35 | 36 | 280) && tspeed > 1.0 {
+                    tspeed = 1.0;
+                }
+                let tvx = t.facing_angle.cos() * tspeed;
+                let tvy = t.facing_angle.sin() * tspeed;
+                let closing = d - ((dx + tvx).powi(2) + (dy + tvy).powi(2) + dz * dz).sqrt() + spec.speed;
+                if closing > spec.speed * 0.5 {
+                    let adj = d / closing;
+                    dx += tvx * adj;
+                    dy += tvy * adj;
+                    d = (dx * dx + dy * dy + dz * dz).sqrt();
+                }
+            }
+        }
+        let d_safe = if d > 0.0 { d } else { 1e-6 };
+        let vel = match spec.missile_type {
+            0 => [dx / d_safe, dy / d_safe, dz / d_safe],
+            3 => [dx, dy, dz],
+            _ => [0.0; 3],
+        };
+        let angle = if matches!(spec.missile_type, 0 | 3) { vel[1].atan2(vel[0]) } else { a_angle };
+        let (bv, ba) = if spec.ballistics_ratio > 0.0 {
+            let time = if spec.speed > 0.0 { d / spec.speed } else { 0.0 } * 0.5;
+            let acc = -(d * spec.ballistics_ratio);
+            let ba = if time > 0.0 { (acc + acc) / (time * time) } else { 0.0 };
+            (-(time * ba), ba)
+        } else {
+            (0.0, 0.0)
+        };
+        let pid = self.next_proj_id;
+        self.next_proj_id += 1;
+        let seq = self.alloc_seq();
+        self.projectiles.push(Projectile {
+            id: pid,
+            seq,
+            owner: p.owner,
+            attacker: Some(p.attacker),
+            start,
+            pos: start,
+            prev_pos: start,
+            z: z0,
+            prev_z: z0,
+            target_pos: Vec2::new(tx, ty),
+            target_entity: p.target_id,
+            damage: p.damage,
+            src_master: p.src_master,
+            missile_master: spec.master,
+            speed: spec.speed,
+            missile_type: spec.missile_type,
+            hit_info: spec.hit_info,
+            radius: spec.radius,
+            radius_z: spec.radius_z,
+            vel,
+            ballistic_velocity: bv,
+            ballistic_acceleration: ba,
+            timer: 0.0,
+            max_range: spec.max_range,
+            angle,
+            age: 0.0,
+            dead: false,
+            graphic: spec.graphic,
+            slp_id: p.slp_id,
+        });
     }
 
     fn effective_combat_params(
@@ -3919,35 +4304,164 @@ impl World {
         best.map(|(id, _)| id)
     }
 
-    /// One missile's update within its owner's pass. Hits apply immediately.
+    /// `RGE_Action_Missile::update` (state 4) for one missile within its owner's pass.
+    /// Hits apply immediately.
     fn update_projectile(&mut self, i: usize) {
         let dt = self.clock.dt;
-        let pr = &mut self.projectiles[i];
-        if pr.progress >= 1.0 {
+        if self.projectiles[i].dead {
             return;
         }
+        // Gone or dying targets / launchers are dropped.
+        let alive = |w: &World, id: Option<EntityId>| {
+            id.filter(|&t| w.entity(t).is_some_and(|e| !e.is_dying() && !e.is_carcass && e.hp > 0.0))
+        };
+        let tgt = alive(self, self.projectiles[i].target_entity);
+        let launcher = alive(self, self.projectiles[i].attacker);
+        let (w, h) = (self.map.width as f32, self.map.height as f32);
+        let pr = &mut self.projectiles[i];
+        pr.target_entity = tgt;
+        pr.attacker = launcher;
         pr.prev_pos = pr.pos;
-        if let Some(tid) = pr.target_entity
-            && let Some(&idx) = self.id_to_index.get(&tid)
-            && self.entities[idx].is_alive_combat_target()
-        {
-            pr.target_pos = self.entities[idx].pos;
-        }
-        let total_dist = pr.start.distance(pr.target_pos).max(0.25);
-        pr.progress += (pr.speed * dt) / total_dist;
-        let p = pr.progress.clamp(0.0, 1.0);
-        pr.pos = pr.start.lerp(pr.target_pos, p);
-        if pr.progress >= 1.0
-            && let Some(id) = pr.target_entity
-        {
-            let (attacker, dmg, src, owner, at) = (pr.attacker, pr.damage, pr.src_master, pr.owner, pr.pos);
-            // `RGE_Combat_Object::do_attack` (`com_obj.cpp:274`): a launcher with a blast
-            // radius (stone thrower) only does `area_attack` at the impact point.
-            if self.master_area(owner, src).0 > 0.0 {
-                self.area_attack(owner, attacker, src, dmg, at, None);
-            } else if self.hit_roll(owner, src) {
-                self.apply_damage(id, attacker, dmg, src);
+        pr.prev_z = pr.z;
+        pr.age += dt;
+        let s = pr.speed * dt;
+        // `set_state(1)`: the missile is done (it still finishes this update).
+        let mut done = false;
+        let (mut vx, mut vy, mut vz) = (0.0, 0.0, 0.0);
+        if pr.missile_type == 0 {
+            pr.timer += s;
+            vx = pr.vel[0] * s;
+            vy = pr.vel[1] * s;
+            vz = pr.vel[2] * s;
+            if pr.timer >= pr.max_range {
+                done = true;
             }
+        } else if pr.missile_type == 3 {
+            (vx, vy, vz) = (pr.vel[0], pr.vel[1], pr.vel[2]);
+        }
+        if pr.ballistic_acceleration != 0.0 || pr.ballistic_velocity != 0.0 {
+            let change = pr.ballistic_acceleration * dt;
+            let avg = pr.ballistic_velocity + change * 0.5;
+            pr.ballistic_velocity += change;
+            vz += avg * dt;
+        }
+        // `RGE_Missile_Object::missile_move`: off the map it dies; `teleport` clamps and
+        // keeps a flying object at least at ground height.
+        let (nx, ny, nz) = (pr.pos.x + vx, pr.pos.y + vy, pr.z + vz);
+        let mut removed = nx < 0.0 || nx >= w || ny < 0.0 || ny >= h;
+        pr.pos = Vec2::new(nx.clamp(0.0, w - 0.001), ny.clamp(0.0, h - 0.001));
+        let hit_ground = nz <= 0.0;
+        pr.z = nz.max(0.0);
+        let (at, hit_info, mtype, owner) = (pr.pos, pr.hit_info, pr.missile_type, pr.owner);
+        // `source`: the launcher, or the missile itself once the launcher is gone.
+        let (src, src_attacker) = match launcher {
+            Some(l) => (pr.src_master, Some(l)),
+            None => (pr.missile_master, None),
+        };
+        let dmg = pr.damage;
+        match mtype {
+            0..=2 => {
+                for victim in self.missile_collisions(i, s) {
+                    let v_owner = self.entities[victim].owner;
+                    let v_id = self.entities[victim].id;
+                    match hit_info {
+                        0 => {
+                            if Some(v_id) != tgt {
+                                continue;
+                            }
+                            self.missile_do_attack(owner, src_attacker, src, dmg, v_id, at);
+                        }
+                        1 => {
+                            if v_owner == owner || v_owner.is_gaia() {
+                                continue;
+                            }
+                            self.missile_do_attack(owner, src_attacker, src, dmg, v_id, at);
+                        }
+                        _ => {
+                            if launcher == Some(v_id) {
+                                continue;
+                            }
+                            if v_owner != owner && !v_owner.is_gaia() {
+                                self.missile_do_attack(owner, src_attacker, src, dmg, v_id, at);
+                            } else {
+                                self.area_attack(owner, src_attacker, src, dmg, at, None);
+                            }
+                        }
+                    }
+                    done = true;
+                }
+            }
+            _ => {
+                if let Some(t) = tgt {
+                    self.missile_do_attack(owner, src_attacker, src, dmg, t, at);
+                }
+                done = true;
+            }
+        }
+        if hit_ground && !done {
+            self.area_attack(owner, src_attacker, src, dmg, at, None);
+            done = true;
+        }
+        if done {
+            removed = true;
+        }
+        self.projectiles[i].dead = removed;
+    }
+
+    /// `RGE_Missile_Object::make_object_collision_list`: objects on the tiles within 3 of
+    /// the missile whose box, grown by the missile's box and the step length, contains
+    /// the missile, and whose height range overlaps it. Tile order (row, then column).
+    fn missile_collisions(&mut self, i: usize, delta: f32) -> Vec<usize> {
+        let pr = &self.projectiles[i];
+        let (r, rz, pos, z) = (pr.radius, pr.radius_z, pr.pos, pr.z);
+        if r <= 0.0 {
+            return Vec::new();
+        }
+        let (mw, mh) = (self.map.width as i32 - 1, self.map.height as i32 - 1);
+        let (x0, y0) = (((pos.x - 3.0) as i32).max(0), ((pos.y - 3.0) as i32).max(0));
+        let (x1, y1) = (((pos.x + 3.0) as i32).min(mw), ((pos.y + 3.0) as i32).min(mh));
+        let mut buf = Vec::new();
+        self.spatial.query_radius(pos, 5.0, &mut buf);
+        let mut out: Vec<(i32, i32, u64, usize)> = Vec::new();
+        for &oi in &buf {
+            let o = &self.entities[oi];
+            let (tx, ty) = (o.pos.x as i32, o.pos.y as i32);
+            if tx < x0 || tx > x1 || ty < y0 || ty > y1 || o.is_dying() {
+                continue;
+            }
+            let orad = self.stats.get(o.kind).radius;
+            if orad <= 0.0 {
+                continue;
+            }
+            let dz = -z;
+            if dz < -(self.object_height(o) + 0.1) || dz > rz + 0.1 {
+                continue;
+            }
+            let dx = (o.pos.x - pos.x).abs() - (orad + r + delta);
+            let dy = (o.pos.y - pos.y).abs() - (orad + r + delta);
+            if dx <= 0.0 && dy <= 0.0 {
+                out.push((ty, tx, u64::MAX - o.seq, oi));
+            }
+        }
+        out.sort_unstable();
+        out.into_iter().map(|t| t.3).collect()
+    }
+
+    /// `source->do_attack(target, source, missile x, y, z)`: a blast weapon only does
+    /// `area_attack` at the missile, anything else rolls `base_hit_chance` and damages.
+    fn missile_do_attack(
+        &mut self,
+        owner: PlayerId,
+        attacker: Option<EntityId>,
+        src: i16,
+        dmg: f32,
+        target: EntityId,
+        at: Vec2,
+    ) {
+        if self.master_area(owner, src).0 > 0.0 {
+            self.area_attack(owner, attacker, src, dmg, at, None);
+        } else if self.hit_roll(owner, src) {
+            self.apply_damage(target, attacker, dmg, src);
         }
     }
 
@@ -4271,7 +4785,7 @@ impl World {
                 matches!(e.gather_phase, GatherPhase::Turning | GatherPhase::Working)
             }
             EntityState::Build(_) => e.build_working,
-            EntityState::AttackUnit(_) => e.attack_engaged,
+            EntityState::AttackUnit(_) | EntityState::AttackGround { .. } => e.attack_engaged,
             _ => false,
         };
         if actively_working {

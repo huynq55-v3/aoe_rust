@@ -127,7 +127,7 @@ fn new_missiles_are_not_updated_in_the_step_that_created_them() {
         let before: Vec<u32> = w.projectiles.iter().map(|p| p.id).collect();
         w.step(&[]);
         if let Some(new) = w.projectiles.iter().find(|p| !before.contains(&p.id)) {
-            assert_eq!(new.progress, 0.0);
+            assert_eq!(new.timer, 0.0);
             assert_eq!(new.pos, new.start);
             return;
         }

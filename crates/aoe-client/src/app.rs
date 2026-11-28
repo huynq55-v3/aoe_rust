@@ -1,7 +1,7 @@
 use crate::atlas::{AtlasKey, AtlasRegion, SpriteAtlas};
 use crate::icons;
 use crate::iso::{
-    Camera, angle_to_slp_facet_hysteresis, diamond_edge_pan_dir, lerp_angle,
+    Camera, ELEV_PX, angle_to_facet_n, angle_to_slp_facet_hysteresis, diamond_edge_pan_dir, lerp_angle,
     screen_to_world_elev, visible_tile_bounds, world_to_iso, world_to_screen_elev,
 };
 use crate::renderer::{BatchDraw, SpriteBatchCallback, SpriteInstance, WgpuSpriteRenderer};
@@ -9,7 +9,7 @@ use aoe_assets::AoeAssets;
 use aoe_core::{
     CivChoice, CivId, Command, Entity, EntityId, EntityState, FogState, GameConfig, MapSize,
     MapType, PlayerId, RevealMode, ScriptedAi, TileMap, TrainJobKind, UnitKind,
-    VillagerAction, World,
+    VillagerAction, VillagerRole, World,
 };
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2 as EguiVec2};
 use glam::Vec2;
@@ -53,6 +53,8 @@ struct TargetFlash {
 #[derive(Debug, Clone, Copy)]
 enum AnimPlayback {
     Loop,
+    /// Looping, from the sprite's start this many seconds ago (fight sprites).
+    At(f32),
     HoldLast(f32),
     Progress(f32),
 }
@@ -73,6 +75,8 @@ pub struct AoeApp {
     /// Wall placement: tile where the drag started.
     wall_drag_start: Option<(i32, i32)>,
     attack_move_mode: bool,
+    /// `TRIBE_GAME_MODE_COMMAND_ATTACK_GROUND`: the next left click picks the spot.
+    attack_ground_mode: bool,
     drag_start: Option<Pos2>,
     suppress_next_primary_click: bool,
     last_click_time: f64,
@@ -152,6 +156,7 @@ impl AoeApp {
             build_menu_open: false,
             wall_drag_start: None,
             attack_move_mode: false,
+            attack_ground_mode: false,
             drag_start: None,
             suppress_next_primary_click: false,
             last_click_time: 0.0,
@@ -193,6 +198,7 @@ impl AoeApp {
         }
         self.build_mode = None;
         self.attack_move_mode = false;
+        self.attack_ground_mode = false;
         self.drag_start = None;
         self.suppress_next_primary_click = false;
         self.pending_commands.clear();
@@ -248,6 +254,20 @@ impl AoeApp {
             .collect()
     }
 
+    /// `scr_game.cpp:2566`: Attack Ground is offered only when every selected unit has a
+    /// missile and a blast radius (stone throwers); returns them, or nothing.
+    fn selected_attack_ground_units(&self) -> Vec<EntityId> {
+        let units = self.selected_own_mobile();
+        let ok = !units.is_empty()
+            && units.iter().all(|&id| {
+                self.world.entity(id).is_some_and(|e| match self.world.master_of(e.owner, e.kind) {
+                    Some(m) => m.combat_ext.missile_id != -1 && m.combat_ext.area_effect_range != 0.0,
+                    None => e.kind == UnitKind::StoneThrower,
+                })
+            });
+        if ok { units } else { Vec::new() }
+    }
+
     /// Delete key: every selected own object is deleted (a foundation is cancelled with a
     /// refund by the engine).
     fn delete_selected(&mut self) {
@@ -296,6 +316,7 @@ impl AoeApp {
             s_pressed,
             a_pressed,
             space_pressed,
+            t_pressed,
         ) = ctx.input(|i| {
             (
                 i.key_down(egui::Key::ArrowUp),
@@ -311,6 +332,7 @@ impl AoeApp {
                 i.key_pressed(egui::Key::S),
                 i.key_pressed(egui::Key::A),
                 i.key_pressed(egui::Key::Space),
+                i.key_pressed(egui::Key::T),
             )
         });
 
@@ -349,6 +371,7 @@ impl AoeApp {
                 self.build_menu_open = false;
             }
             self.attack_move_mode = false;
+            self.attack_ground_mode = false;
             self.drag_start = None;
         }
         if self.selected_own_villagers().is_empty() {
@@ -399,6 +422,11 @@ impl AoeApp {
             let units = self.selected_own_all();
             self.pending_commands
                 .push((PlayerId::PLAYER1, Command::Stop { units }));
+        }
+        if t_pressed && !in_build_menu && !self.selected_attack_ground_units().is_empty() {
+            self.attack_ground_mode = true;
+            self.attack_move_mode = false;
+            self.build_mode = None;
         }
         if a_pressed && !in_build_menu && !self.selected_own_mobile().is_empty() {
             self.attack_move_mode = true;
@@ -499,6 +527,7 @@ impl AoeApp {
             Ok(()) => {
                 self.build_mode = Some(kind);
                 self.attack_move_mode = false;
+                self.attack_ground_mode = false;
             }
             Err(reason) => {
                 let r = self.world.build_reasons(PlayerId::PLAYER1, kind);
@@ -714,7 +743,7 @@ impl AoeApp {
         if response.hovered()
             && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary))
             && let Some(sp) = pointer_pos
-            && (self.build_mode.is_some() || self.attack_move_mode)
+            && (self.build_mode.is_some() || self.attack_move_mode || self.attack_ground_mode)
         {
             let wp = screen_to_world_elev(sp, &self.camera, viewport, &self.world.map);
             self.suppress_next_primary_click = true;
@@ -760,6 +789,22 @@ impl AoeApp {
                 return;
             }
 
+            if self.attack_ground_mode {
+                let units = self.selected_attack_ground_units();
+                if !units.is_empty() {
+                    self.pending_commands.push((
+                        PlayerId::PLAYER1,
+                        Command::AttackGround { units, target: wp },
+                    ));
+                    self.ripples.push(ClickRipple {
+                        world_pos: wp,
+                        color: Color32::from_rgb(255, 150, 40),
+                        ttl: 0.5,
+                    });
+                }
+                self.attack_ground_mode = false;
+                return;
+            }
             if self.attack_move_mode {
                 let units = self.selected_own_mobile();
                 if !units.is_empty() {
@@ -774,6 +819,7 @@ impl AoeApp {
                     });
                 }
                 self.attack_move_mode = false;
+                self.attack_ground_mode = false;
                 return;
             }
         }
@@ -833,6 +879,7 @@ impl AoeApp {
             && response.drag_started_by(egui::PointerButton::Primary)
             && self.build_mode.is_none()
             && !self.attack_move_mode
+            && !self.attack_ground_mode
         {
             self.drag_start = pointer_pos;
         }
@@ -883,9 +930,10 @@ impl AoeApp {
         if response.hovered()
             && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary))
         {
-            if self.build_mode.is_some() || self.attack_move_mode {
+            if self.build_mode.is_some() || self.attack_move_mode || self.attack_ground_mode {
                 self.build_mode = None;
                 self.attack_move_mode = false;
+                self.attack_ground_mode = false;
                 return;
             }
             let Some(sp) = pointer_pos else {
@@ -1131,8 +1179,15 @@ impl AoeApp {
                 let fc = (layer.frame_count as usize).max(1);
                 let prev_oct = self.visual_octants.get(&e.id).copied();
                 let (angle_idx, flip_x, oct) = if e.kind.is_wall() && e.is_completed() {
-                    // `TRIBE_Building_Object::connect` picks the wall's facet.
-                    ((e.wall_facet as usize).min(layer.angle_count.max(1) as usize - 1), false, 0)
+                    // `TRIBE_Building_Object::connect` picks the wall's facet. This view is
+                    // the original's turned 90° (screen x = x - y here, x + y there), so an
+                    // east-west wall shows the original's north-south frame and back.
+                    let f = match e.wall_facet {
+                        0 => 1,
+                        1 => 0,
+                        f => f as usize,
+                    };
+                    (f.min(layer.angle_count.max(1) as usize - 1), false, 0)
                 } else {
                     angle_to_slp_facet_hysteresis(
                         render_facing,
@@ -1148,6 +1203,7 @@ impl AoeApp {
                     AnimPlayback::Loop => {
                         ((render_anim_time / layer.frame_duration.max(0.05)) as usize) % fc
                     }
+                    AnimPlayback::At(t) => ((t / layer.frame_duration.max(0.05)) as usize) % fc,
                     AnimPlayback::HoldLast(elapsed) => {
                         let f = (elapsed / layer.frame_duration.max(0.06)) as usize;
                         f.min(fc.saturating_sub(1))
@@ -1269,6 +1325,15 @@ impl AoeApp {
                     }
                 }
                 VillagerAction::Walking => vg.walking,
+                // The hunter's fight sprite runs from the throw it started (`fight_t`);
+                // between throws it shows the wait (standing) sprite.
+                VillagerAction::Proceeding if e.villager_role == VillagerRole::Hunter => {
+                    let cycle = self.world.fight_timing(e.owner, VillagerRole::Hunter.dat_id()).1;
+                    return match e.fight_t {
+                        Some(t) if t < cycle || cycle <= 0.0 => (vg.proceeding, AnimPlayback::At(t)),
+                        _ => (vg.standing, AnimPlayback::Loop),
+                    };
+                }
                 VillagerAction::Proceeding => vg.proceeding,
                 VillagerAction::Working => vg.working,
                 VillagerAction::Carrying => vg.carrying,
@@ -1286,13 +1351,21 @@ impl AoeApp {
 
         let st = self.world.stats_for(e.owner).get(e.kind);
         let moving = e.vel.length_squared() > 0.04 || e.pos.distance_squared(e.prev_pos) > 1e-5;
-        let attacking = e.attack_cooldown > (st.reload_time - 0.55).max(0.0);
+        // `RGE_Action_Attack`: the fight sprite starts with each attack (`fight_t`); a
+        // missile unit shows it once and then its wait sprite, a melee unit keeps
+        // looping it while it fights.
+        if let Some(t) = e.fight_t
+            && st.attack_graphic >= 0
+        {
+            let cycle = self.world.fight_timing(e.owner, e.kind.dat_id()).1;
+            if !st.is_ranged || t < cycle || cycle <= 0.0 {
+                return (st.attack_graphic, AnimPlayback::At(t));
+            }
+        }
         let running = st.running_graphic >= 0
             && ((e.kind == UnitKind::Gazelle && e.flee_cooldown > 0.0)
                 || (e.kind == UnitKind::Lion && e.wildlife_aggro.is_some()));
-        if attacking && st.attack_graphic >= 0 {
-            (st.attack_graphic, AnimPlayback::Loop)
-        } else if moving && running {
+        if moving && running {
             (st.running_graphic, AnimPlayback::Loop)
         } else if moving && st.walking_graphic >= 0 {
             (st.walking_graphic, AnimPlayback::Loop)
@@ -1537,9 +1610,11 @@ impl AoeApp {
             }
         }
 
-        // 4. Emit projectile sprites with parabolic arc
+        // 4. Missiles: the missile master's sprite, facet by flight direction, drawn at
+        // its height (`world_z`, 16 px per unit like the original's half tile height).
         for pr in &self.world.projectiles {
             let pos = pr.prev_pos.lerp(pr.pos, alpha);
+            let z = pr.prev_z + (pr.z - pr.prev_z) * alpha;
             let fog = if self.reveal_map {
                 FogState::Visible
             } else {
@@ -1552,15 +1627,50 @@ impl AoeApp {
             }
             let elev = self.world.map.elevation_at_world(pos);
             let scr = world_to_screen_elev(pos, elev, &self.camera, viewport);
-            let p = pr.progress.clamp(0.0, 1.0);
-            let arc_px = 4.0 * pr.arc_height * 36.0 * p * (1.0 - p) * self.camera.zoom;
+            let lift = z * ELEV_PX * self.camera.zoom;
+            let mut drawn = false;
+            if let Some(assets) = &self.assets
+                && pr.graphic >= 0
+            {
+                // Delta layers ("... shad") are the shadow, drawn on the ground first.
+                let mut layers = assets.resolve_graphic(pr.graphic);
+                layers.reverse();
+                for layer in layers {
+                    let lift = if layer.graphic_id as i16 == pr.graphic { lift } else { 0.0 };
+                    let fc = (layer.frame_count as usize).max(1);
+                    let (facet, flip_x) =
+                        angle_to_facet_n(pr.angle, layer.angle_count, layer.mirroring_mode);
+                    let slp_frames = self.atlas.slp_frame_count(Some(assets), layer.slp_id);
+                    let f_in = ((pr.age / layer.frame_duration.max(0.05)) as usize) % fc;
+                    let mut frame = facet * fc + f_in;
+                    if frame >= slp_frames {
+                        frame %= slp_frames.max(1);
+                    }
+                    let key = AtlasKey { slp_id: layer.slp_id, frame: frame as u16, player_color: 0, flip_x };
+                    if let Some(reg) = self.atlas.get_or_load(key, Some(assets), None, None) {
+                        let (w, h) = (reg.width as f32 * self.camera.zoom, reg.height as f32 * self.camera.zoom);
+                        let (ax, ay) = (reg.hotspot_x as f32 * self.camera.zoom, reg.hotspot_y as f32 * self.camera.zoom);
+                        push_sprite(
+                            &mut instances,
+                            &mut batches,
+                            reg,
+                            [
+                                (scr.x - viewport.min.x) - ax + layer.offset_x as f32 * self.camera.zoom,
+                                (scr.y - viewport.min.y) - ay - lift + layer.offset_y as f32 * self.camera.zoom,
+                                w,
+                                h,
+                            ],
+                            [1.0, 1.0, 1.0, 1.0],
+                        );
+                        drawn = true;
+                    }
+                }
+            }
+            if drawn {
+                continue;
+            }
             let reg = if let Some(assets) = &self.assets {
-                let key = AtlasKey {
-                    slp_id: pr.slp_id,
-                    frame: 0,
-                    player_color: 0,
-                    flip_x: false,
-                };
+                let key = AtlasKey { slp_id: pr.slp_id, frame: 0, player_color: 0, flip_x: false };
                 self.atlas
                     .get_or_load(key, Some(assets), Some(UnitKind::Slinger), None)
                     .unwrap_or(self.atlas.solid_region)
@@ -1568,10 +1678,7 @@ impl AoeApp {
                 self.atlas.solid_region
             };
             let (w, h) = if reg.width > 1 {
-                (
-                    reg.width as f32 * self.camera.zoom,
-                    reg.height as f32 * self.camera.zoom,
-                )
+                (reg.width as f32 * self.camera.zoom, reg.height as f32 * self.camera.zoom)
             } else {
                 (6.0 * self.camera.zoom, 6.0 * self.camera.zoom)
             };
@@ -1579,12 +1686,7 @@ impl AoeApp {
                 &mut instances,
                 &mut batches,
                 reg,
-                [
-                    (scr.x - viewport.min.x) - w * 0.5,
-                    (scr.y - viewport.min.y) - h * 0.5 - arc_px,
-                    w,
-                    h,
-                ],
+                [(scr.x - viewport.min.x) - w * 0.5, (scr.y - viewport.min.y) - h * 0.5 - lift, w, h],
                 [1.0, 0.95, 0.75, 1.0],
             );
         }
@@ -2384,6 +2486,8 @@ impl AoeApp {
                             );
                         } else if self.attack_move_mode {
                             ui.colored_label(Color32::from_rgb(245, 105, 95), "Attack-Move: click a destination (Esc)");
+                        } else if self.attack_ground_mode {
+                            ui.colored_label(Color32::from_rgb(255, 160, 60), "Attack Ground: click a spot (Esc)");
                         }
 
                         let has_villagers = !self.selected_own_villagers().is_empty();
@@ -2409,9 +2513,17 @@ impl AoeApp {
                                     self.build_mode = None;
                                 }
                             } else if has_mobile && selected_bld.is_none() {
-                                let t = self.icon(&ctx, icons::CMD, icons::CMD_ATTACK);
+                                let t = self.icon(&ctx, icons::CMD, icons::CMD_ATTACK_MOVE);
                                 if icons::button(ui, t.as_ref(), "Attack", B, true, self.attack_move_mode, "Attack Move [A]").clicked() {
                                     self.attack_move_mode = true;
+                                    self.attack_ground_mode = false;
+                                }
+                                if !self.selected_attack_ground_units().is_empty() {
+                                    let t = self.icon(&ctx, icons::CMD, icons::CMD_ATTACK_GROUND);
+                                    if icons::button(ui, t.as_ref(), "Ground", B, true, self.attack_ground_mode, "Attack Ground [T]").clicked() {
+                                        self.attack_ground_mode = true;
+                                        self.attack_move_mode = false;
+                                    }
                                 }
                             }
                             if own_selected && !(has_villagers && self.build_menu_open) {

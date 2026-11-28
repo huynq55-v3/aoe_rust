@@ -147,9 +147,11 @@ fn stone_thrower_blast_hits_every_unit_around_the_impact() {
     let Some(dat) = dat() else { return };
     let mut w = world(&dat);
     let tc = w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::TownCenter).unwrap().pos;
-    let at = tc + glam::Vec2::new(12.0, 0.0);
+    // Towards the map centre, so the shot stays on the map.
+    let sx = if tc.x > w.map.width as f32 * 0.5 { -1.0 } else { 1.0 };
+    let at = tc + glam::Vec2::new(12.0 * sx, 0.0);
     let thrower = w.spawn_entity(P1, UnitKind::StoneThrower, at, 0, 1.0, (at.x as i32, at.y as i32));
-    let target_pos = at + glam::Vec2::new(6.0, 0.0);
+    let target_pos = at + glam::Vec2::new(6.0 * sx, 0.0);
     let mut victims = Vec::new();
     for dy in [-0.6f32, 0.0, 0.6] {
         let p = target_pos + glam::Vec2::new(0.0, dy);
@@ -177,7 +179,9 @@ fn siege_does_not_fire_inside_minimum_range() {
     let Some(dat) = dat() else { return };
     let mut w = world(&dat);
     let tc = w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::TownCenter).unwrap().pos;
-    let at = tc + glam::Vec2::new(12.0, 0.0);
+    // Towards the map centre, so the shot stays on the map.
+    let sx = if tc.x > w.map.width as f32 * 0.5 { -1.0 } else { 1.0 };
+    let at = tc + glam::Vec2::new(12.0 * sx, 0.0);
     let thrower = w.spawn_entity(P1, UnitKind::StoneThrower, at, 0, 1.0, (at.x as i32, at.y as i32));
     let p = at + glam::Vec2::new(1.2, 0.0);
     let enemy = w.spawn_entity(PlayerId::PLAYER2, UnitKind::Clubman, p, 0, 1.0, (p.x as i32, p.y as i32));
@@ -236,4 +240,120 @@ fn trained_units_appear_beside_the_building_and_stay() {
         assert!(dx <= 2.0 && dy <= 2.0, "on the first ring around the 3x3 TC");
         assert!(v.is_idle(), "no gather point in AoE1");
     }
+}
+
+/// A spot towards the map centre from P1's Town Center.
+fn open_spot(w: &World, dist: f32) -> (glam::Vec2, f32) {
+    let tc = w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::TownCenter).unwrap().pos;
+    let sx = if tc.x > w.map.width as f32 * 0.5 { -1.0 } else { 1.0 };
+    (tc + glam::Vec2::new(dist * sx, 0.0), sx)
+}
+
+#[test]
+fn attack_ground_keeps_firing_stones_at_the_spot() {
+    let Some(dat) = dat() else { return };
+    let mut w = world(&dat);
+    let (at, sx) = open_spot(&w, 12.0);
+    let thrower = w.spawn_entity(P1, UnitKind::StoneThrower, at, 0, 1.0, (at.x as i32, at.y as i32));
+    let spot = at + glam::Vec2::new(7.0 * sx, 0.0);
+    w.step(&[(P1, Command::AttackGround { units: vec![thrower], target: spot })]);
+    let mut ids = std::collections::HashSet::new();
+    let mut landed_near = false;
+    for _ in 0..30 * 20 {
+        for pr in &w.projectiles {
+            assert_eq!(pr.target_entity, None);
+            assert_eq!(pr.speed, 2.7, "stone flies at the missile master's speed");
+            ids.insert(pr.id);
+        }
+        let before: Vec<_> = w.projectiles.iter().map(|p| (p.id, p.pos, p.z)).collect();
+        w.step(&[]);
+        for (id, pos, z) in before {
+            if !w.projectiles.iter().any(|p| p.id == id) && z < 1.0 && pos.distance(spot) < 0.6 {
+                landed_near = true;
+            }
+        }
+    }
+    assert!(ids.len() >= 3, "keeps firing at the ground: {} stones", ids.len());
+    assert!(landed_near, "stones land on the spot");
+    assert!(matches!(w.entity(thrower).unwrap().state, aoe_core::EntityState::AttackGround { .. }));
+}
+
+#[test]
+fn an_arrow_misses_a_target_that_moved_away() {
+    let Some(dat) = dat() else { return };
+    let mut w = world(&dat);
+    let (at, sx) = open_spot(&w, 12.0);
+    let archer = w.spawn_entity(P1, UnitKind::Bowman, at, 0, 1.0, (at.x as i32, at.y as i32));
+    let tp = at + glam::Vec2::new(4.0 * sx, 0.0);
+    let victim = w.spawn_entity(PlayerId::PLAYER2, UnitKind::Clubman, tp, 0, 1.0, (tp.x as i32, tp.y as i32));
+    w.step(&[(P1, Command::AttackUnit { units: vec![archer], target: victim })]);
+    for _ in 0..300 {
+        w.step(&[]);
+        if !w.projectiles.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(w.projectiles.len(), 1, "archer fired");
+    // The flight direction is fixed at launch: a target 3 tiles aside is not hit.
+    let vi = w.entities.iter().position(|e| e.id == victim).unwrap();
+    w.entities[vi].pos.y += 3.0;
+    w.entities[vi].prev_pos = w.entities[vi].pos;
+    let hp = w.entities[vi].hp;
+    let pid = w.projectiles[0].id;
+    while w.projectiles.iter().any(|p| p.id == pid) {
+        w.step(&[]);
+    }
+    assert_eq!(w.entity(victim).unwrap().hp, hp, "the arrow flew past");
+}
+
+#[test]
+fn ballista_and_archer_hit_a_standing_target() {
+    let Some(dat) = dat() else { return };
+    for kind in [UnitKind::Ballista, UnitKind::Bowman, UnitKind::StoneThrower] {
+        let mut w = world(&dat);
+        let (at, sx) = open_spot(&w, 12.0);
+        let shooter = w.spawn_entity(P1, kind, at, 0, 1.0, (at.x as i32, at.y as i32));
+        let tp = at + glam::Vec2::new(5.0 * sx, 0.0);
+        let house = w.spawn_entity(PlayerId::PLAYER2, UnitKind::House, tp, 0, 1.0, (tp.x as i32 - 1, tp.y as i32 - 1));
+        w.step(&[(P1, Command::AttackUnit { units: vec![shooter], target: house })]);
+        let hp0 = w.entity(house).unwrap().hp;
+        let mut fired = 0;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..30 * 12 {
+            w.step(&[]);
+            for p in &w.projectiles {
+                if seen.insert(p.id) {
+                    fired += 1;
+                }
+            }
+        }
+        let hp = w.entity(house).map_or(0.0, |e| e.hp);
+        assert!(fired >= 2 || hp <= 0.0, "{kind:?} fired {fired}, hp {hp}");
+        assert!(hp < hp0, "{kind:?} hits a house: {hp0} -> {hp}");
+    }
+}
+
+#[test]
+fn the_arrow_leaves_at_the_fire_frame() {
+    let Some(dat) = dat() else { return };
+    let mut w = world(&dat);
+    let (at, sx) = open_spot(&w, 12.0);
+    let archer = w.spawn_entity(P1, UnitKind::Bowman, at, 0, 1.0, (at.x as i32, at.y as i32));
+    let tp = at + glam::Vec2::new(5.0 * sx, 0.0);
+    let house = w.spawn_entity(PlayerId::PLAYER2, UnitKind::House, tp, 0, 1.0, (tp.x as i32 - 1, tp.y as i32 - 1));
+    w.step(&[(P1, Command::AttackUnit { units: vec![archer], target: house })]);
+    // Bowman: fight sprite 15 frames at 0.07 s, `fire_missile_at_frame` 5.
+    let (fire_t, _) = w.fight_timing(P1, UnitKind::Bowman.dat_id());
+    assert!((fire_t - 0.35).abs() < 1e-3, "{fire_t}");
+    let reload = w.stats_for(P1).get(UnitKind::Bowman).reload_time;
+    for _ in 0..300 {
+        w.step(&[]);
+        if !w.projectiles.is_empty() {
+            let cd = w.entity(archer).unwrap().attack_cooldown;
+            let waited = reload - cd;
+            assert!((waited - fire_t).abs() <= w.step_seconds() + 1e-3, "missile {waited} s after the timer reset");
+            return;
+        }
+    }
+    panic!("never fired");
 }
