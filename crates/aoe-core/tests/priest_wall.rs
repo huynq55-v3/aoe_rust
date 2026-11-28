@@ -266,6 +266,7 @@ fn four_priests_roll_separately_and_all_lose_faith() {
 fn stopping_a_farm_refills_it() {
     let Some(dat) = dat() else { return };
     let mut w = world(&dat, false);
+    w.config.infinite_farms = false;
     let farm = add_building(&mut w, UnitKind::Farm);
     let full = w.entity(farm).unwrap().resource_left;
     let vill = w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::Villager).unwrap().id;
@@ -316,4 +317,20 @@ fn builder_moves_on_to_the_next_foundation() {
     for h in &houses {
         assert!(w.entity(*h).unwrap().is_completed(), "both houses built");
     }
+}
+
+#[test]
+fn infinite_farm_stays_full() {
+    let Some(dat) = dat() else { return };
+    let mut w = world(&dat, false);
+    let farm = add_building(&mut w, UnitKind::Farm);
+    let full = w.entity(farm).unwrap().resource_left;
+    let vill = w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::Villager).unwrap().id;
+    w.step(&[(P1, Command::Gather { units: vec![vill], target: farm })]);
+    let food = w.player(P1).resources.food;
+    for _ in 0..20 * 400 {
+        w.step(&[]);
+    }
+    assert!(w.player(P1).resources.food > food, "farmer brought food back");
+    assert!(w.entity(farm).is_some_and(|e| e.resource_left >= full - 1.0));
 }

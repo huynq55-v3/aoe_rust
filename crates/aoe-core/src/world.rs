@@ -996,7 +996,7 @@ impl World {
     }
 
     /// Age tech id for advancing `owner` to `age` (attributes 25 / 23 / 24).
-    fn age_tech_id(&self, owner: PlayerId, age: Age) -> Option<usize> {
+    pub fn age_tech_id(&self, owner: PlayerId, age: Age) -> Option<usize> {
         let t = self.tech.get(owner.0 as usize)?;
         let slot = match age {
             Age::Tool => crate::tech::attr::TOOL_AGE_TECH,
@@ -2935,9 +2935,16 @@ impl World {
         if kind == UnitKind::Farm && self.entities[idx].is_completed() {
             // `RGE_Action_Make::update`: the farm makes food at `work_rate × work_val1`
             // until its timer runs out, farmer or not.
-            let rate = self.stats_for(owner).work.farm_make_rate;
-            let e = &mut self.entities[idx];
-            e.farm_timer = (e.farm_timer - rate * dt).max(0.0);
+            if self.config.infinite_farms {
+                let full = self.stats_for(owner).work.farm_food;
+                let e = &mut self.entities[idx];
+                e.farm_timer = full;
+                e.resource_left = full;
+            } else {
+                let rate = self.stats_for(owner).work.farm_make_rate;
+                let e = &mut self.entities[idx];
+                e.farm_timer = (e.farm_timer - rate * dt).max(0.0);
+            }
         }
         if !kind.is_mobile() {
             return;

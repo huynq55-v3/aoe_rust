@@ -256,6 +256,14 @@ pub struct GameConfig {
     /// Cheat codes typed in chat are accepted.
     #[serde(default)]
     pub cheats: bool,
+    /// Farms never run out: always a full load (attribute 36, 250 food). The original
+    /// empties a farm unless it is stopped (`RGE_Action_Make` timer); set false for that.
+    #[serde(default = "default_true")]
+    pub infinite_farms: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for GameConfig {
@@ -287,6 +295,7 @@ impl Default for GameConfig {
             randomize_positions: false,
             sim: crate::sim::SimConfig::default(),
             cheats: false,
+            infinite_farms: true,
         }
     }
 }

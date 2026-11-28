@@ -891,3 +891,18 @@ Ported from `tech.cpp` (`TRIBE_Player_Tech`), `do_command_research`, `TRIBE_Acti
 - Groups (`key_down_action`, `RGE_Player::group_objects` / `select_group`): Ctrl+N makes
   group N (an object is in one group only), N selects, Shift+N adds to the selection,
   Alt+N selects and centres; 0 is group 10. Client only.
+
+## Infinite farms (deliberate, 2026-11-28)
+
+- `GameConfig::infinite_farms` (default **true**): a finished farm is refilled to attribute 36
+  (250 food) every step, so it never runs out. The original empties it unless the player
+  stops it (see the farm trick above). Set it to false for the original rule (RL runs that
+  must match the real game).
+
+## Interface icons (client only)
+
+- The panels use the original `Interfac.drs` pictures: `btncmd.shp` 50721 (Stop 3, Build 2,
+  Back 1, Cancel 10, Attack 12), `btnunit.shp` 50730 (unit `button_pict`), `btnbldg<culture>`
+  50704+icon_set (building `button_pict`), `btntech.shp` 50729 (tech `icon`), `itemicon.shp`
+  50731 (wood 0, stone 1, food 2, gold 3, pop 4, range 6, attack 7, armor 8, progress 9).
+  Names, costs and missing requirements are in the tooltips.

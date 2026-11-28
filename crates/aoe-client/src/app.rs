@@ -1,4 +1,5 @@
 use crate::atlas::{AtlasKey, AtlasRegion, SpriteAtlas};
+use crate::icons;
 use crate::iso::{
     Camera, angle_to_slp_facet_hysteresis, diamond_edge_pan_dir, lerp_angle,
     screen_to_world_elev, visible_tile_bounds, world_to_iso, world_to_screen_elev,
@@ -86,6 +87,7 @@ pub struct AoeApp {
     target_flashes: Vec<TargetFlash>,
     visual_octants: HashMap<EntityId, u8>,
     minimap_tex: Option<egui::TextureHandle>,
+    icons: crate::icons::Icons,
     minimap_dirty_counter: u32,
     minimap_rect: Rect,
     minimap_hovered: bool,
@@ -164,6 +166,7 @@ impl AoeApp {
             target_flashes: Vec::new(),
             visual_octants: HashMap::new(),
             minimap_tex: None,
+            icons: Default::default(),
             minimap_dirty_counter: 0,
             minimap_rect: Rect::NOTHING,
             minimap_hovered: false,
@@ -2240,27 +2243,19 @@ impl AoeApp {
                     let p1 = self.world.player(PlayerId::PLAYER1).clone();
                     ui.strong(p1.civ.name());
                     ui.separator();
-                    ui.colored_label(
-                        Color32::from_rgb(195, 130, 65),
-                        format!("Wood: {}", p1.resources.wood as i32),
-                    );
-                    ui.separator();
-                    ui.colored_label(
-                        Color32::from_rgb(235, 95, 85),
-                        format!("Food: {}", p1.resources.food as i32),
-                    );
-                    ui.separator();
-                    ui.colored_label(
-                        Color32::from_rgb(245, 205, 65),
-                        format!("Gold: {}", p1.resources.gold as i32),
-                    );
-                    ui.separator();
-                    ui.colored_label(
-                        Color32::from_rgb(185, 190, 200),
-                        format!("Stone: {}", p1.resources.stone as i32),
-                    );
-                    ui.separator();
-                    ui.label(format!("Pop: {}/{}", p1.pop, p1.pop_cap));
+                    let ictx = ui.ctx().clone();
+                    for (res, v) in [
+                        (aoe_core::ResourceType::Wood, p1.resources.wood),
+                        (aoe_core::ResourceType::Food, p1.resources.food),
+                        (aoe_core::ResourceType::Gold, p1.resources.gold),
+                        (aoe_core::ResourceType::Stone, p1.resources.stone),
+                    ] {
+                        let t = self.icon(&ictx, icons::ITEM, icons::item_for(res));
+                        icons::item(ui, t.as_ref(), res.name(), egui::RichText::new((v as i32).to_string()).strong());
+                        ui.add_space(6.0);
+                    }
+                    let t = self.icon(&ictx, icons::ITEM, icons::ITEM_POP);
+                    icons::item(ui, t.as_ref(), "Pop", egui::RichText::new(format!("{}/{}", p1.pop, p1.pop_cap)).strong());
                     ui.separator();
                     if self.world.config.cheats && ui.button("+1000 all").clicked() {
                         self.pending_commands
@@ -2319,12 +2314,11 @@ impl AoeApp {
         egui::TopBottomPanel::bottom("aoe_bottom_hud")
             .exact_height(172.0)
             .show(ctx, |ui| {
+                let ctx = ui.ctx().clone();
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.set_min_width(240.0);
                         ui.set_max_width(240.0);
-                        ui.heading("Selection");
-                        ui.separator();
                         if self.selection.is_empty() {
                             ui.label("Left-click or drag to select.");
                             ui.label("Right-click: move / gather / attack.");
@@ -2332,81 +2326,45 @@ impl AoeApp {
                             ui.label("Scroll: Zoom | H: TC | .: Idle Vil");
                         } else if self.selection.len() == 1 {
                             if let Some(e) = self.world.entity(self.selection[0]).cloned() {
-                                let owner_lbl = if e.owner.is_gaia() {
-                                    "Gaia".to_string()
-                                } else {
-                                    let p = self.world.player(e.owner);
-                                    if e.owner == PlayerId::PLAYER1 {
-                                        format!("You ({})", p.civ.name())
-                                    } else {
-                                        format!("P{} ({})", e.owner.0, p.civ.name())
-                                    }
-                                };
-                                ui.strong(format!("{} [{}]", self.kind_label(e.owner, e.kind), owner_lbl));
-                                if e.max_hp > 0.0 {
-                                    ui.label(format!("HP: {:.0} / {:.0}", e.hp, e.max_hp));
-                                }
-                                if e.kind == UnitKind::Priest {
-                                    ui.label(format!("Faith: {:.0} / 100", e.faith));
-                                }
-                                if e.resource_left > 0.0 {
-                                    ui.label(format!("Remaining: {:.0}", e.resource_left));
-                                }
-                                if let Some(rt) = e.carry_type {
-                                    ui.label(format!(
-                                        "Carrying {}: {:.1}/10",
-                                        rt.name(),
-                                        e.carry_amount
-                                    ));
-                                }
-                                if !e.is_completed() {
-                                    ui.label(format!(
-                                        "Constructing: {:.0}%",
-                                        e.build_progress * 100.0
-                                    ));
-                                }
-                                if let Some(front) = e.train_queue.front() {
-                                    let pct = ((1.0 - front.remaining_sec / front.total_sec.max(0.1))
-                                        * 100.0)
-                                        .clamp(0.0, 100.0);
-                                    let lbl = match front.kind {
-                                        TrainJobKind::Unit(k) => self.kind_label(e.owner, k),
-                                        TrainJobKind::AdvanceAge(a) => a.display_name().to_string(),
-                                        TrainJobKind::Research(t) => self
-                                            .world
-                                            .techs()
-                                            .get(t as usize)
-                                            .map_or_else(String::new, |t| t.name.clone()),
-                                    };
-                                    let verb = if matches!(front.kind, TrainJobKind::Unit(_)) { "Training" } else { "Researching" };
-                                    ui.horizontal(|ui| {
-                                        ui.label(format!(
-                                            "{verb}: {} ({:.0}%) [Q: {}]",
-                                            lbl,
-                                            pct,
-                                            e.train_queue.len()
-                                        ));
-                                        // `TRIBE_Action_Make_Tech::stop`: cancel with a full refund.
-                                        if matches!(front.kind, TrainJobKind::Research(_))
-                                            && e.owner == PlayerId::PLAYER1
-                                            && ui.button("Cancel").clicked()
-                                        {
-                                            self.pending_commands.push((PlayerId::PLAYER1, Command::Stop { units: vec![e.id] }));
-                                        }
-                                    });
-                                }
+                                self.draw_single_selection(ui, &ctx, &e);
                             }
                         } else {
-                            let mut counts: HashMap<UnitKind, usize> = HashMap::new();
+                            // `TRIBE_Panel_Object` multi-selection: a picture per kind; click
+                            // one to keep only that kind.
+                            let mut counts: Vec<(UnitKind, PlayerId, usize)> = Vec::new();
                             for &id in &self.selection {
                                 if let Some(e) = self.world.entity(id) {
-                                    *counts.entry(e.kind).or_default() += 1;
+                                    match counts.iter_mut().find(|(k, o, _)| *k == e.kind && *o == e.owner) {
+                                        Some(c) => c.2 += 1,
+                                        None => counts.push((e.kind, e.owner, 1)),
+                                    }
                                 }
                             }
-                            ui.strong(format!("{} units selected", self.selection.len()));
-                            for (k, c) in counts {
-                                ui.label(format!("  {c}x {}", k.display_name()));
-                            }
+                            ui.horizontal_wrapped(|ui| {
+                                for (k, o, c) in counts {
+                                    let t = self.unit_icon(&ctx, o, k);
+                                    let tip = format!("{c} × {}", self.kind_label(o, k));
+                                    let r = icons::button(ui, t.as_ref(), k.display_name(), 40.0, true, false, &tip);
+                                    if c > 1 {
+                                        ui.painter().text(
+                                            r.rect.right_bottom() - egui::vec2(3.0, 2.0),
+                                            egui::Align2::RIGHT_BOTTOM,
+                                            c.to_string(),
+                                            egui::FontId::proportional(13.0),
+                                            Color32::WHITE,
+                                        );
+                                    }
+                                    if r.clicked() {
+                                        let keep: Vec<EntityId> = self
+                                            .selection
+                                            .iter()
+                                            .copied()
+                                            .filter(|&id| self.world.entity(id).is_some_and(|e| e.kind == k && e.owner == o))
+                                            .collect();
+                                        self.selection = keep;
+                                    }
+                                }
+                            });
                         }
                     });
 
@@ -2422,100 +2380,94 @@ impl AoeApp {
                         } else if let Some(bk) = self.build_mode {
                             ui.colored_label(
                                 Color32::from_rgb(115, 240, 130),
-                                format!(
-                                    "Placing {} — Left-click flat ground (hold Shift or Ctrl to place several, Esc cancel)",
-                                    bk.display_name()
-                                ),
+                                format!("Placing {} (Shift/Ctrl: several, Esc: cancel)", bk.display_name()),
                             );
                         } else if self.attack_move_mode {
-                            ui.colored_label(
-                                Color32::from_rgb(245, 105, 95),
-                                "Attack-Move — Left-click target destination (Esc to cancel)",
-                            );
-                        } else {
-                            ui.strong("Commands");
+                            ui.colored_label(Color32::from_rgb(245, 105, 95), "Attack-Move: click a destination (Esc)");
                         }
-                        ui.separator();
 
                         let has_villagers = !self.selected_own_villagers().is_empty();
                         let selected_bld = self.selected_own_building().cloned();
                         let has_mobile = !self.selected_own_mobile().is_empty();
                         let p1 = self.world.player(PlayerId::PLAYER1).clone();
-
                         let own_selected = self.selection.iter().any(|&id| {
                             self.world.entity(id).is_some_and(|e| e.owner == PlayerId::PLAYER1 && !e.is_dying())
                         });
-                        if own_selected {
-                            let foundation = selected_bld.as_ref().filter(|b| !b.is_completed());
-                            let label = match foundation {
-                                Some(b) => {
-                                    let c = self.world.unit_cost(p1.id, b.kind);
-                                    let pct = (1.0 - b.build_progress) * 0.5;
-                                    format!(
-                                        "Delete foundation [Del]\nrefund {}",
-                                        format_cost(aoe_core::Resources {
-                                            food: c.food * pct,
-                                            wood: c.wood * pct,
-                                            gold: c.gold * pct,
-                                            stone: c.stone * pct,
-                                        })
-                                    )
-                                }
-                                None => "Delete [Del]".to_string(),
-                            };
-                            if ui.button(label).clicked() {
-                                self.delete_selected();
-                            }
-                        }
+                        const B: f32 = 40.0;
 
-                        if has_villagers && !self.build_menu_open {
-                            ui.horizontal(|ui| {
-                                if ui.button("Build [B]").clicked() {
+                        ui.horizontal_wrapped(|ui| {
+                            let stop_tip = "Stop [S]";
+                            if has_villagers && !self.build_menu_open {
+                                let t = self.icon(&ctx, icons::CMD, icons::CMD_BUILD);
+                                if icons::button(ui, t.as_ref(), "Build", B, true, false, "Build [B]\n(right-click a damaged building to repair it)").clicked() {
                                     self.build_menu_open = true;
                                 }
-                                if ui.button("Stop [S]").clicked() {
-                                    let units = self.selected_own_all();
-                                    self.pending_commands
-                                        .push((PlayerId::PLAYER1, Command::Stop { units }));
+                            } else if has_villagers {
+                                let t = self.icon(&ctx, icons::CMD, icons::CMD_BACK);
+                                if icons::button(ui, t.as_ref(), "Back", B, true, false, "Back [Esc]").clicked() {
+                                    self.build_menu_open = false;
+                                    self.build_mode = None;
                                 }
-                            });
-                            ui.label("Right-click a damaged building to repair it.");
-                        } else if has_villagers {
-                            if ui.button("Back [Esc]").clicked() {
-                                self.build_menu_open = false;
-                                self.build_mode = None;
+                            } else if has_mobile && selected_bld.is_none() {
+                                let t = self.icon(&ctx, icons::CMD, icons::CMD_ATTACK);
+                                if icons::button(ui, t.as_ref(), "Attack", B, true, self.attack_move_mode, "Attack Move [A]").clicked() {
+                                    self.attack_move_mode = true;
+                                }
                             }
-                            egui::Grid::new("build_grid").spacing([6.0, 6.0]).show(ui, |ui| {
-                                // Locked buildings are shown greyed with what they still need
-                                // (the original hides them; this is a UI aid only).
+                            if own_selected && !(has_villagers && self.build_menu_open) {
+                                let t = self.icon(&ctx, icons::CMD, icons::CMD_STOP);
+                                if icons::button(ui, t.as_ref(), "Stop", B, true, false, stop_tip).clicked() {
+                                    let units = self.selected_own_all();
+                                    self.pending_commands.push((PlayerId::PLAYER1, Command::Stop { units }));
+                                }
+                                let foundation = selected_bld.as_ref().filter(|b| !b.is_completed());
+                                let tip = match foundation {
+                                    Some(b) => {
+                                        let c = self.world.unit_cost(p1.id, b.kind);
+                                        let pct = (1.0 - b.build_progress) * 0.5;
+                                        format!(
+                                            "Delete foundation [Del]\nrefund {}",
+                                            format_cost(aoe_core::Resources {
+                                                food: c.food * pct,
+                                                wood: c.wood * pct,
+                                                gold: c.gold * pct,
+                                                stone: c.stone * pct,
+                                            })
+                                        )
+                                    }
+                                    None => "Delete [Del]".to_string(),
+                                };
+                                let t = self.icon(&ctx, icons::CMD, icons::CMD_CANCEL);
+                                if icons::button(ui, t.as_ref(), "Del", B, true, false, &tip).clicked() {
+                                    self.delete_selected();
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+
+                        if has_villagers && self.build_menu_open {
+                            ui.horizontal_wrapped(|ui| {
+                                // Locked buildings are shown dark; the tooltip lists what they
+                                // still need (the original hides them; a UI aid only).
                                 let shown: Vec<UnitKind> = UnitKind::buildable_list()
                                     .iter()
                                     .copied()
                                     .filter(|&k| !never_available(&self.world.unlock_reasons(PlayerId::PLAYER1, k)))
                                     .collect();
-                                for (i, &bkind) in shown.iter().enumerate() {
+                                for bkind in shown {
                                     let c = self.world.unit_cost(p1.id, bkind);
                                     let hk = build_hotkey_label(bkind);
                                     let reasons = self.world.build_reasons(PlayerId::PLAYER1, bkind);
-                                    let label = button_text(
-                                        &format!("{} [{}]", self.kind_label(PlayerId::PLAYER1, bkind), hk),
-                                        &format_cost(c),
-                                        &reasons,
-                                    );
+                                    let name = self.kind_label(PlayerId::PLAYER1, bkind);
+                                    let tip = button_text(&format!("{name} [{hk}]"), &format_cost(c), &reasons);
+                                    let t = self.unit_icon(&ctx, PlayerId::PLAYER1, bkind);
                                     let active = self.build_mode == Some(bkind);
-                                    let btn = ui.add_enabled(
-                                        reasons.is_empty(),
-                                        egui::Button::new(label).selected(active),
-                                    );
-                                    if btn.clicked() {
+                                    if icons::button(ui, t.as_ref(), &name, B, reasons.is_empty(), active, &tip).clicked() {
                                         self.try_enter_build_mode(bkind);
-                                    }
-                                    if (i + 1) % 5 == 0 {
-                                        ui.end_row();
                                     }
                                 }
                             });
-                        } else if let Some(bld) = selected_bld {
+                        } else if !has_villagers && let Some(bld) = selected_bld {
                             if bld.is_completed() {
                                 ui.horizontal_wrapped(|ui| {
                                     let mut units = self.world.trainable_at(PlayerId::PLAYER1, bld.kind);
@@ -2530,37 +2482,30 @@ impl AoeApp {
                                         let c = self.world.unit_cost(p1.id, ukind);
                                         let hk = if ukind == UnitKind::Villager { " [C]" } else { "" };
                                         let reasons = self.world.train_reasons(PlayerId::PLAYER1, bld.id, ukind);
-                                        let label = button_text(
-                                            &format!("{}{}", self.kind_label(PlayerId::PLAYER1, ukind), hk),
-                                            &format_cost(c),
-                                            &reasons,
-                                        );
-                                        if ui.add_enabled(reasons.is_empty(), egui::Button::new(label)).clicked() {
+                                        let name = self.kind_label(PlayerId::PLAYER1, ukind);
+                                        let tip = button_text(&format!("{name}{hk}"), &format_cost(c), &reasons);
+                                        let t = self.unit_icon(&ctx, PlayerId::PLAYER1, ukind);
+                                        if icons::button(ui, t.as_ref(), &name, B, reasons.is_empty(), false, &tip).clicked() {
                                             self.try_queue_train(bld.id, ukind);
                                         }
                                     }
-                                });
-                                // `setup_buttons`: the techs this building can research now
-                                // (state 1); the age techs have their own Advance button.
-                                let age_techs = [101usize, 102, 103];
-                                // Also the ones still locked (state 0), greyed with their needs.
-                                let loc = bld.kind.dat_id();
-                                let techs: Vec<usize> = (0..self.world.techs().len())
-                                    .filter(|&t| self.world.techs()[t].location == loc && !age_techs.contains(&t))
-                                    .filter(|&t| matches!(self.world.tech_state(PlayerId::PLAYER1, t), 0 | 1))
-                                    .collect();
-                                if !techs.is_empty() {
-                                    ui.separator();
-                                }
-                                ui.horizontal_wrapped(|ui| {
+                                    // `setup_buttons`: the techs this building can research now
+                                    // (state 1) and, dark, the ones still locked (state 0). The
+                                    // age techs have their own Advance button.
+                                    let age_techs = [101usize, 102, 103];
+                                    let loc = bld.kind.dat_id();
+                                    let techs: Vec<usize> = (0..self.world.techs().len())
+                                        .filter(|&t| self.world.techs()[t].location == loc && !age_techs.contains(&t))
+                                        .filter(|&t| matches!(self.world.tech_state(PlayerId::PLAYER1, t), 0 | 1))
+                                        .collect();
                                     for t in techs {
                                         let name = self.world.techs()[t].name.clone();
                                         let c = self.world.tech_cost(t);
                                         let secs = self.world.techs()[t].research_time;
                                         let reasons = self.world.research_reasons(PlayerId::PLAYER1, bld.id, t);
-                                        let label = button_text(&name, &format!("{} ({secs}s)", format_cost(c)), &reasons);
-                                        let btn = ui.add_enabled(reasons.is_empty(), egui::Button::new(label));
-                                        if btn.clicked() {
+                                        let tip = button_text(&name, &format!("{} ({secs}s)", format_cost(c)), &reasons);
+                                        let tex = self.tech_icon(&ctx, t);
+                                        if icons::button(ui, tex.as_ref(), &name, B, reasons.is_empty(), false, &tip).clicked() {
                                             self.pending_commands.push((
                                                 PlayerId::PLAYER1,
                                                 Command::Research { building: bld.id, tech: t as u16 },
@@ -2576,7 +2521,7 @@ impl AoeApp {
                                         } else {
                                             self.world.advance_age_reasons(PlayerId::PLAYER1)
                                         };
-                                        let lbl = button_text(
+                                        let tip = button_text(
                                             &format!("Advance: {} [U]", next_age.display_name()),
                                             &self
                                                 .world
@@ -2584,36 +2529,175 @@ impl AoeApp {
                                                 .map_or_else(String::new, |(c, _)| format_cost(c)),
                                             &reasons,
                                         );
-                                        let btn = ui.add_enabled(can.is_ok(), egui::Button::new(lbl));
-                                        if btn.clicked() {
+                                        let tex = self
+                                            .world
+                                            .age_tech_id(PlayerId::PLAYER1, next_age)
+                                            .and_then(|t| self.tech_icon(&ctx, t));
+                                        if icons::button(ui, tex.as_ref(), "Age", B, can.is_ok(), false, &tip).clicked() {
                                             self.try_advance_age(bld.id);
                                         }
                                     }
                                 });
-                            } else {
-                                ui.label("Building is under construction...");
                             }
-                        } else if has_mobile {
-                            ui.horizontal(|ui| {
-                                if ui.button("Attack Move [A]").clicked() {
-                                    self.attack_move_mode = true;
-                                }
-                                if ui.button("Stop [S]").clicked() {
-                                    let units = self.selected_own_all();
-                                    self.pending_commands
-                                        .push((PlayerId::PLAYER1, Command::Stop { units }));
-                                }
-                            });
                         }
                     });
 
                     ui.separator();
 
                     ui.vertical(|ui| {
-                        self.update_and_draw_minimap(ui, ctx, viewport);
+                        self.update_and_draw_minimap(ui, &ctx, viewport);
                     });
                 });
             });
+    }
+
+    /// `TRIBE_Panel_Object` for one object: picture, name, hit points and its items
+    /// (`itemicon.shp`).
+    fn draw_single_selection(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, e: &Entity) {
+        let owner_lbl = if e.owner.is_gaia() {
+            "Gaia".to_string()
+        } else {
+            let p = self.world.player(e.owner);
+            if e.owner == PlayerId::PLAYER1 {
+                format!("You ({})", p.civ.name())
+            } else {
+                format!("P{} ({})", e.owner.0, p.civ.name())
+            }
+        };
+        ui.horizontal(|ui| {
+            if let Some(t) = self.unit_icon(ctx, e.owner, e.kind) {
+                ui.add(egui::Image::new((t.id(), egui::vec2(52.0, 52.0))));
+            }
+            ui.vertical(|ui| {
+                ui.strong(self.kind_label(e.owner, e.kind));
+                ui.label(owner_lbl);
+                if e.max_hp > 0.0 {
+                    let f = (e.hp / e.max_hp).clamp(0.0, 1.0);
+                    let col = if f > 0.5 {
+                        Color32::from_rgb(60, 170, 60)
+                    } else if f > 0.25 {
+                        Color32::from_rgb(210, 170, 40)
+                    } else {
+                        Color32::from_rgb(200, 50, 40)
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(f)
+                            .desired_width(160.0)
+                            .fill(col)
+                            .text(format!("{:.0}/{:.0}", e.hp, e.max_hp)),
+                    );
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            if let Some(m) = self.world.master_of(e.owner, e.kind).cloned()
+                && !e.kind.is_building()
+                && !e.owner.is_gaia()
+            {
+                let atk: i16 = m.attacks.iter().map(|&(_, v)| v).max().unwrap_or(0);
+                if atk > 0 {
+                    let t = self.icon(ctx, icons::ITEM, icons::ITEM_ATTACK);
+                    icons::item(ui, t.as_ref(), "Atk", atk.to_string());
+                }
+                let arm: i16 = m.armors.iter().filter(|&&(c, _)| c == 4).map(|&(_, v)| v).sum();
+                let t = self.icon(ctx, icons::ITEM, icons::ITEM_ARMOR);
+                icons::item(ui, t.as_ref(), "Arm", arm.to_string());
+                if m.max_range > 1.0 {
+                    let t = self.icon(ctx, icons::ITEM, icons::ITEM_RANGE);
+                    icons::item(ui, t.as_ref(), "Rng", format!("{:.0}", m.max_range));
+                }
+            }
+            if e.kind == UnitKind::Priest {
+                ui.add(
+                    egui::ProgressBar::new((e.faith / 100.0).clamp(0.0, 1.0))
+                        .desired_width(80.0)
+                        .fill(Color32::from_rgb(70, 110, 220))
+                        .text(format!("{:.0}", e.faith)),
+                );
+            }
+            if e.resource_left > 0.0 {
+                let res = if e.kind == UnitKind::Farm { Some(aoe_core::ResourceType::Food) } else { e.kind.resource_yield() };
+                let t = res.and_then(|r| self.icon(ctx, icons::ITEM, icons::item_for(r)));
+                icons::item(ui, t.as_ref(), "Left", format!("{:.0}", e.resource_left));
+            }
+            if let Some(rt) = e.carry_type
+                && e.carry_amount > 0.0
+            {
+                let t = self.icon(ctx, icons::ITEM, icons::item_for(rt));
+                icons::item(ui, t.as_ref(), rt.name(), format!("{:.0}", e.carry_amount));
+            }
+        });
+        if !e.is_completed() {
+            ui.horizontal(|ui| {
+                let t = self.icon(ctx, icons::ITEM, icons::ITEM_PROGRESS);
+                icons::item(ui, t.as_ref(), "Build", "");
+                ui.add(egui::ProgressBar::new(e.build_progress.clamp(0.0, 1.0)).desired_width(150.0).show_percentage());
+            });
+        }
+        if let Some(front) = e.train_queue.front() {
+            let pct = (1.0 - front.remaining_sec / front.total_sec.max(0.1)).clamp(0.0, 1.0);
+            let (tex, name) = match front.kind {
+                TrainJobKind::Unit(k) => (self.unit_icon(ctx, e.owner, k), self.kind_label(e.owner, k)),
+                TrainJobKind::AdvanceAge(a) => (
+                    self.world.age_tech_id(e.owner, a).and_then(|t| self.tech_icon(ctx, t)),
+                    a.display_name().to_string(),
+                ),
+                TrainJobKind::Research(t) => (
+                    self.tech_icon(ctx, t as usize),
+                    self.world.techs().get(t as usize).map_or_else(String::new, |t| t.name.clone()),
+                ),
+            };
+            ui.horizontal(|ui| {
+                if let Some(t) = tex {
+                    ui.add(egui::Image::new((t.id(), egui::vec2(32.0, 32.0)))).on_hover_text(&name);
+                }
+                ui.add(egui::ProgressBar::new(pct).desired_width(110.0).show_percentage());
+                if e.train_queue.len() > 1 {
+                    ui.label(format!("×{}", e.train_queue.len()));
+                }
+                // `TRIBE_Building_Object::stop`: the queue is cancelled with a full refund.
+                if e.owner == PlayerId::PLAYER1 {
+                    let t = self.icon(ctx, icons::CMD, icons::CMD_CANCEL);
+                    if icons::button(ui, t.as_ref(), "X", 24.0, true, false, "Cancel (refund)").clicked() {
+                        self.pending_commands.push((PlayerId::PLAYER1, Command::Stop { units: vec![e.id] }));
+                    }
+                }
+            });
+        }
+    }
+
+    fn icon(&mut self, ctx: &egui::Context, slp: u32, frame: usize) -> Option<egui::TextureHandle> {
+        let color = self.world.player(PlayerId::PLAYER1).color_idx;
+        self.icons.get(ctx, self.assets.as_ref(), slp, frame, color)
+    }
+
+    /// A unit's `button_pict` in `btnunit.shp`, a building's in its culture's `btnbldg`.
+    fn unit_icon(&mut self, ctx: &egui::Context, owner: PlayerId, kind: UnitKind) -> Option<egui::TextureHandle> {
+        let pict = self
+            .world
+            .master_of(owner, kind)
+            .or_else(|| self.world.master_of(PlayerId::PLAYER1, kind))
+            .map(|m| m.static_ext.button_pict)?;
+        if pict < 0 {
+            return None;
+        }
+        let slp = if kind.is_building() {
+            let civ = self.world.player(if owner.is_gaia() { PlayerId::PLAYER1 } else { owner }).civ;
+            let set = self.assets.as_ref().and_then(|a| a.dat.civs.get(civ as usize)).map_or(0, |c| c.icon_set);
+            icons::bldg_slp(set)
+        } else {
+            icons::UNIT
+        };
+        let color = if owner.is_gaia() { 0 } else { self.world.player(owner).color_idx };
+        self.icons.get(ctx, self.assets.as_ref(), slp, pict as usize, color)
+    }
+
+    fn tech_icon(&mut self, ctx: &egui::Context, tech: usize) -> Option<egui::TextureHandle> {
+        let ic = self.world.techs().get(tech)?.icon;
+        if ic < 0 {
+            return None;
+        }
+        self.icon(ctx, icons::TECH, ic as usize)
     }
     fn step_simulation(&mut self, raw_dt: f32) {
         if !self.paused && self.world.winner.is_none() {

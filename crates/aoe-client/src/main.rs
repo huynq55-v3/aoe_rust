@@ -1,5 +1,6 @@
 mod app;
 mod atlas;
+mod icons;
 mod iso;
 mod renderer;
 
