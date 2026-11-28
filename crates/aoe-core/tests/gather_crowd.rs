@@ -253,6 +253,11 @@ fn lumberjacks_searching_from_own_tiles_or_crowded_edge_split_across_forest_wall
             target: front_tree,
         },
     )]);
+    // Someone else takes the last wood before they arrive, so all three reach it empty-handed
+    // (anyone holding even 0.01 walks to the drop site first, like `set_state(8)`).
+    if let Some(fi) = w.entity_index(front_tree) {
+        w.entities[fi].resource_left = 0.0;
+    }
     for _ in 0..80 {
         w.step(&[]);
     }

@@ -312,6 +312,8 @@ pub struct World {
     effects: Arc<Vec<DatEffect>>,
     /// DAT techs (`TRIBE_Tech`).
     techs: Arc<Vec<DatTech>>,
+    /// DAT terrain restriction tables (`world->terrains`), empty without a DAT.
+    terrain_tables: Arc<Vec<Vec<f32>>>,
     pub players: Vec<PlayerState>, // 0 = Gaia, 1..=N = active players
     pub entities: Vec<Entity>,
     pub projectiles: Vec<Projectile>,
@@ -504,6 +506,7 @@ impl World {
             pstats,
             effects: Arc::new(effects),
             techs: Arc::new(techs),
+            terrain_tables: Arc::new(dat.map_or_else(Vec::new, |d| d.terrain_restrictions.clone())),
             players,
             entities: Vec::with_capacity(spawns.len() + 64),
             projectiles: Vec::new(),
@@ -583,6 +586,14 @@ impl World {
     }
 
     /// Master id of an entity's current master (`RGE_Static_Object::master_obj`).
+    /// Hunter (122) `weapon_range` and `reload_time` (DAT: 4 tiles, 1.5 s).
+    fn hunter_attack(&self, owner: PlayerId) -> (f32, f32) {
+        self.tech
+            .get(owner.0 as usize)
+            .and_then(|t| t.master(122))
+            .map_or((4.0, 1.5), |m| (m.max_range, m.reload_time))
+    }
+
     fn master_id(e: &Entity) -> i16 {
         if e.kind == UnitKind::Villager {
             match e.villager_role {
@@ -1130,29 +1141,43 @@ impl World {
 
         let mut goals = vec![tgt; valid.len()];
         if valid.len() > 1 {
-            let mut min_x = 10_000.0_f32;
-            let mut max_x = -10_000.0_f32;
-            let mut min_y = 10_000.0_f32;
-            let mut max_y = -10_000.0_f32;
+            // Bounds as compiled: `if (x < minX) minX = x; else if (x > maxX) maxX = x;` with
+            // maxX starting at 0, so the first unit never sets the maximum and the order of
+            // the selection matters (a spread group can count as compact).
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (10_000.0f32, 0.0f32, 10_000.0f32, 0.0f32);
             let mut sum = Vec2::ZERO;
             for &idx in &valid {
                 let p = self.entities[idx].pos;
-                min_x = min_x.min(p.x);
-                max_x = max_x.max(p.x);
-                min_y = min_y.min(p.y);
-                max_y = max_y.max(p.y);
+                if p.x < min_x {
+                    min_x = p.x;
+                } else if p.x > max_x {
+                    max_x = p.x;
+                }
+                if p.y < min_y {
+                    min_y = p.y;
+                } else if p.y > max_y {
+                    max_y = p.y;
+                }
                 sum += p;
             }
             if max_x - min_x <= 8.0 && max_y - min_y <= 8.0 {
+                // Keep each unit's offset from the centroid; clicking the centroid itself
+                // sends every unit to where it stands.
                 let centroid = sum / valid.len() as f32;
                 let w = self.map.width as f32;
                 let h = self.map.height as f32;
+                let fix = |v: f32, size: f32| {
+                    if v < 0.0 {
+                        1.0
+                    } else if v >= size {
+                        size - 1.0
+                    } else {
+                        v
+                    }
+                };
                 for (i, &idx) in valid.iter().enumerate() {
                     let rel = self.entities[idx].pos - centroid + tgt;
-                    goals[i] = Vec2::new(
-                        rel.x.clamp(1.0, (w - 0.5).max(1.0)),
-                        rel.y.clamp(1.0, (h - 0.5).max(1.0)),
-                    );
+                    goals[i] = Vec2::new(fix(rel.x, w), fix(rel.y, h));
                 }
             }
         }
@@ -1247,7 +1272,7 @@ impl World {
                 let t_kind = target_ent.kind;
                 let t_pos = target_ent.pos;
                 let move_range = if t_kind.is_wildlife() && !target_ent.is_carcass {
-                    2.6
+                    self.hunter_attack(player).0
                 } else {
                     0.4
                 };
@@ -1344,21 +1369,22 @@ impl World {
                 if self.can_build(player, *kind).is_err() {
                     return;
                 }
+                // `TRIBE_Command::do_command_build` (`tcommand.cpp:195`): placement check,
+                // then the full cost is paid on placement (`pay_obj_cost(id, 1.0)`).
                 let fp = kind.footprint();
-                if !self.map.can_place_building(*tile, fp) {
+                if self.check_build_placement(player, *kind, *tile) != 0 {
                     return;
                 }
                 let cost = self.unit_cost(player, *kind);
-                self.player_mut(player).resources.spend(cost);
-                self.map.set_building_footprint(*tile, fp, *kind, true);
-                if *kind != UnitKind::Farm {
-                    self.eject_units_from_footprint(*tile, fp);
+                if !self.player_mut(player).resources.spend(cost) {
+                    return;
                 }
+                self.map.set_building_footprint(*tile, fp, *kind, true);
                 let center = Vec2::new(
                     tile.0 as f32 + fp.0 as f32 * 0.5,
                     tile.1 as f32 + fp.1 as f32 * 0.5,
                 );
-                let b_id = self.spawn_entity(player, *kind, center, 0, 0.02, *tile);
+                let b_id = self.spawn_entity(player, *kind, center, 0, 0.0, *tile);
                 let mut valid = Vec::with_capacity(builders.len());
                 for &uid in builders {
                     if let Some(idx) = self.entity_index(uid)
@@ -1380,12 +1406,40 @@ impl World {
                     self.start_move_to(idx, center, Some(b_id), 0.4);
                 }
             }
+            Command::Delete { target } => {
+                let Some(idx) = self.entity_index(*target) else { return };
+                let e = &self.entities[idx];
+                if e.owner != player || e.is_dying() || e.is_carcass {
+                    return;
+                }
+                if e.kind.is_building() && !e.is_completed() {
+                    // TRIBE_Building_Object::cancel_build (`t_b_obj.cpp:672`): refund
+                    // `(1 - build_pts / required) × 0.5` of the cost, then hp = 0.
+                    if e.hp > 0.0 {
+                        let percent = ((1.0 - e.build_progress) * 0.5).clamp(0.0, 1.0);
+                        let c = self.unit_cost(player, e.kind);
+                        let r = &mut self.player_mut(player).resources;
+                        r.food += c.food * percent;
+                        r.wood += c.wood * percent;
+                        r.gold += c.gold * percent;
+                        r.stone += c.stone * percent;
+                    }
+                }
+                // `die_die_die`: hp = 0, the normal death follows.
+                self.entities[idx].hp = 0.0;
+                self.stop_moving(idx);
+                self.mark_entity_dying(idx, 0.0, false);
+            }
             Command::RepairOrBuild { builders, target } => {
                 let Some(t_idx) = self.entity_index(*target) else {
                     return;
                 };
                 let b = &self.entities[t_idx];
-                if b.owner != player || !b.kind.is_building() || b.is_dying() {
+                // Build: own foundations. Repair (`TRIBE_Action_Repair::update`): an active
+                // building of the player or an ally.
+                let allowed = b.owner == player
+                    || (b.is_completed() && !b.owner.is_gaia() && !self.is_hostile(player, b.owner));
+                if !allowed || !b.kind.is_building() || b.is_dying() {
                     return;
                 }
                 let center = b.pos;
@@ -2123,7 +2177,7 @@ impl World {
                         // Hunt live wildlife (`TRIBE_Action_Hunt`)
                         if t_kind.is_wildlife() && !t_is_carcass && t_hp > 0.0 {
                             self.entities[idx].villager_role = VillagerRole::Hunter;
-                            let hunt_range = 2.6;
+                            let (hunt_range, hunt_reload) = self.hunter_attack(owner);
                             if box_gap(pos, my_r, t_pos, t_rad) <= hunt_range {
                                 self.stop_moving(idx);
                                 let tgt_ang = angle_between(pos, t_pos);
@@ -2132,7 +2186,7 @@ impl World {
                                     move_angle_toward(e.facing_angle, tgt_ang, 18.0 * dt);
                                 e.villager_action = VillagerAction::Proceeding;
                                 if e.attack_cooldown <= 0.0 {
-                                    e.attack_cooldown = 1.25;
+                                    e.attack_cooldown = hunt_reload;
                                     projectiles.push(PendingProj {
                                         owner,
                                         attacker: my_id,
@@ -2191,7 +2245,8 @@ impl World {
                             !self.entities[ti].is_dying() && !self.entities[ti].is_skeleton_corpse
                         });
                         let Some(t_idx) = t_opt else {
-                            if self.entities[idx].carry_amount > 0.01
+                            // State 7 with no target: return if holding anything (`> 0`).
+                            if self.entities[idx].carry_amount > 0.0
                                 && let Some(rt) = self.entities[idx].carry_type
                             {
                                 let from_hunt = self.entities[idx].carry_from_hunt;
@@ -2254,7 +2309,8 @@ impl World {
 
                         if t_kind.is_wildlife() && !t_is_carcass && t_hp > 0.0 {
                             self.entities[idx].gather_phase = GatherPhase::MovingToTarget;
-                            self.start_move_to(idx, t_pos, Some(target), 2.6);
+                            let hunt_range = self.hunter_attack(owner).0;
+                            self.start_move_to(idx, t_pos, Some(target), hunt_range);
                             return;
                         }
 
@@ -2268,12 +2324,27 @@ impl World {
                         let work = self.stats_for(owner).work;
 
                         // Standing Tree must be felled before wood can be gathered
+                        // `TRIBE_Action_Hunt` state 12 → `RGE_Action_Attack`: the Lumberjack (123)
+                        // hits once per `reload_time`; a tree takes the plain sum of the attack
+                        // values (`RGE_Static_Object::calculateDamage`, no armour) and falls
+                        // once hp < 1. DAT: 3 per 1.0 s against 25 hp, so 9 hits.
                         if t_kind == UnitKind::Tree && !t_is_felled {
                             self.entities[idx].villager_action = VillagerAction::Proceeding;
-                            self.entities[t_idx].hp -= 6.5 * dt;
-                            if self.entities[t_idx].hp <= 0.0 {
-                                self.entities[t_idx].hp = 0.0;
-                                self.entities[t_idx].is_felled = true;
+                            if self.entities[idx].attack_cooldown <= 0.0 {
+                                let (dmg, reload) = self
+                                    .tech
+                                    .get(owner.0 as usize)
+                                    .and_then(|t| t.master(123))
+                                    .map_or((3.0, 1.0), |m| {
+                                        (m.attacks.iter().map(|a| a.1 as f32).sum::<f32>(), m.reload_time)
+                                    });
+                                self.entities[idx].attack_cooldown = reload;
+                                let hp = self.entities[t_idx].hp - dmg;
+                                self.entities[t_idx].hp = hp;
+                                if hp < 1.0 {
+                                    self.entities[t_idx].hp = 0.0;
+                                    self.entities[t_idx].is_felled = true;
+                                }
                             }
                             return;
                         }
@@ -2309,7 +2380,8 @@ impl World {
                         self.entities[t_idx].resource_left -= taken;
                         self.entities[idx].carry_amount += taken;
 
-                        let depleted = self.entities[t_idx].resource_left <= 0.01;
+                        // `attribute_amount_held <= g_gather_positive_amount_threshold` (0).
+                        let depleted = self.entities[t_idx].resource_left <= 0.0;
                         if depleted {
                             self.entities[t_idx].resource_left = 0.0;
                             self.entities[t_idx].hp = 0.0;
@@ -2321,8 +2393,11 @@ impl World {
                             );
                         }
 
-                        if self.entities[idx].carry_amount >= cap - 0.05
-                            || (depleted && self.entities[idx].carry_amount > 0.1)
+                        // State 7 → 8 once full or the target is empty; state 8 walks to the
+                        // drop site with any amount > 0, however small (`act_gath.cpp:376`,
+                        // `tact_hnt.cpp:413`, `set_state(8)`).
+                        if self.entities[idx].carry_amount >= cap
+                            || (depleted && self.entities[idx].carry_amount > 0.0)
                         {
                             if let Some(drop_id) =
                                 self.find_nearest_dropoff(owner, pos, res_type, from_hunt)
@@ -2554,9 +2629,33 @@ impl World {
                         self.entities[idx].villager_action = VillagerAction::Proceeding;
                     }
                 } else {
-                    self.entities[b_idx].hp = (self.entities[b_idx].hp
-                        + (self.entities[b_idx].max_hp / btime) * work_mult * dt)
-                        .min(self.entities[b_idx].max_hp);
+                    // TRIBE_Action_Repair state 7 → TRIBE_Building_Object::heal
+                    // (`tact_rep.cpp:262`, `t_b_obj.cpp:215`): repair points become HP at
+                    // `max_hp / build_pts`, paid at `cost × hp / (2 × max_hp)`; no money stops it.
+                    let class = self.stats_for(owner).placement(bkind, 0).class;
+                    let points = self.stats_for(owner).work.repair_rate(class) * dt;
+                    let b_owner = self.entities[b_idx].owner;
+                    let max_hp = self.entities[b_idx].max_hp;
+                    let heal = (points * max_hp / btime).min(max_hp - self.entities[b_idx].hp);
+                    let full = self.unit_cost(b_owner, bkind);
+                    let frac = heal / (max_hp * 2.0);
+                    let cost = Resources {
+                        food: full.food * frac,
+                        wood: full.wood * frac,
+                        gold: full.gold * frac,
+                        stone: full.stone * frac,
+                    };
+                    if self.player_mut(b_owner).resources.spend(cost) {
+                        self.entities[b_idx].hp = (self.entities[b_idx].hp + heal).min(max_hp);
+                    } else {
+                        // Result 2: "cannot repair"; the repairman stops.
+                        self.stop_moving(idx);
+                        let e = &mut self.entities[idx];
+                        e.state = EntityState::Idle;
+                        e.build_working = false;
+                        e.villager_role = VillagerRole::Idle;
+                        e.villager_action = VillagerAction::Idle;
+                    }
                 }
             }
             EntityState::Dying => {}
@@ -3676,7 +3775,7 @@ impl World {
             let move_range = self
                 .entity(next_id)
                 .filter(|t| t.kind.is_wildlife() && !t.is_carcass)
-                .map_or(0.4, |_| 2.6);
+                .map_or(0.4, |_| self.hunter_attack(owner).0);
             self.entities[idx].state = EntityState::Gather {
                 target: next_id,
                 kind,
@@ -3782,6 +3881,112 @@ impl World {
     }
 
     /// Pushes mobile units out of a newly placed building footprint onto the nearest passable perimeter tile.
+    /// `RGE_Master_Static_Object::check_placement(player, x, y, _, 1, 1, 1, 1, 1, 1)` for a
+    /// building whose footprint starts at `top_left` (`m_s_obj.cpp:843`). 0 = ok; otherwise
+    /// the original result: 7 off the map, 2 terrain, 3 slope, 5 never seen, 6 object in
+    /// the way (any unit, resource or building whose box overlaps).
+    pub fn check_build_placement(&self, player: PlayerId, kind: UnitKind, top_left: (i32, i32)) -> u8 {
+        let fp = kind.footprint();
+        let col = top_left.0 as f32 + fp.0 as f32 * 0.5;
+        let row = top_left.1 as f32 + fp.1 as f32 * 0.5;
+        let st = self.stats_for(player);
+        let me = st.placement(kind, 0);
+        let (rx, ry) = me.construction_radius;
+        let (w, h) = (self.map.width as i32, self.map.height as i32);
+        let (min_x, max_x) = (col - rx, col + rx - 0.001);
+        let (min_y, max_y) = (row - ry, row + ry - 0.001);
+        if !(min_x >= 0.0) || !(max_x < w as f32) || !(min_y >= 0.0) || !(max_y < h as f32) {
+            return 7;
+        }
+        let (x1, x2, y1, y2) = (min_x as i32, max_x as i32, min_y as i32, max_y as i32);
+        let table = usize::try_from(me.terrain_table).ok().and_then(|t| self.terrain_tables.get(t));
+        let mut part_vis = false;
+        for x in x1..=x2 {
+            for y in y1..=y2 {
+                let passable = match table {
+                    Some(t) => t.get(self.map.dat_terrain_at(x, y) as usize).copied().unwrap_or(0.0) > 0.0,
+                    None => self.map.idx(x, y).is_some_and(|i| !self.map.terrain[i].is_water()),
+                };
+                if !passable {
+                    return 2;
+                }
+                if self.config.reveal_mode == RevealMode::AllVisible
+                    || self.fog.state_at(player, x, y) != FogState::Unexplored
+                {
+                    part_vis = true;
+                }
+                let slope = self.map.tile_slope_info(x, y).1;
+                match me.elevation_flag {
+                    1 if !matches!(slope, 0 | 5 | 6 | 7 | 8) => return 3,
+                    2 if slope != 0 => return 3,
+                    _ => {}
+                }
+            }
+        }
+        if !part_vis {
+            return 5;
+        }
+        if !(rx > 0.0) && !(ry > 0.0) {
+            return 0;
+        }
+        let (ox1, oy1) = (((col - 3.0) as i32).max(0), ((row - 3.0) as i32).max(0));
+        let (ox2, oy2) = (((col + 3.0) as i32).min(w - 1), ((row + 3.0) as i32).min(h - 1));
+        for e in &self.entities {
+            // Dead units (carcasses), felled trees: separate radius-0 objects in the original.
+            if e.is_carcass || e.is_skeleton_corpse || e.is_felled {
+                continue;
+            }
+            let (tx, ty) = (e.pos.x as i32, e.pos.y as i32);
+            if tx < ox1 || tx > ox2 || ty < oy1 || ty > oy2 {
+                continue;
+            }
+            let other = self.stats_for(e.owner).placement(e.kind, e.variant);
+            if other.can_be_built_on == 1 && me.can_be_built_on == 0 {
+                continue;
+            }
+            let (orx, ory) = other.radius;
+            if !(orx > 0.0 && ory > 0.0) || ((other.radius_z > 0.0) != (me.radius_z > 0.0)) {
+                continue;
+            }
+            let (dx, dy) = ((e.pos.x - col).abs(), (e.pos.y - row).abs());
+            if !(dx >= orx + rx) && !(dy >= ory + ry) {
+                return 6;
+            }
+        }
+        0
+    }
+
+    /// Nearest top-left tile within `[min_radius, max_radius]` of `center` where `kind`
+    /// passes `check_build_placement`.
+    pub fn find_build_spot_near(
+        &self,
+        player: PlayerId,
+        kind: UnitKind,
+        center: Vec2,
+        min_radius: i32,
+        max_radius: i32,
+    ) -> Option<(i32, i32)> {
+        let (cx, cy) = (center.x.floor() as i32, center.y.floor() as i32);
+        let mut best: Option<((i32, i32), i32)> = None;
+        for dy in -max_radius..=max_radius {
+            for dx in -max_radius..=max_radius {
+                let d2 = dx * dx + dy * dy;
+                if d2 < min_radius * min_radius || d2 > max_radius * max_radius {
+                    continue;
+                }
+                if best.is_some_and(|(_, bd)| d2 >= bd) {
+                    continue;
+                }
+                let tl = (cx + dx, cy + dy);
+                if self.check_build_placement(player, kind, tl) == 0 {
+                    best = Some((tl, d2));
+                }
+            }
+        }
+        best.map(|(tl, _)| tl)
+    }
+
+    #[allow(dead_code)]
     fn eject_units_from_footprint(&mut self, top_left: (i32, i32), footprint: (i32, i32)) {
         let min_x = top_left.0 as f32;
         let min_y = top_left.1 as f32;

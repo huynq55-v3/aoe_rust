@@ -431,8 +431,7 @@ mod tests {
             .unwrap()
             .id;
         let spot = world
-            .map
-            .find_build_spot_near(world.p1_spawn, UnitKind::House.footprint(), 3, 8)
+            .find_build_spot_near(PlayerId::PLAYER1, UnitKind::House, world.p1_spawn, 3, 8)
             .unwrap();
         let initial_cap = world.player(PlayerId::PLAYER1).pop_cap;
 

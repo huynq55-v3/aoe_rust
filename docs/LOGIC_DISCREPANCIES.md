@@ -676,3 +676,62 @@ wonder, tribute, alliance động, đá và vàng theo đời, và các unit RoR
 Để kiểm chứng, bản decomp có replay harness (`~/aoe1-decomp/workflow/README.md`). Nên ghi trace
 (vị trí, HP, tài nguyên theo `world_time`) từ bản decomp cho vài kịch bản nhỏ (1v1 cận chiến, archer
 bắn unit đang chạy, villager thu gỗ) rồi so từng bước với engine Rust.
+
+### Đặt công trình và lệnh di chuyển nhóm (sửa 2026-11-28)
+
+- **Trả tiền:** gốc `TRIBE_Command::do_command_build` (`tcommand.cpp:195-221`) kiểm
+  `check_placement`, rồi `pay_obj_cost(id, 1.0)`, tức trả **đủ** chi phí lúc đặt móng; lúc xây
+  (`t_b_obj.cpp:690-715`) không trừ thêm gì. Rust trước đây đã trả đủ nhưng bỏ qua kết quả
+  `spend()`, nên thiếu tài nguyên vẫn đặt được móng. Đã sửa.
+- **Chỗ đặt:** `World::check_build_placement` port `check_placement(player, x, y, _, 1,1,1,1,1,1)`
+  (`m_s_obj.cpp:843`):
+  - bảng terrain restriction theo terrain id DAT của từng ô (`TileMap::dat_terrain`);
+  - ít nhất một ô đã khám phá (trả về 5);
+  - độ dốc theo `elevation_flag` (House, Watch Tower = 0 nên được xây trên dốc);
+  - mọi object (unit mọi phe, tài nguyên, công trình, farm) có `radius_z > 0` mà hộp `radius`
+    giao hộp `construction_radius` thì chặn (trả về 6). Object `can_be_built_on = 1` (cây lẻ,
+    trang trí) không chặn công trình `can_be_built_on = 0`.
+
+  Bỏ việc đẩy unit ra khỏi móng (không có trong gốc). Client (ghost xanh/đỏ) và AI dùng cùng hàm.
+- **Di chuyển nhóm** (`RGE_Command::do_command_move`, `Command.cpp:322`): nhóm gọn trong 8×8 thì
+  giữ độ lệch so với trọng tâm, nên bấm đúng trọng tâm thì không ai đi (gốc cũng vậy).
+  - Đã port đúng lỗi tính khung của gốc: `if (x < minX) … else if (x > maxX)` với `maxX = 0`, nên
+    thứ tự chọn quân quyết định nhóm có bị coi là gọn hay không.
+  - Đã port đúng cách kẹp đích theo mép map: `< 0` thành 1, `≥ size` thành `size − 1`.
+
+### Xoá, huỷ móng và sửa công trình (thêm 2026-11-28)
+
+- **Xoá** (`Command::Delete`, phím Del): theo `do_command_cancel_build` rồi `cancel_object`.
+  - Móng chưa xong gọi `cancel_build` (`t_b_obj.cpp:672`): hoàn
+    `(required − build_pts) / required × 0.5` chi phí (`g_build_cancel_refund_factor`), không hoàn
+    nếu hp ≤ 0.
+  - Công trình đã xong hoặc unit chỉ chết bằng `die_die_die`, không hoàn gì.
+  - Chỉ xoá được đồ của mình.
+- **Móng mới** có `build_pts = 0`, `hp = 1` (`t_b_obj.cpp:154`). Rust trước đây cho sẵn 2% tiến độ;
+  đã sửa.
+- **Sửa** (`TRIBE_Action_Repair` → `TRIBE_Building_Object::heal`, `tact_rep.cpp:262`,
+  `t_b_obj.cpp:215`):
+  - điểm sửa/giây = `work_rate × work_val1` của Repairman (156) theo class mục tiêu. Công trình
+    rơi vào task class −1, tức 0.4 × 0.75 = 0.3;
+  - hp hồi = điểm × `max_hp / build_pts`;
+  - mỗi lần trả `chi phí × hp_hồi / (2 × max_hp)`, nên sửa từ 0 lên đầy tốn nửa giá;
+  - hết tiền thì dân dừng ("cannot repair");
+  - sửa được công trình của đồng minh.
+
+### Chặt cây, săn và mang hàng dở dang (kiểm 2026-11-28)
+
+- **Mang về khi mục tiêu hết:** gốc (`act_gath.cpp:338-381`, `tact_hnt.cpp:376-416`) chuyển sang
+  state 8 (về chỗ trả) khi đầy, hoặc khi mục tiêu hết/biến mất mà đang cầm `> 0`
+  (`g_gather_positive_amount_threshold = g_hunt_empty_amount = 0`). Vì vậy nhiều dân chung một
+  cây sẽ có người mang 0.1 gỗ về; đây là hành vi gốc.
+  - Rust trước dùng ngưỡng tự đặt (0.1, 0.01, `cap − 0.05`, cạn ở 0.01); đã đổi về 0.
+  - Test `gather_crowd` (phần A) dựa vào ngưỡng 0.1 cũ; đã sửa để cây hết hẳn trước khi dân tới.
+- **Đốn cây** (`TRIBE_Action_Hunt` state 12 → `RGE_Action_Attack`; `RGE_Static_Object::damage`):
+  cây nhận tổng đòn đánh, không trừ giáp, đổ khi hp < 1.
+  - Lumberjack (123): 3 sát thương mỗi 1.0 s; cây 25 hp nên cần 9 nhát, khoảng 9 s.
+  - Rust trước trừ 6.5 hp/s (khoảng 3.8 s); đã sửa.
+- **Thợ săn:** tầm và reload lấy từ Hunter (122): 4 ô, 1.5 s. Trước hard-code 2.6 ô và 1.25 s.
+- **Tìm mục tiêu kế** (`closestResourceObject`, `Get_Closest_Resource`): bán kính `los + 5`,
+  khoảng cách octile nguyên, `canPath` với danh sách loại trừ 100. Rust khớp.
+  - Còn lệch: khi hoà khoảng cách, gốc chọn theo thứ tự danh sách VR (thêm lúc nhìn thấy, xoá
+    kiểu swap-remove), Rust chọn theo thứ tự entity.

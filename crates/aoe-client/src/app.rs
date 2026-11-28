@@ -239,6 +239,17 @@ impl AoeApp {
             .collect()
     }
 
+    /// Delete key: every selected own object is deleted (a foundation is cancelled with a
+    /// refund by the engine).
+    fn delete_selected(&mut self) {
+        for &id in &self.selection {
+            if self.world.entity(id).is_some_and(|e| e.owner == PlayerId::PLAYER1 && !e.is_dying()) {
+                self.pending_commands.push((PlayerId::PLAYER1, Command::Delete { target: id }));
+            }
+        }
+        self.selection.clear();
+    }
+
     fn selected_own_building(&self) -> Option<&Entity> {
         if self.selection.len() != 1 {
             return None;
@@ -309,6 +320,9 @@ impl AoeApp {
 
         if space_pressed {
             self.paused = !self.paused;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Delete)) && !ctx.wants_keyboard_input() {
+            self.delete_selected();
         }
         if esc {
             self.build_mode = None;
@@ -619,7 +633,7 @@ impl AoeApp {
                     (wp.x - fp.0 as f32 * 0.5).round() as i32,
                     (wp.y - fp.1 as f32 * 0.5).round() as i32,
                 );
-                if self.world.map.can_place_building(tile, fp) {
+                if self.world.check_build_placement(PlayerId::PLAYER1, bkind, tile) == 0 {
                     let builders = self.selected_own_villagers();
                     if !builders.is_empty() {
                         self.pending_commands.push((
@@ -1371,7 +1385,7 @@ impl AoeApp {
                 (wp.x - fp.0 as f32 * 0.5).round() as i32,
                 (wp.y - fp.1 as f32 * 0.5).round() as i32,
             );
-            let valid = self.world.map.can_place_building(tile, fp);
+            let valid = self.world.check_build_placement(PlayerId::PLAYER1, bkind, tile) == 0;
             let pos = Vec2::new(tile.0 as f32 + fp.0 as f32 * 0.5, tile.1 as f32 + fp.1 as f32 * 0.5);
             let elev = self.world.map.elevation_at_world(pos);
             let scr = world_to_screen_elev(pos, elev, &self.camera, viewport);
@@ -1595,7 +1609,7 @@ impl AoeApp {
                 (wp.x - fp.0 as f32 * 0.5).round() as i32,
                 (wp.y - fp.1 as f32 * 0.5).round() as i32,
             );
-            let valid = self.world.map.can_place_building(tile, fp);
+            let valid = self.world.check_build_placement(PlayerId::PLAYER1, bkind, tile) == 0;
             // The sprite ghost is drawn in the world pass; here only a faint footprint.
             let fill = if valid {
                 Color32::from_rgba_unmultiplied(70, 230, 100, 25)
@@ -2256,6 +2270,32 @@ impl AoeApp {
                         let selected_bld = self.selected_own_building().cloned();
                         let has_mobile = !self.selected_own_mobile().is_empty();
                         let p1 = self.world.player(PlayerId::PLAYER1).clone();
+
+                        let own_selected = self.selection.iter().any(|&id| {
+                            self.world.entity(id).is_some_and(|e| e.owner == PlayerId::PLAYER1 && !e.is_dying())
+                        });
+                        if own_selected {
+                            let foundation = selected_bld.as_ref().filter(|b| !b.is_completed());
+                            let label = match foundation {
+                                Some(b) => {
+                                    let c = self.world.unit_cost(p1.id, b.kind);
+                                    let pct = (1.0 - b.build_progress) * 0.5;
+                                    format!(
+                                        "Delete foundation [Del]\nrefund {}",
+                                        format_cost(aoe_core::Resources {
+                                            food: c.food * pct,
+                                            wood: c.wood * pct,
+                                            gold: c.gold * pct,
+                                            stone: c.stone * pct,
+                                        })
+                                    )
+                                }
+                                None => "Delete [Del]".to_string(),
+                            };
+                            if ui.button(label).clicked() {
+                                self.delete_selected();
+                            }
+                        }
 
                         if has_villagers {
                             egui::Grid::new("build_grid").spacing([6.0, 6.0]).show(ui, |ui| {

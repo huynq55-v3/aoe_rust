@@ -541,9 +541,63 @@ pub struct VillagerTaskGraphics {
     pub dying: i16,
 }
 
+/// `RGE_Master_Static_Object` fields `check_placement` reads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlacementInfo {
+    /// `radius_x` / `radius_y` (collision box half size).
+    pub radius: (f32, f32),
+    /// `construction_radius_x` / `_y` (used for the object being placed).
+    pub construction_radius: (f32, f32),
+    /// DAT `radius_z` (only "> 0 or not" matters for placement).
+    pub radius_z: f32,
+    pub can_be_built_on: u8,
+    /// 0 any slope, 1 flat or one-side slope, 2 flat only.
+    pub elevation_flag: u8,
+    /// Terrain restriction table index (`terrain`).
+    pub terrain_table: i16,
+    /// Object class (`object_group`), used to pick task masters by target class.
+    pub class: i16,
+}
+
+impl PlacementInfo {
+    fn fallback(kind: UnitKind, st: &UnitStats) -> Self {
+        let r = if kind.is_building() {
+            let fp = kind.footprint();
+            (fp.0 as f32 * 0.5, fp.1 as f32 * 0.5)
+        } else {
+            (st.radius, st.radius)
+        };
+        Self {
+            radius: r,
+            construction_radius: r,
+            radius_z: if kind == UnitKind::Farm { 1.0 } else { st.radius_z },
+            can_be_built_on: 0,
+            elevation_flag: if kind.is_building() && !matches!(kind, UnitKind::House | UnitKind::WatchTower) { 2 } else { 0 },
+            terrain_table: -1,
+            class: if kind.is_building() { 3 } else { -1 },
+        }
+    }
+
+    fn from_dat(u: &aoe_assets::DatUnit) -> Self {
+        Self {
+            radius: u.collision_size,
+            construction_radius: u.static_ext.construction_radius,
+            radius_z: u.static_ext.radius_z,
+            can_be_built_on: u.static_ext.can_be_built_on,
+            elevation_flag: u.static_ext.elevation_flag,
+            terrain_table: u.static_ext.terrain,
+            class: u.class,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct UnitStatsTable {
     entries: Vec<UnitStats>,
+    /// Placement fields per kind (same order as `UnitKind::ALL`).
+    placement: Vec<PlacementInfo>,
+    /// Placement fields per tree variant (forest trees are 0.5, open trees 0.15..0.3).
+    pub tree_variant_placement: Vec<PlacementInfo>,
     pub villager_roles: [VillagerTaskGraphics; 7],
     pub tree_variant_graphics: Vec<i16>,
     /// DAT unit id of each tree variant (empty without a DAT).
@@ -578,6 +632,10 @@ pub struct VillagerWork {
     pub farm: WorkRate,
     /// Builder (118) `work_rate`; build progress speed multiplier.
     pub build: f32,
+    /// Repairman (156) `work_rate × work_val1` of each repair task (action 106) by target
+    /// class (`-1` = any other class): build points restored per second.
+    /// Unused slots have class `i16::MIN`.
+    pub repair: [(i16, f32); 8],
     /// Farm (50) production rate (`RGE_Action_Make`): a farm makes food at this rate into a
     /// small stock the farmer takes from, so the farmer never gathers faster than this.
     pub farm_make_rate: f32,
@@ -597,6 +655,16 @@ impl Default for VillagerWork {
             gold: w(0.45),
             farm: w(0.45),
             build: 1.0,
+            repair: [
+                (-1, 0.3),
+                (21, 2.0),
+                (2, 2.0),
+                (20, 2.0),
+                (22, 2.0),
+                (i16::MIN, 0.0),
+                (i16::MIN, 0.0),
+                (i16::MIN, 0.0),
+            ],
             farm_make_rate: 0.4,
             farm_food: 250.0,
         }
@@ -628,6 +696,12 @@ impl VillagerWork {
         if let Some(b) = units.get(&118) {
             w.build = b.moving_ext.work_rate;
         }
+        if let Some(r) = units.get(&156) {
+            w.repair = [(i16::MIN, 0.0); 8];
+            for (slot, t) in w.repair.iter_mut().zip(r.tasks.iter().filter(|t| t.action_type == 106)) {
+                *slot = (t.class_id, r.moving_ext.work_rate * t.work_val1);
+            }
+        }
         if let Some(f) = units.get(&50) {
             let val1 = f.tasks.iter().find(|t| t.action_type == 21).map_or(1.0, |t| t.work_val1);
             w.farm_make_rate = f.moving_ext.work_rate * val1;
@@ -636,6 +710,16 @@ impl VillagerWork {
             w.farm_food = ff;
         }
         w
+    }
+
+    /// Repair points per second against a target of `class` (`RGE_Task_List::get_target_task`:
+    /// a task for the class wins over the `-1` one).
+    pub fn repair_rate(&self, class: i16) -> f32 {
+        self.repair
+            .iter()
+            .find(|(c, _)| *c == class)
+            .or_else(|| self.repair.iter().find(|(c, _)| *c == -1))
+            .map_or(0.3, |(_, r)| *r)
     }
 
     pub fn for_resource(&self, res: ResourceType, from_hunt: bool, from_farm: bool) -> WorkRate {
@@ -667,8 +751,10 @@ impl UnitStatsTable {
 
     pub fn from_dat(dat: Option<&DatFile>) -> Self {
         let mut entries = Vec::with_capacity(UnitKind::ALL.len());
+        let mut placement = Vec::with_capacity(UnitKind::ALL.len());
         for kind in UnitKind::ALL {
             let mut st = fallback_stats(kind);
+            let mut pl = PlacementInfo::fallback(kind, &st);
             if let Some(dat) = dat {
                 let civ_idx = if kind.is_gaia_resource() || kind.is_wildlife() {
                     0
@@ -679,9 +765,11 @@ impl UnitStatsTable {
                     && let Some(u) = civ.units.get(&kind.dat_id())
                 {
                     apply_dat_unit(&mut st, u, kind);
+                    pl = PlacementInfo::from_dat(u);
                 }
             }
             entries.push(st);
+            placement.push(pl);
         }
 
         let roles = [
@@ -735,6 +823,7 @@ impl UnitStatsTable {
         let tree_ids = [113i16, 114, 121, 129, 161, 134, 135, 136, 141, 391, 392];
         let mut tree_variant_graphics = Vec::new();
         let mut tree_variant_ids = Vec::new();
+        let mut tree_variant_placement = Vec::new();
         let mut tree_variant_wood = Vec::new();
         let mut felled_tree_graphic = 538i16;
         if let Some(dat) = dat
@@ -755,6 +844,7 @@ impl UnitStatsTable {
                 {
                     tree_variant_graphics.push(u.standing_graphic);
                     tree_variant_ids.push(id);
+                    tree_variant_placement.push(PlacementInfo::from_dat(u));
                     tree_variant_wood.push(u.resource_storages[0].amount);
                 }
             }
@@ -820,6 +910,8 @@ impl UnitStatsTable {
 
         Self {
             entries,
+            placement,
+            tree_variant_placement,
             villager_roles,
             tree_variant_graphics,
             tree_variant_ids,
@@ -845,6 +937,17 @@ impl UnitStatsTable {
         }
         t.work = VillagerWork::from_masters(&tech.masters, Some(tech.attribute(crate::tech::attr::FARM_FOOD)));
         t
+    }
+
+    /// Placement fields of an object (`variant` picks the tree type).
+    pub fn placement(&self, kind: UnitKind, variant: u8) -> PlacementInfo {
+        if kind == UnitKind::Tree
+            && let Some(p) = self.tree_variant_placement.get(variant as usize)
+        {
+            return *p;
+        }
+        let idx = UnitKind::ALL.iter().position(|&k| k == kind).expect("all UnitKinds registered");
+        self.placement[idx]
     }
 
     pub fn get(&self, kind: UnitKind) -> &UnitStats {

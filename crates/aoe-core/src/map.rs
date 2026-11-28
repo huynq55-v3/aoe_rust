@@ -64,6 +64,10 @@ pub struct TileMap {
     pub blocked: Vec<bool>,
     /// Tiles covered by any building footprint (including walkable farms).
     pub building_occupied: Vec<bool>,
+    /// DAT terrain id per tile (`RGE_Tile::terrain_type`); empty means "derive from
+    /// `terrain`" (maps saved before this field existed).
+    #[serde(default)]
+    pub dat_terrain: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +104,7 @@ impl TileMap {
             vertex_elev: vec![0; vlen],
             blocked: vec![false; len],
             building_occupied: vec![false; len],
+            dat_terrain: Vec::new(),
         }
     }
 
@@ -132,6 +137,19 @@ impl TileMap {
     #[inline]
     pub fn vertex_height(&self, vx: i32, vy: i32) -> u8 {
         self.v_idx(vx, vy).map_or(0, |i| self.vertex_elev[i])
+    }
+
+    /// DAT terrain id of a tile.
+    #[inline]
+    pub fn dat_terrain_at(&self, x: i32, y: i32) -> u8 {
+        let Some(i) = self.idx(x, y) else { return 0 };
+        match self.dat_terrain.get(i) {
+            Some(&t) => t,
+            None => match self.terrain[i] {
+                TerrainKind::Shallows => 4,
+                k => k.dat_terrain_id() as u8,
+            },
+        }
     }
 
     #[inline]
@@ -347,6 +365,7 @@ impl TileMap {
     pub fn from_rmm(rmm: &crate::rmm::RmmMap, stats: &crate::types::UnitStatsTable, seed: u64) -> (Self, Vec<SpawnSpec>, Vec<Vec2>) {
         let (w, h) = (rmm.width, rmm.height);
         let mut map = Self::new(w, h);
+        map.dat_terrain = rmm.terrain.clone();
         for i in 0..w * h {
             let kind = TerrainKind::from_dat_terrain(rmm.terrain[i]);
             map.terrain[i] = kind;

@@ -185,7 +185,7 @@ impl ScriptedAi {
 
             if let Some(bk) = next_bld
                 && world.can_build(self.player, bk).is_ok()
-                && let Some(tile) = world.map.find_build_spot_near(tc_pos, bk.footprint(), 3, 12)
+                && let Some(tile) = world.find_build_spot_near(self.player, bk, tc_pos, 3, 12)
             {
                 cmds.push((
                     self.player,
