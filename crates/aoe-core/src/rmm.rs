@@ -43,6 +43,9 @@ pub struct RmmParams<'a> {
     pub seed: u32,
     /// `!randomizePositions()`: allies are moved next to each other (`add_land_module`).
     pub fixed_positions: bool,
+    /// Random (non-campaign) game: `TRIBE_World::new_game` then adds 5 artifacts and/or 5
+    /// ruins, each with a 50% chance (`tworld.cpp:729`).
+    pub random_game: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +71,10 @@ pub struct RmmMap {
     pub land_origins: Vec<(i32, i32)>,
     /// `rand()` state check value after generation (`map.cpp:1509`).
     pub after_rand: i32,
+    /// Artifacts / ruins placed for the standard victory (`TRIBE_World::artifact_count`,
+    /// `ruin_count`): 5 or 0.
+    pub artifact_count: u32,
+    pub ruin_count: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3223,6 +3230,42 @@ pub fn generate(p: &RmmParams<'_>) -> Option<RmmMap> {
         }
     }
     let after_rand = g.rnd();
+
+    // TRIBE_World::new_game: `RGE_RMM_Object_Generator(map, 0, world, 0, 0)` with
+    // `add_quick_obj(id, 5, map_width / 5)` lines (land_id -1, exclusion zone width/5).
+    let (mut artifact_count, mut ruin_count) = (0, 0);
+    if p.random_game {
+        let quick = |obj_id: i32, count: i32, er: i32| ObjLine {
+            obj_id,
+            terrain: -1,
+            group_flag: 0,
+            scale_flag: 0,
+            per_group: 1,
+            variance: 1,
+            groups: count,
+            group_area: 2,
+            player_id: 0,
+            land_id: -1,
+            inner: 0,
+            outer: 1,
+            exclusion: er,
+        };
+        let mut lines = Vec::new();
+        // `victory_type == 3 || rand() % 100 < 50` (standard victory: the rand is drawn).
+        if g.rnd() % 100 < 50 {
+            lines.push(quick(0x9f, 5, size / 5));
+            artifact_count = 5;
+        }
+        if g.rnd() % 100 < 50 {
+            lines.push(quick(0x9e, 5, size / 5));
+            ruin_count = 5;
+        }
+        g.clear_stack();
+        for line in &mut lines {
+            g.generate_objects(line, &[]);
+        }
+        g.zone_cache.clear();
+    }
     Some(RmmMap {
         width: size as usize,
         height: size as usize,
@@ -3231,5 +3274,7 @@ pub fn generate(p: &RmmParams<'_>) -> Option<RmmMap> {
         objects: g.objs,
         land_origins,
         after_rand,
+        artifact_count,
+        ruin_count,
     })
 }

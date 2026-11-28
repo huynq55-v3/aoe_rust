@@ -197,46 +197,46 @@ hệ thống sau cần làm lại theo mô hình gốc:
 
 ## 3. Di chuyển, va chạm, tìm đường
 
-### 3.1 [P0] Mô hình di chuyển
-- **Rust:** vận tốc liên tục có gia tốc (`max_dv = speed*11.5*dt`), né kiểu RVO, đẩy đồng minh đang
-  đứng yên, hãm khi tới nơi, hướng 360° (`world.rs:2259 step_toward`, khối push-aside sau
-  `update_entities`).
-- **Gốc:** `RGE_Moving_Object::doTrivialMove` (`move_obj.cpp:1069`):
-  - Đạt **tốc độ tối đa ngay lập tức**:
-    `speed = master.speed * sprite.base_speed`.
-  - Góc bị **lượng tử hoá theo số facet của sprite** (`boundAngle`). Unit quay từng facet một, mỗi
-    bước tốn `turn_speed` giây.
-  - Nếu ô kế tiếp không đi được (`pathSystem.passable`), unit **dừng lại và chờ** một khoảng ngẫu
-    nhiên (`collisionAvoidanceDistance = (rand()%6)*k ...`), không có đẩy hay trượt. Khi bị kẹt,
-    unit bị teleport về tâm ô.
-  - Không có cơ chế đẩy unit khác (push-aside).
+### 3.1 [Đã port] Mô hình di chuyển
+- **Gốc:** `RGE_Moving_Object::doMove` / `doTrivialMove` (`move_obj.cpp`):
+  - Đạt **tốc độ tối đa ngay lập tức** (không gia tốc liên tục kiểu RVO/SC2).
+  - Góc di chuyển lượng tử hoá theo **8 facet** (`boundAngle`), quay theo `turn_speed`.
+  - Nếu bước kế tiếp không đi được (`PathingSystem::passable`), unit **dừng lại và chờ** khoảng ngẫu
+    nhiên (`collisionAvoidanceDistance` dùng `MsvcRand`), không có cơ chế đẩy đồng minh đang đứng
+    yên (`push-aside`); nếu bị chặn khi đã ở gần mục tiêu (`< 0.5`) thì coi như tới nơi.
+- **Rust (hiện tại):** Đã gỡ bỏ hoàn toàn mô hình SC2 (`apply_push_aside`, `step_along_path`,
+  `step_toward`, `brake_vel`, `hex_formation_offsets`) và port `MovePhase`, `do_move`,
+  `do_trivial_move`, `bound_angle`, `facet_from_angle` trong `world.rs` cùng `turn_speed` trong
+  `types.rs`. Sai khác nhỏ còn lại chỉ ở một số trường hợp DAT fallback có `turn_speed == 0` hoặc
+  chi tiết animation sprite từng unit.
 
-### 3.2 [P0] Va chạm giữa các unit
-- **Gốc:** `PathingSystem::passable` (`pathsys.cpp:1029`) dùng **obstruction map độ phân giải 1/4
-  ô** (`obstructionValue`, `ObstructionMasks`). Mỗi unit có `radius_z > 0` chiếm một hộp
-  `radius_x × radius_y` (`addToObstructionMap`). Ngoài ra còn kiểm tra passability theo bảng
-  `terrains[master.terrain][terrain_type]`, có ngoại lệ terrain và border/underlay.
-- **Rust:** chỉ có lưới `blocked` theo từng ô (`map.rs:123`). Unit không chặn đường đi, chỉ né mềm
-  bằng lực đẩy.
+### 3.2 [Đã port] Va chạm giữa các unit
+- **Gốc:** `PathingSystem::passable` (`pathsys.cpp`) dùng **obstruction map độ phân giải 1/4 ô**
+  (`ObstructionMap` 2-bit packed). Mỗi unit có `radius_z > 0` chiếm vùng `radius_x × radius_y`,
+  còn farm có `radius_z = 0.0` nên đi qua được.
+- **Rust (hiện tại):** Đã port `ObstructionMap` 1/4 ô vào `pathfinding.rs` và bảo trì tự động
+  trong `world.rs` (`add/remove_entity_to_obstruction`, `register_static_tiles`, `teleport_entity`,
+  `mark_entity_dying`), đồng thời cập nhật `collision_size` và `radius_z` cho toàn bộ 27 `UnitKind`
+  theo RoR DAT (`Farm` có `radius_z = 0.0`). `TileMap.blocked` vẫn được giữ cho tường tổng hợp
+  trong test khi `static_tile_count == 0`, còn entity thật dùng `ObstructionMap` 1/4 ô. Sai khác
+  còn lại là chưa dùng đầy đủ bảng passability theo cặp terrain-unit như bản gốc.
 
-### 3.3 [P1] Tìm đường
-- **Gốc:** `PathingSystem::findTilePath` (`pathsys.cpp:210`). A* theo ô, có `actionRange`
-  (`dist < actionRange*scale` là coi như tới nơi), có kiểm tra va chạm, `unobstructible` theo
-  player/group. Số lần tìm đường bị **giới hạn mỗi player mỗi update**
-  (`availablePathingAttempts`, `pathingAttemptCapValue`, `WaitingOnPathingCap`). `continueCounter`
-  bằng 25 với người, 15 với AI. Khi đi theo path dài, unit tìm đường lại từng đoạn. Có `zone_map`
-  (`zone_map.cpp`) để biết hai điểm có thông nhau không.
-- **Rust:** A* 8 hướng với octile, giới hạn số node, làm mượt path bằng string-pulling và LOS, có
-  đường đi thẳng nhanh khi không có vật cản (`pathfinding.rs:252`). Đường đi sinh ra khác bản gốc.
+### 3.3 [Đã port] Tìm đường
+- **Gốc:** `PathingSystem::findTilePath` (`pathsys.cpp`) dùng swept-AABB A* trên ô kết hợp
+  `ObstructionMap` 1/4 ô và `ZoneMap` (`zone_map.cpp`, 4-connected). Có `actionRange`, early exit
+  khi chạm mục tiêu (`hit_target`), fallback đường đi tốt nhất một phần (`MGP_bestTraversedPath`),
+  nén các bước thẳng hàng (collinear compression), mảng `facet` dùng generation counter, và giới hạn
+  số lần tìm đường mỗi player mỗi tick.
+- **Rust (hiện tại):** Đã port `ObstructionMap`, `ZoneMap`, `PathingSystem`, `TilePathParams` vào
+  `pathfinding.rs` và giới hạn `PlayerState::pathing_attempts` (5 lần/tick) cùng `find_path_for_entity`
+  / `can_path` trong `world.rs`.
 
-### 3.4 [P1] Di chuyển theo nhóm
-- **Gốc:** `RGE_Command::do_command_move` (`Command.cpp:322`). Nếu khung bao của cả nhóm
-  ≤ **8 ô** theo cả hai trục (`g_command_group_extent_limit = 8.0`) thì mỗi unit tới
-  `click + (pos − centroid)`, tức là giữ đội hình. Nếu không thì tất cả tới **cùng một điểm**. Các
-  unit trong nhóm được `addToPathingGroup` với nhau để không chặn nhau.
-- **Rust:** `compute_group_goals` (`world.rs:2537`) làm gần như ngược lại: nhóm *trải rộng* thì giữ
-  offset, nhóm *gần* thì xếp đội hình lục giác. Ngoài ra còn có "magic box", `stuck_ticks` và luật
-  "dừng khi đồng đội đã tới" do engine tự đặt ra.
+### 3.4 [Đã port] Di chuyển theo nhóm
+- **Gốc:** `RGE_Command::do_command_move` (`Command.cpp`): nếu khung bao cả nhóm <= **8 ô** theo cả
+  hai trục thì giữ offset quanh trọng tâm (`click + (pos - centroid)`), nếu > 8 ô thì tất cả tới
+  **cùng một điểm**, đồng thời thêm vào `pathing_group` để bỏ qua va chạm lẫn nhau khi tìm đường.
+- **Rust (hiện tại):** Đã port đúng quy tắc 8 ô và `pathing_group` trong `issue_group_move`
+  (`world.rs`).
 
 ### 3.5 [P2] Tốc độ
 - **Rust:** villager ×1.3 (Assyrian/Yamato), infantry ×1.2 (Greek), gazelle đang chạy ×1.45, lion
@@ -284,13 +284,20 @@ hệ thống sau cần làm lại theo mô hình gốc:
 - **Rust:** sát thương 4.5, hồi 1.25 s, tầm 2.6, projectile slp 243 đều viết cứng
   (`world.rs:1465-1480`).
 
-### 4.5 [P1] Điểm trả tài nguyên
-- **Gốc:** lấy theo `drop_site` hoặc `backup_drop_site` của master villager-task.
-  `find_by_master_ids` chọn cái gần nhất, có thể giới hạn cùng zone (`act_gath.cpp:170`). Khi tới
-  nơi trong khoảng `distance_to_object <= 1.0` thì cộng `attribute_amount_held` vào
-  `player.attributes[attribute_type3 hoặc attribute_type_held]`. Nếu không tới được thì chờ 3 s.
-- **Rust:** quy tắc viết cứng trong `accepts_dropoff` (`types.rs:449`), khoảng cách hình tròn
-  `drad + 1.05`.
+### 4.5 [Đã port một phần] Điểm trả tài nguyên và chọn tài nguyên kế tiếp
+- **Gốc:**
+  - Lấy điểm trả theo `drop_site` hoặc `backup_drop_site` của task, kiểm tra trong khoảng
+    `distance_to_object <= 1.0`. Nếu điểm trả bị chặn không vào được thì chờ **3 s** trước khi
+    chuyển sang xử lý/thử lại.
+  - Sau khi trả tài nguyên, `RGE_Action_Gather` quay về `res_pos` (state 11) trước khi tìm đối
+    tượng kế tiếp (state 3), chọn bằng `closestResourceObject`: dùng khoảng cách octile trong tầm
+    `los + 5`, bỏ qua các đối tượng trong `excludeList` (tối đa 100) và chỉ nhận đối tượng kiểm
+    tra `can_path` đi được tới cạnh trống.
+- **Rust (hiện tại):** Đã port máy trạng thái `GatherPhase` (states 3/4/8/11) trong `world.rs` bao
+  gồm khoảng cách hộp `<= 1.0`, timer chờ **3 s** khi điểm trả bị chặn, quay lại `res_pos`, và
+  `closest_resource_object` (`los + 5`, `exclude_list` tối đa 100, `can_path`). Sai khác nhỏ còn
+  lại: việc xác định công trình nhận tài nguyên vẫn kiểm tra theo cấu trúc unit hiện có trong
+  `types.rs` thay vì đọc toàn bộ bảng task `drop_site` / `backup_drop_site`.
 
 ### 4.6 [P1] Xác thú và tài nguyên khi chết
 - **Gốc:** `RGE_Static_Object::update` (`stat_obj.cpp:1166`). Ở state DYING/DEAD, nếu vẫn còn
@@ -611,6 +618,20 @@ Còn lệch:
 - Vertex elevation của client lấy max 4 ô kề, rồi qua `smooth_elevations`, nên dáng dốc có thể
   khác `get_tile_type` ở chỗ yên ngựa.
 - Mỗi ô chỉ giữ một tài nguyên tĩnh; object thứ hai trên cùng ô bị bỏ.
+
+**Ruins và artifact (2026-11-28):** đã thêm theo `TRIBE_World::new_game` (`tworld.cpp:729`):
+game random đặt 5 artifact (159) và/hoặc 5 ruins (158), mỗi loại xác suất 50%
+(`rand() % 100 < 50`), bằng `add_quick_obj(id, 5, map_width / 5)` (land -1, cách nhau ≥ width/5).
+Luồng `rand()` được nối tiếp sau map, nhưng chưa xác nhận được trong gốc còn lệnh `rand()` nào
+chen giữa map và bước này. Chiếm:
+- Nhìn thấy lần đầu (`capture_flag`, `com_obj.cpp:450`): object Gaia về tay người chơi **người**
+  có id nhỏ nhất đang nhìn thấy ô đó. Cờ chỉ xoá khi kiểu chiếm này xảy ra, nên ruins mà AI đã chiếm
+  từ Gaia vẫn bị người chơi người lấy khi nhìn thấy (giữ như gốc).
+- `TRIBE_Action_Artifact` (`tact_art.cpp`): cứ 3 s, nếu đúng một người chơi có object active
+  trong hộp `radius + 1` quanh nó thì người đó lấy.
+- Thắng: cả đội giữ đủ artifact hoặc đủ ruins thì đếm ngược 2000 "năm", 2 năm mỗi giây
+  (`tworld.cpp:965`).
+- Ruins và artifact không bị tấn công, không tính dân số, không tính khi xét còn sống.
 
 ### 10.2 [P2] Thiếu nội dung
 Chưa có: nước và tàu, cá, vách đá (cliff), tường, priest và convert, siege, ruins/artifact, trade,

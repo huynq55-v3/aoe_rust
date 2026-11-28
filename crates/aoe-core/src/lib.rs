@@ -19,14 +19,15 @@ pub use config::{
 pub use fog::{FogOfWar, FogState};
 pub use map::{TerrainKind, TileMap};
 pub use sim::{AiSchedule, MsvcRand, Notify, SimClock, SimConfig};
-pub use pathfinding::{
-    PATH_CLEARANCE, SpatialGrid, find_path, has_line_of_sight, resolve_tile_collision,
-};
+pub use pathfinding::{ObstructionMap, PathingSystem, SpatialGrid, ZoneMap, find_path};
 pub use types::{
     Age, EntityId, PlayerId, ResourceType, Resources, TICK_DT, TICK_RATE, UnitKind, UnitStats,
     UnitStatsTable, VillagerAction, VillagerRole, VillagerTaskGraphics,
 };
-pub use world::{Entity, EntityState, PlayerState, Projectile, TrainJob, TrainJobKind, World};
+pub use world::{
+    Entity, EntityState, GatherPhase, MovePhase, PlayerState, Projectile, TrainJob, TrainJobKind,
+    World,
+};
 
 #[cfg(test)]
 mod tests {
@@ -476,65 +477,70 @@ mod tests {
     }
 
     #[test]
-    fn string_pulling_produces_single_straight_segment_on_open_ground() {
-        let map = TileMap::new(32, 32);
-        let goal = Vec2::new(19.8, 11.4);
-        let path = find_path(&map, Vec2::new(4.3, 5.7), goal, 900);
-        assert_eq!(path.len(), 1, "Open ground should collapse to 1 straight segment");
-        assert!(path[0].distance(goal) < 1e-4);
-    }
-
-    #[test]
-    fn string_pulling_collapses_wall_detour_to_minimal_corners() {
-        let mut map = TileMap::new(24, 24);
-        for y in 6..18 {
-            map.set_blocked(10, y, true);
-        }
-        let goal = Vec2::new(15.5, 11.5);
-        let path = find_path(&map, Vec2::new(5.5, 11.5), goal, 900);
-        assert!(!path.is_empty());
-        assert!(
-            path.len() <= 4,
-            "String-pulling should collapse detour into <= 4 minimal corners, got {}",
-            path.len()
+    fn genie_astar_compresses_collinear_steps_and_routes_around_walls() {
+        let open = TileMap::new(32, 32);
+        let goal = Vec2::new(19.5, 5.5);
+        let open_path = find_path(&open, Vec2::new(4.5, 5.5), goal, 900);
+        assert_eq!(
+            open_path.len(),
+            1,
+            "Straight horizontal move compresses collinear tiles to 1 final waypoint"
         );
-        for wp in &path {
-            assert!(map.is_walkable(wp.x as i32, wp.y as i32));
+        assert!(open_path[0].distance(goal) < 1e-4);
+
+        let mut walled = TileMap::new(24, 24);
+        for y in 6..18 {
+            walled.set_blocked(10, y, true);
         }
-        assert!(path.last().unwrap().distance(goal) < 1e-4);
+        let wall_goal = Vec2::new(15.5, 11.5);
+        let wall_path = find_path(&walled, Vec2::new(5.5, 11.5), wall_goal, 900);
+        assert!(!wall_path.is_empty());
+        for wp in &wall_path {
+            assert!(walled.is_walkable(wp.x as i32, wp.y as i32));
+        }
+        assert!(wall_path.last().unwrap().distance(wall_goal) < 1e-4);
     }
 
     #[test]
-    fn circle_collision_slides_around_corner_and_seals_diagonal_gap() {
-        let mut map = TileMap::new(18, 18);
-        map.set_blocked(8, 8, true);
-        let old = Vec2::new(7.72, 8.35);
-        let slid = resolve_tile_collision(&map, old, Vec2::new(8.05, 8.65), 0.28);
-        assert!(map.is_walkable(slid.x.floor() as i32, slid.y.floor() as i32));
-        assert!(slid.y > old.y + 0.05, "Expected smooth tangential Y slide, got {slid:?}");
-        let closest = Vec2::new(slid.x.clamp(8.0, 9.0), slid.y.clamp(8.0, 9.0));
-        assert!(slid.distance(closest) >= 0.279);
-
-        // Sealed diamond |dx| + |dy| == 3 around (8, 8)
-        let mut sealed = TileMap::new(18, 18);
+    fn genie_sealed_diagonal_enclosure_cannot_be_crossed() {
+        let mut world = World::new(GameConfig::solo(CivChoice::Fixed(CivId::Greek), 21), None);
+        world.retain_entities(|_| false);
+        let (cx, cy) = (20i32, 20i32);
         for dy in -4i32..=4 {
             for dx in -4i32..=4 {
-                if dx.abs() + dy.abs() == 3 {
-                    sealed.set_blocked(8 + dx, 8 + dy, true);
-                }
+                let d = dx.abs() + dy.abs();
+                world.map.set_blocked(cx + dx, cy + dy, d == 3);
             }
         }
-        let mut pos = Vec2::new(9.97, 9.97);
-        for _ in 0..300 {
-            let dir = (Vec2::new(15.0, 15.0) - pos).normalize();
-            pos = resolve_tile_collision(&sealed, pos, pos + dir * 0.06, 0.28);
+        let start = Vec2::new(cx as f32 + 1.97, cy as f32 + 1.97);
+        let u = world.spawn_entity(
+            PlayerId::PLAYER1,
+            UnitKind::Clubman,
+            start,
+            0,
+            1.0,
+            (cx + 1, cy + 1),
+        );
+        world.step(&[(
+            PlayerId::PLAYER1,
+            Command::Move {
+                units: vec![u],
+                target: Vec2::new(cx as f32 + 10.5, cy as f32 + 10.5),
+            },
+        )]);
+        for _ in 0..400 {
+            world.step(&[]);
         }
-        let manhattan = (pos.x.floor() as i32 - 8).abs() + (pos.y.floor() as i32 - 8).abs();
-        assert!(manhattan < 3, "Escaped sealed diagonal gap to {pos:?}");
+        let p = world.entity(u).unwrap().pos;
+        let manhattan = (p.x.floor() as i32 - cx).abs() + (p.y.floor() as i32 - cy).abs();
+        assert!(
+            manhattan < 3,
+            "Unit escaped sealed diagonal diamond to {p:?} (manhattan {manhattan})"
+        );
     }
 
     #[test]
-    fn idle_ally_yields_to_passing_unit() {
+    fn idle_ally_does_not_get_pushed_aside_mover_routes_around() {
         let mut world = World::new(GameConfig::solo(CivChoice::Fixed(CivId::Greek), 31), None);
         for y in 36..=44 {
             for x in 34..=46 {
@@ -544,7 +550,7 @@ mod tests {
         world.retain_entities(|e| {
             !(e.pos.x >= 34.0 && e.pos.x <= 46.0 && e.pos.y >= 36.0 && e.pos.y <= 44.0)
         });
-        let idle_start = Vec2::new(40.0, 40.0);
+        let idle_start = Vec2::new(40.5, 40.5);
         let idle_vil = world.spawn_entity(
             PlayerId::PLAYER1,
             UnitKind::Villager,
@@ -556,12 +562,12 @@ mod tests {
         let mover = world.spawn_entity(
             PlayerId::PLAYER1,
             UnitKind::Clubman,
-            Vec2::new(37.5, 40.0),
+            Vec2::new(37.5, 40.5),
             0,
             1.0,
             (37, 40),
         );
-        let target = Vec2::new(43.0, 40.0);
+        let target = Vec2::new(43.5, 40.5);
         world.step(&[(
             PlayerId::PLAYER1,
             Command::Move {
@@ -569,93 +575,100 @@ mod tests {
                 target,
             },
         )]);
-        for _ in 0..150 {
+        for _ in 0..250 {
             world.step(&[]);
         }
         let vil_pos = world.entity(idle_vil).unwrap().pos;
         let mover_pos = world.entity(mover).unwrap().pos;
         assert!(
-            vil_pos.distance(idle_start) > 0.15,
-            "Idle ally should step aside cleanly, stayed at {vil_pos:?}"
+            vil_pos.distance(idle_start) < 1e-4,
+            "Idle ally must stay stationary (no SC2 push-aside), moved to {vil_pos:?}"
         );
         assert!(
-            mover_pos.distance(target) < 0.6,
-            "Moving ally should reach target smoothly, ended at {mover_pos:?}"
+            mover_pos.distance(target) < 0.9,
+            "Moving ally should route around idle blocker to target, ended at {mover_pos:?}"
         );
     }
 
     #[test]
-    fn group_move_magic_box_and_group_arrival_settles_cleanly() {
+    fn group_move_preserves_offsets_within_8_tiles_and_converges_beyond_8() {
         let mut world = World::new(GameConfig::solo(CivChoice::Fixed(CivId::Roman), 55), None);
-        for y in 8..36 {
-            for x in 8..36 {
+        for y in 8..42 {
+            for x in 8..42 {
                 world.map.set_blocked(x, y, false);
             }
         }
         world.retain_entities(|e| {
-            !(e.pos.x >= 8.0 && e.pos.x <= 36.0 && e.pos.y >= 8.0 && e.pos.y <= 36.0)
+            !(e.pos.x >= 8.0 && e.pos.x <= 42.0 && e.pos.y >= 8.0 && e.pos.y <= 42.0)
         });
-        let mut ids = Vec::new();
-        for r in 0..3 {
-            for c in 0..3 {
-                let p = Vec2::new(12.0 + c as f32 * 2.5, 12.0 + r as f32 * 2.5);
-                ids.push(world.spawn_entity(
-                    PlayerId::PLAYER1,
-                    UnitKind::Clubman,
-                    p,
-                    0,
-                    1.0,
-                    (p.x as i32, p.y as i32),
-                ));
-            }
-        }
-        let far = Vec2::new(28.0, 28.0);
+
+        // Bounding box <= 8.0 tiles: preserve offsets relative to centroid
+        let u0 = world.spawn_entity(
+            PlayerId::PLAYER1,
+            UnitKind::Clubman,
+            Vec2::new(12.5, 12.5),
+            0,
+            1.0,
+            (12, 12),
+        );
+        let u1 = world.spawn_entity(
+            PlayerId::PLAYER1,
+            UnitKind::Clubman,
+            Vec2::new(16.5, 12.5),
+            0,
+            1.0,
+            (16, 12),
+        );
         world.step(&[(
             PlayerId::PLAYER1,
             Command::Move {
-                units: ids.clone(),
-                target: far,
+                units: vec![u0, u1],
+                target: Vec2::new(26.5, 22.5),
             },
         )]);
-        for _ in 0..560 {
+        for _ in 0..500 {
             world.step(&[]);
         }
-        for &id in &ids {
-            assert!(
-                matches!(world.entity(id).unwrap().state, EntityState::Idle),
-                "Magic box unit did not settle cleanly"
-            );
-        }
-        let p0 = world.entity(ids[0]).unwrap().pos;
-        let p8 = world.entity(ids[8]).unwrap().pos;
+        let p0 = world.entity(u0).unwrap().pos;
+        let p1 = world.entity(u1).unwrap().pos;
         assert!(
-            p0.distance(p8) > 4.0,
-            "Long move should preserve spread via Magic Box (got dist {})",
-            p0.distance(p8)
+            (p1.x - p0.x) > 3.0,
+            "Tight group (<= 8 tiles) should preserve relative offset, got {p0:?} vs {p1:?}"
         );
 
-        // Short click collapses smoothly into cohesive cluster without jittering
+        // Bounding box > 8.0 tiles: converge on the click target
+        let w0 = world.spawn_entity(
+            PlayerId::PLAYER1,
+            UnitKind::Clubman,
+            Vec2::new(12.5, 32.5),
+            0,
+            1.0,
+            (12, 32),
+        );
+        let w1 = world.spawn_entity(
+            PlayerId::PLAYER1,
+            UnitKind::Clubman,
+            Vec2::new(22.5, 32.5),
+            0,
+            1.0,
+            (22, 32),
+        );
+        let converge = Vec2::new(34.5, 32.5);
         world.step(&[(
             PlayerId::PLAYER1,
             Command::Move {
-                units: ids.clone(),
-                target: far,
+                units: vec![w0, w1],
+                target: converge,
             },
         )]);
-        for _ in 0..250 {
+        for _ in 0..600 {
             world.step(&[]);
         }
-        for &id in &ids {
-            let e = world.entity(id).unwrap();
-            assert!(
-                matches!(e.state, EntityState::Idle),
-                "Cohesive group unit did not settle"
-            );
-            assert!(
-                e.pos.distance(far) < 2.5,
-                "Unit {id:?} too far from cohesive target: {:?}",
-                e.pos
-            );
-        }
+        let q0 = world.entity(w0).unwrap().pos;
+        let q1 = world.entity(w1).unwrap().pos;
+        assert!(
+            q0.distance(q1) < 2.0 && q0.distance(converge) < 1.5 && q1.distance(converge) < 1.5,
+            "Wide group (> 8 tiles) should converge on target {converge:?}, got {q0:?} and {q1:?}"
+        );
     }
 }

@@ -195,10 +195,14 @@ pub enum UnitKind {
     Gazelle,
     Elephant,
     Lion,
+    /// Gaia `Artifact_Ruins1` (158): captured by standing next to it (`TRIBE_Action_Artifact`).
+    Ruins,
+    /// Gaia `Artifact1` (159): a slow movable artifact, captured the same way.
+    Artifact,
 }
 
 impl UnitKind {
-    pub const ALL: [UnitKind; 27] = [
+    pub const ALL: [UnitKind; 29] = [
         UnitKind::Villager,
         UnitKind::Clubman,
         UnitKind::Axeman,
@@ -226,6 +230,8 @@ impl UnitKind {
         UnitKind::Gazelle,
         UnitKind::Elephant,
         UnitKind::Lion,
+        UnitKind::Ruins,
+        UnitKind::Artifact,
     ];
 
     pub fn display_name(self) -> &'static str {
@@ -257,6 +263,8 @@ impl UnitKind {
             UnitKind::Gazelle => "Gazelle",
             UnitKind::Elephant => "Elephant",
             UnitKind::Lion => "Lion",
+            UnitKind::Ruins => "Ruins",
+            UnitKind::Artifact => "Artifact",
         }
     }
 
@@ -289,6 +297,8 @@ impl UnitKind {
             UnitKind::Gazelle => 65,
             UnitKind::Elephant => 48,
             UnitKind::Lion => 126,
+            UnitKind::Ruins => 158,
+            UnitKind::Artifact => 159,
         }
     }
 
@@ -358,7 +368,13 @@ impl UnitKind {
                 | UnitKind::Gazelle
                 | UnitKind::Elephant
                 | UnitKind::Lion
+                | UnitKind::Artifact
         )
+    }
+
+    /// Object group 1 (`OBJECT_GROUP_ARTIFACT`): ruins and artifacts.
+    pub fn is_artifact(self) -> bool {
+        matches!(self, UnitKind::Ruins | UnitKind::Artifact)
     }
 
     pub fn is_wildlife(self) -> bool {
@@ -502,6 +518,8 @@ pub struct UnitStats {
     pub train_time_sec: f32,
     pub build_time_sec: f32,
     pub radius: f32,
+    pub radius_z: f32,
+    pub turn_speed: f32,
     pub initial_resource: f32,
     pub decay_rate: f32,
     pub standing_graphic: i16,
@@ -915,6 +933,18 @@ fn apply_dat_unit(st: &mut UnitStats, u: &aoe_assets::DatUnit, kind: UnitKind) {
     if u.reload_time > 0.0 {
         st.reload_time = u.reload_time;
     }
+    let rx = u.collision_size.0.max(u.collision_size.1);
+    if rx > 0.0 {
+        st.radius = rx;
+    }
+    if kind == UnitKind::Farm {
+        st.radius_z = 0.0;
+    } else if u.static_ext.radius_z > 0.0 {
+        st.radius_z = u.static_ext.radius_z;
+    }
+    if u.moving_ext.turn_speed >= 0.0 {
+        st.turn_speed = u.moving_ext.turn_speed;
+    }
     if u.standing_graphic >= 0 {
         st.standing_graphic = u.standing_graphic;
     }
@@ -1005,7 +1035,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(50.0, 0.0, 0.0, 0.0),
             train_time_sec: 16.0,
             build_time_sec: 0.0,
-            radius: 0.25,
+            radius: 0.2,
+            radius_z: 1.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 285,
@@ -1030,7 +1062,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(50.0, 0.0, 0.0, 0.0),
             train_time_sec: 18.0,
             build_time_sec: 0.0,
-            radius: 0.28,
+            radius: 0.3,
+            radius_z: 1.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 304,
@@ -1055,7 +1089,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(50.0, 0.0, 0.0, 0.0),
             train_time_sec: 18.0,
             build_time_sec: 0.0,
-            radius: 0.28,
+            radius: 0.3,
+            radius_z: 1.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 305,
@@ -1080,7 +1116,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(40.0, 0.0, 0.0, 10.0),
             train_time_sec: 18.0,
             build_time_sec: 0.0,
-            radius: 0.26,
+            radius: 0.3,
+            radius_z: 1.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 854,
@@ -1105,7 +1143,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(35.0, 0.0, 15.0, 0.0),
             train_time_sec: 20.0,
             build_time_sec: 0.0,
-            radius: 0.28,
+            radius: 0.3,
+            radius_z: 1.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 306,
@@ -1130,7 +1170,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(40.0, 20.0, 0.0, 0.0),
             train_time_sec: 20.0,
             build_time_sec: 0.0,
-            radius: 0.28,
+            radius: 0.3,
+            radius_z: 1.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 281,
@@ -1155,7 +1197,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(40.0, 70.0, 0.0, 0.0),
             train_time_sec: 26.0,
             build_time_sec: 0.0,
-            radius: 0.42,
+            radius: 0.48,
+            radius_z: 1.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 293,
@@ -1180,7 +1224,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(100.0, 0.0, 0.0, 0.0),
             train_time_sec: 22.0,
             build_time_sec: 0.0,
-            radius: 0.36,
+            radius: 0.4,
+            radius_z: 1.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 315,
@@ -1205,7 +1251,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(40.0, 60.0, 0.0, 0.0),
             train_time_sec: 24.0,
             build_time_sec: 0.0,
-            radius: 0.42,
+            radius: 0.48,
+            radius_z: 1.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 292,
@@ -1230,7 +1278,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(70.0, 0.0, 80.0, 0.0),
             train_time_sec: 26.0,
             build_time_sec: 0.0,
-            radius: 0.38,
+            radius: 0.4,
+            radius_z: 1.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 289,
@@ -1255,7 +1305,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(0.0, 200.0, 0.0, 0.0),
             train_time_sec: 0.0,
             build_time_sec: 32.0,
-            radius: 1.45,
+            radius: 1.5,
+            radius_z: 2.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 598,
@@ -1280,7 +1332,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(0.0, 30.0, 0.0, 0.0),
             train_time_sec: 0.0,
             build_time_sec: 12.0,
-            radius: 0.95,
+            radius: 1.0,
+            radius_z: 2.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 817,
@@ -1305,7 +1359,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(0.0, 125.0, 0.0, 0.0),
             train_time_sec: 0.0,
             build_time_sec: 18.0,
-            radius: 1.4,
+            radius: 1.5,
+            radius_z: 2.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 13,
@@ -1330,7 +1386,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(0.0, 120.0, 0.0, 0.0),
             train_time_sec: 0.0,
             build_time_sec: 16.0,
-            radius: 1.4,
+            radius: 1.5,
+            radius_z: 2.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 228,
@@ -1355,7 +1413,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(0.0, 120.0, 0.0, 0.0),
             train_time_sec: 0.0,
             build_time_sec: 16.0,
-            radius: 1.4,
+            radius: 1.5,
+            radius_z: 2.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 515,
@@ -1380,7 +1440,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(0.0, 150.0, 0.0, 0.0),
             train_time_sec: 0.0,
             build_time_sec: 20.0,
-            radius: 1.4,
+            radius: 1.5,
+            radius_z: 2.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 238,
@@ -1405,7 +1467,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(0.0, 150.0, 0.0, 0.0),
             train_time_sec: 0.0,
             build_time_sec: 20.0,
-            radius: 1.4,
+            radius: 1.5,
+            radius_z: 2.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 242,
@@ -1430,7 +1494,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(0.0, 150.0, 0.0, 0.0),
             train_time_sec: 0.0,
             build_time_sec: 20.0,
-            radius: 1.4,
+            radius: 1.5,
+            radius_z: 2.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 475,
@@ -1455,7 +1521,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(0.0, 0.0, 0.0, 150.0),
             train_time_sec: 0.0,
             build_time_sec: 22.0,
-            radius: 0.9,
+            radius: 1.0,
+            radius_z: 2.0,
+            turn_speed: 0.0,
             initial_resource: 0.0,
             decay_rate: 0.0,
             standing_graphic: 826,
@@ -1480,7 +1548,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: cost(0.0, 75.0, 0.0, 0.0),
             train_time_sec: 0.0,
             build_time_sec: 14.0,
-            radius: 1.3,
+            radius: 1.5,
+            radius_z: 0.0,
+            turn_speed: 0.0,
             initial_resource: 250.0,
             decay_rate: 0.0,
             standing_graphic: 273,
@@ -1506,6 +1576,8 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             train_time_sec: 0.0,
             build_time_sec: 0.0,
             radius: 0.35,
+            radius_z: 2.0,
+            turn_speed: 0.0,
             initial_resource: 75.0,
             decay_rate: 0.0,
             standing_graphic: 601,
@@ -1531,6 +1603,8 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             train_time_sec: 0.0,
             build_time_sec: 0.0,
             radius: 0.32,
+            radius_z: 1.0,
+            turn_speed: 0.0,
             initial_resource: 150.0,
             decay_rate: 0.0,
             standing_graphic: 333,
@@ -1556,6 +1630,8 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             train_time_sec: 0.0,
             build_time_sec: 0.0,
             radius: 0.45,
+            radius_z: 1.0,
+            turn_speed: 0.0,
             initial_resource: 400.0,
             decay_rate: 0.0,
             standing_graphic: 477,
@@ -1581,6 +1657,8 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             train_time_sec: 0.0,
             build_time_sec: 0.0,
             radius: 0.45,
+            radius_z: 1.0,
+            turn_speed: 0.0,
             initial_resource: 250.0,
             decay_rate: 0.0,
             standing_graphic: 478,
@@ -1605,7 +1683,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: Resources::default(),
             train_time_sec: 0.0,
             build_time_sec: 0.0,
-            radius: 0.25,
+            radius: 0.2,
+            radius_z: 1.0,
+            turn_speed: 0.0,
             initial_resource: 150.0,
             decay_rate: 0.30,
             standing_graphic: 397,
@@ -1630,7 +1710,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: Resources::default(),
             train_time_sec: 0.0,
             build_time_sec: 0.0,
-            radius: 0.45,
+            radius: 0.5,
+            radius_z: 1.0,
+            turn_speed: 0.0,
             initial_resource: 300.0,
             decay_rate: 0.20,
             standing_graphic: 297,
@@ -1655,7 +1737,9 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             cost: Resources::default(),
             train_time_sec: 0.0,
             build_time_sec: 0.0,
-            radius: 0.30,
+            radius: 0.3,
+            radius_z: 1.0,
+            turn_speed: 0.0,
             initial_resource: 100.0,
             decay_rate: 1.00,
             standing_graphic: 462,
@@ -1665,6 +1749,34 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             dying_graphic: 461,
             construction_graphic: -1,
             carcass_graphic: 460,
+        },
+        // DAT 158 / 159 (gaia): 1 HP, no attack, attribute 14 / 7 while owned.
+        UnitKind::Ruins | UnitKind::Artifact => UnitStats {
+            kind,
+            max_hp: 1.0,
+            speed: if kind == UnitKind::Artifact { 1.0 } else { 0.0 },
+            los: if kind == UnitKind::Artifact { 2.0 } else { 4.0 },
+            range: 0.0,
+            reload_time: 0.0,
+            attack: 0.0,
+            armor: 0.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: cost(0.0, 0.0, 0.0, 0.0),
+            train_time_sec: 0.0,
+            build_time_sec: 0.0,
+            radius: if kind == UnitKind::Artifact { 0.35 } else { 1.5 },
+            radius_z: if kind == UnitKind::Artifact { 0.75 } else { 1.5 },
+            turn_speed: 0.0,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: if kind == UnitKind::Artifact { 12 } else { 8 },
+            walking_graphic: -1,
+            attack_graphic: -1,
+            dying_graphic: -1,
+            construction_graphic: -1,
+            running_graphic: -1,
+            carcass_graphic: -1,
         },
     }
 }

@@ -2,9 +2,7 @@ use crate::command::{Command, Observation, ObservedEntity};
 use crate::config::{CivId, GameConfig, RevealMode};
 use crate::fog::{FogOfWar, FogState};
 use crate::map::TileMap;
-use crate::pathfinding::{
-    PATH_CLEARANCE, SpatialGrid, find_path, has_line_of_sight, resolve_tile_collision,
-};
+use crate::pathfinding::{ObstructionMap, PathingSystem, SpatialGrid, TilePathParams, ZoneMap};
 use crate::types::{
     Age, EntityId, PlayerId, ResourceType, Resources, UnitKind, UnitStatsTable, VillagerAction,
     VillagerRole,
@@ -58,6 +56,24 @@ pub struct TrainJob {
     pub started: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MovePhase {
+    #[default]
+    Inactive,
+    Planning,
+    Moving,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum GatherPhase {
+    #[default]
+    MovingToTarget,
+    Turning,
+    Working,
+    MovingToLastPos,
+    Searching,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entity {
     pub id: EntityId,
@@ -74,7 +90,50 @@ pub struct Entity {
     pub state: EntityState,
     pub path: VecDeque<Vec2>,
     pub stuck_ticks: u16,
-    pub move_group_id: u32,
+    #[serde(default)]
+    pub move_phase: MovePhase,
+    #[serde(default)]
+    pub move_goal: Vec2,
+    #[serde(default)]
+    pub move_target_id: Option<EntityId>,
+    #[serde(default)]
+    pub move_target_radius: f32,
+    #[serde(default)]
+    pub move_action_range: f32,
+    #[serde(default)]
+    pub move_speed: f32,
+    #[serde(default)]
+    pub collision_avoidance_dist: f32,
+    #[serde(default)]
+    pub continue_counter: i32,
+    #[serde(default)]
+    pub number_wait_delays: u32,
+    #[serde(default)]
+    pub closest_dist_to_wp: f32,
+    #[serde(default)]
+    pub turn_timer: f32,
+    #[serde(default)]
+    pub facet: u8,
+    #[serde(default)]
+    pub last_facet: u8,
+    #[serde(default)]
+    pub last_facet2: u8,
+    #[serde(default)]
+    pub waiting_to_move: bool,
+    #[serde(default)]
+    pub pathing_group: Vec<EntityId>,
+    #[serde(default)]
+    pub in_obstruction_map: bool,
+    #[serde(default)]
+    pub ob_box: [i32; 4],
+    #[serde(default)]
+    pub gather_phase: GatherPhase,
+    #[serde(default)]
+    pub action_timer: f32,
+    #[serde(default)]
+    pub build_working: bool,
+    #[serde(default)]
+    pub attack_engaged: bool,
     pub attack_cooldown: f32,
     pub anim_time: f32,
     pub prev_anim_time: f32,
@@ -106,9 +165,19 @@ pub struct Entity {
     pub ai_accum_ms: u32,
     /// Timer for periodic AI scans (lion).
     pub ai_scan_ms: u32,
-    /// Set when the gatherer got blocked close to this resource; it may then work from where
-    /// it stands (original arrival rule, see `BLOCKED_ARRIVE_GAP`).
-    pub work_contact: Option<EntityId>,
+    /// Elapsed idle time for military unit target re-acquisition (`idleTimeoutValue = 1500 ms`).
+    #[serde(default)]
+    pub idle_ai_ms: u32,
+    /// `TRIBE_Action_Artifact` timer: the ownership check runs when it runs out (3 s).
+    #[serde(default)]
+    pub artifact_timer: f32,
+    /// `RGE_Combat_Object::capture_flag`: a Gaia artifact goes to the first human player
+    /// who sees it (once).
+    #[serde(default)]
+    pub capture_flag: bool,
+    /// Players that see this object's tile (`Unified_Map_Value`, bit = player id).
+    #[serde(default)]
+    pub seen_mask: u16,
 }
 
 impl Entity {
@@ -121,7 +190,7 @@ impl Entity {
     }
 
     pub fn is_alive_combat_target(&self) -> bool {
-        !self.is_dying() && !self.is_carcass && self.hp > 0.0
+        !self.is_dying() && !self.is_carcass && self.hp > 0.0 && !self.kind.is_artifact()
     }
 
     pub fn is_idle(&self) -> bool {
@@ -169,9 +238,26 @@ pub struct PlayerState {
     pub pop: u16,
     pub pop_cap: u16,
     pub researching_age: Option<Age>,
+    /// Number of pathfinds performed by this player during the current step (`player.cpp:455`).
+    #[serde(default)]
+    pub pathing_attempts: u32,
+    /// `TRIBE_Player::artifact_held_time` / `ruin_held_time`: -1 when not holding all,
+    /// otherwise the "years" left (2000, counting down at 2 per second).
+    #[serde(default = "neg_one")]
+    pub artifact_held_time: f32,
+    #[serde(default = "neg_one")]
+    pub ruin_held_time: f32,
+}
+
+fn neg_one() -> f32 {
+    -1.0
 }
 
 impl PlayerState {
+    pub fn available_pathing_attempts(&self, number_wait_delays: u32) -> bool {
+        self.pathing_attempts < 5 || number_wait_delays > 10
+    }
+
     fn gaia() -> Self {
         Self {
             id: PlayerId::GAIA,
@@ -184,6 +270,9 @@ impl PlayerState {
             pop: 0,
             pop_cap: 0,
             researching_age: None,
+            pathing_attempts: 0,
+            artifact_held_time: -1.0,
+            ruin_held_time: -1.0,
         }
     }
 
@@ -200,6 +289,9 @@ impl PlayerState {
             pop: 0,
             pop_cap: 4,
             researching_age: None,
+            pathing_attempts: 0,
+            artifact_held_time: -1.0,
+            ruin_held_time: -1.0,
         }
     }
 }
@@ -227,12 +319,16 @@ pub struct World {
     pub p1_spawn: Vec2,
     pub p2_spawn: Vec2,
     pub winner: Option<PlayerId>,
+    /// `TRIBE_World::artifact_count` / `ruin_count` (standard victory by holding them all).
+    pub artifact_count: u32,
+    pub ruin_count: u32,
     had_opposing_teams: bool,
     next_entity_id: u32,
     next_proj_id: u32,
-    next_move_group_id: u32,
     id_to_index: HashMap<EntityId, usize>,
     spatial: SpatialGrid,
+    pub path_sys: PathingSystem,
+    pub zone_map: ZoneMap,
     #[allow(dead_code)]
     rng: ChaCha8Rng,
     /// `world_time` / `world_time_delta` / `world_time_delta_seconds`.
@@ -243,8 +339,7 @@ pub struct World {
     player_time_delta: Vec<u32>,
     /// `random_seed`: restored into `rand` at the start of every step, saved at the end.
     random_seed: u32,
-    /// Game RNG (`debug_rand`). Not yet consumed by game logic.
-    #[allow(dead_code)]
+    /// Game RNG (`debug_rand`), used for Genie `collisionAvoidanceDistance` waits.
     rand: MsvcRand,
     next_seq: u64,
 }
@@ -253,17 +348,12 @@ pub struct World {
 /// 6000 ms (`TribeLionUnitAIModule`, see docs/LOGIC_DISCREPANCIES.md 6.3).
 const LION_SCAN_MS: u32 = 200;
 
-/// Gatherer counts as touching its resource when the box gap is at most this (tiles).
-const WORK_TOUCH_GAP: f32 = 0.1;
-/// Original arrival rule for `work_range == 0` gather tasks (`RGE_Moving_Object::doMove` /
-/// `doTrivialMove`): a mover blocked while its box is within half a tile of the target's box
-/// is treated as arrived, and `RGE_Action_Gather` never re-checks distance while working.
-const BLOCKED_ARRIVE_GAP: f32 = 0.5;
-/// Ticks without progress that count as "blocked" for the rule above.
-const BLOCKED_ARRIVE_TICKS: u16 = 3;
+/// Genie drop-off distance threshold (`g_gather_dropoff_distance_threshold = 1.0`, `act_gath.cpp:408`).
+const GATHER_DROPOFF_DISTANCE_THRESHOLD: f32 = 1.0;
 
 /// `RGE_Static_Object::distance_to_object`: gap between two axis-aligned boxes with
 /// half-extents `ra` and `rb`.
+#[inline]
 fn box_gap(a: Vec2, ra: f32, b: Vec2, rb: f32) -> f32 {
     let dx = ((a.x - b.x).abs() - ra - rb).max(0.0);
     let dy = ((a.y - b.y).abs() - ra - rb).max(0.0);
@@ -301,6 +391,13 @@ enum ObjRef {
     Projectile(usize),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MoveOutcome {
+    InProgress,
+    Arrived,
+    Failed,
+}
+
 impl World {
     pub fn new(config: GameConfig, dat: Option<&DatFile>) -> Self {
         let stats = UnitStatsTable::from_dat(dat);
@@ -335,6 +432,7 @@ impl World {
                 players: &players,
                 seed: map_seed,
                 fixed_positions: !config.randomize_positions,
+                random_game: true,
             })
         });
         let (map, spawns, player_spawns) = match &rmm {
@@ -348,6 +446,8 @@ impl World {
         };
         let fog = FogOfWar::new(map.width, map.height, num_players, config.reveal_mode);
         let spatial = SpatialGrid::new(map.width, map.height);
+        let path_sys = PathingSystem::new(map.width, map.height);
+        let zone_map = ZoneMap::build(&map);
 
         let config_seed = config.seed;
         let rng = ChaCha8Rng::seed_from_u64(config.seed ^ 0xA0E1_C100_5EED);
@@ -411,12 +511,15 @@ impl World {
             p1_spawn,
             p2_spawn,
             winner: None,
+            artifact_count: rmm.as_ref().map_or(0, |r| r.artifact_count),
+            ruin_count: rmm.as_ref().map_or(0, |r| r.ruin_count),
             had_opposing_teams,
             next_entity_id: 1,
             next_proj_id: 1,
-            next_move_group_id: 1,
             id_to_index: HashMap::new(),
             spatial,
+            path_sys,
+            zone_map,
             rng,
             clock: SimClock::default(),
             player_turn: 0,
@@ -640,7 +743,28 @@ impl World {
             state: EntityState::Idle,
             path: VecDeque::new(),
             stuck_ticks: 0,
-            move_group_id: 0,
+            move_phase: MovePhase::Inactive,
+            move_goal: Vec2::ZERO,
+            move_target_id: None,
+            move_target_radius: 0.0,
+            move_action_range: 0.4,
+            move_speed: 0.0,
+            collision_avoidance_dist: 0.0,
+            continue_counter: 0,
+            number_wait_delays: 0,
+            closest_dist_to_wp: 100_000.0,
+            turn_timer: 0.0,
+            facet: 0,
+            last_facet: 0xFF,
+            last_facet2: 0xFF,
+            waiting_to_move: false,
+            pathing_group: Vec::new(),
+            in_obstruction_map: false,
+            ob_box: [0; 4],
+            gather_phase: GatherPhase::MovingToTarget,
+            action_timer: 0.0,
+            build_working: false,
+            attack_engaged: false,
             attack_cooldown: 0.0,
             anim_time: 0.0,
             prev_anim_time: 0.0,
@@ -667,9 +791,14 @@ impl World {
             notify: Vec::new(),
             ai_accum_ms: 0,
             ai_scan_ms: 0,
-            work_contact: None,
+            idle_ai_ms: 1500,
+            artifact_timer: 3.0,
+            capture_flag: owner.is_gaia() && kind.is_artifact(),
+            seen_mask: 0,
         });
         self.id_to_index.insert(id, idx);
+        self.add_entity_to_obstruction(idx);
+        self.register_static_tiles(kind, pos, building_tile, true);
         id
     }
 
@@ -756,6 +885,9 @@ impl World {
         }
         self.tick += 1;
         self.rand.srand(self.random_seed);
+        for p in &mut self.players {
+            p.pathing_attempts = 0;
+        }
 
         for e in &mut self.entities {
             e.prev_pos = e.pos;
@@ -774,7 +906,6 @@ impl World {
         let schedule = self.config.sim.ai_schedule;
         let delta = self.clock.delta_ms;
         let mut nearby_buf = Vec::with_capacity(32);
-        let mut push_impulses = vec![Vec2::ZERO; self.entities.len()];
         // Snapshot: objects created during the passes are not updated until next step.
         // (Ownership changes mid-step are not possible yet, so one snapshot serves all
         // players.)
@@ -786,7 +917,7 @@ impl World {
             for obj in order {
                 match obj {
                     ObjRef::Entity(idx) => {
-                        self.update_entity(idx, &mut nearby_buf, &mut push_impulses);
+                        self.update_entity(idx, &mut nearby_buf);
                         if inline_ai {
                             self.run_unit_ai(idx, ai_time, &mut nearby_buf);
                         }
@@ -795,7 +926,6 @@ impl World {
                 }
             }
         }
-        self.apply_push_aside(&push_impulses);
         match schedule {
             AiSchedule::PlayerTurn => {
                 self.player_time_delta[self.player_turn] = 0;
@@ -813,7 +943,9 @@ impl World {
         if self.tick % 3 == 0 {
             self.update_fog();
         }
+        self.update_artifacts();
         self.check_winner();
+        self.check_artifact_victory();
         self.random_seed = self.rand.rand() as u32;
     }
 
@@ -904,7 +1036,7 @@ impl World {
 
     fn has_unit_ai(&self, idx: usize) -> bool {
         let e = &self.entities[idx];
-        e.kind.is_mobile() && !e.is_dying() && !e.is_carcass
+        e.kind.is_mobile() && !e.is_dying() && !e.is_carcass && !e.kind.is_artifact()
     }
 
     /// `UnitAIModule::update(uTime)`: drain notifies, then idle behaviour.
@@ -928,10 +1060,18 @@ impl World {
             && kind.is_military()
             && (!self.config.bronze_age_combat_only || self.player(owner).age >= Age::Bronze)
         {
-            let los = self.stats_for(owner).get(kind).los;
-            let pos = self.entities[idx].pos;
-            if let Some(enemy_id) = self.find_nearest_enemy(owner, pos, los, nearby_buf) {
-                self.entities[idx].state = EntityState::AttackUnit(enemy_id);
+            self.entities[idx].idle_ai_ms =
+                self.entities[idx].idle_ai_ms.saturating_add(ut_ms);
+            if self.entities[idx].idle_ai_ms >= 1500 {
+                let los = self.stats_for(owner).get(kind).los;
+                let eff_range = self.stats_for(owner).get(kind).range.max(0.4);
+                let pos = self.entities[idx].pos;
+                if let Some(enemy_id) = self.find_nearest_enemy(owner, pos, los, nearby_buf) {
+                    let tpos = self.entity(enemy_id).map_or(pos, |e| e.pos);
+                    self.entities[idx].state = EntityState::AttackUnit(enemy_id);
+                    self.entities[idx].attack_engaged = false;
+                    self.start_move_to(idx, tpos, Some(enemy_id), eff_range);
+                }
             }
         }
     }
@@ -941,6 +1081,31 @@ impl World {
         ai_seed(self.config.seed, self.clock.world_time_ms, self.entities[idx].seq)
     }
 
+    fn assign_pathing_group(&mut self, valid: &[usize]) {
+        if valid.len() <= 1 {
+            for &idx in valid {
+                self.entities[idx].waiting_to_move = false;
+                self.entities[idx].pathing_group.clear();
+            }
+            return;
+        }
+        let ids: Vec<EntityId> = valid.iter().map(|&idx| self.entities[idx].id).collect();
+        for (i, &idx) in valid.iter().enumerate() {
+            self.entities[idx].waiting_to_move = true;
+            let pg = &mut self.entities[idx].pathing_group;
+            pg.clear();
+            pg.reserve(ids.len() - 1);
+            for (j, &oid) in ids.iter().enumerate() {
+                if i != j {
+                    pg.push(oid);
+                }
+            }
+        }
+    }
+
+    /// Exact port of `RGE_Command::do_command_move` / `do_command_order` (`Command.cpp:136-461`):
+    /// if the group's bounding box is `<= 8.0` tiles on both axes, preserve offsets from the
+    /// centroid; otherwise converge on `target`. All members share `pathing_group`.
     fn issue_group_move(
         &mut self,
         player: PlayerId,
@@ -962,25 +1127,51 @@ impl World {
         if valid.is_empty() {
             return;
         }
-        let gid = self.next_move_group_id;
-        self.next_move_group_id = self.next_move_group_id.wrapping_add(1).max(1);
-        let goals = self.compute_group_goals(&valid, tgt);
-        for (idx, goal) in valid.into_iter().zip(goals.into_iter()) {
-            let start = self.entities[idx].pos;
-            let path = find_path(&self.map, start, goal, 900);
+
+        let mut goals = vec![tgt; valid.len()];
+        if valid.len() > 1 {
+            let mut min_x = 10_000.0_f32;
+            let mut max_x = -10_000.0_f32;
+            let mut min_y = 10_000.0_f32;
+            let mut max_y = -10_000.0_f32;
+            let mut sum = Vec2::ZERO;
+            for &idx in &valid {
+                let p = self.entities[idx].pos;
+                min_x = min_x.min(p.x);
+                max_x = max_x.max(p.x);
+                min_y = min_y.min(p.y);
+                max_y = max_y.max(p.y);
+                sum += p;
+            }
+            if max_x - min_x <= 8.0 && max_y - min_y <= 8.0 {
+                let centroid = sum / valid.len() as f32;
+                let w = self.map.width as f32;
+                let h = self.map.height as f32;
+                for (i, &idx) in valid.iter().enumerate() {
+                    let rel = self.entities[idx].pos - centroid + tgt;
+                    goals[i] = Vec2::new(
+                        rel.x.clamp(1.0, (w - 0.5).max(1.0)),
+                        rel.y.clamp(1.0, (h - 0.5).max(1.0)),
+                    );
+                }
+            }
+        }
+
+        self.assign_pathing_group(&valid);
+        for (&idx, goal) in valid.iter().zip(goals.into_iter()) {
             let e = &mut self.entities[idx];
             e.state = if attack_move {
                 EntityState::AttackMove(goal)
             } else {
                 EntityState::Move(goal)
             };
-            e.path = VecDeque::from(path);
             e.stuck_ticks = 0;
-            e.move_group_id = gid;
+            e.attack_engaged = false;
             if !attack_move && e.kind == UnitKind::Villager {
                 e.villager_role = VillagerRole::Idle;
                 e.villager_action = VillagerAction::Walking;
             }
+            self.start_move_to(idx, goal, None, 0.4);
         }
     }
 
@@ -1015,23 +1206,25 @@ impl World {
                     return;
                 }
                 let t_pos = self.entities[t_idx].pos;
+                let mut valid = Vec::with_capacity(units.len());
                 for &uid in units {
-                    let Some(idx) = self.entity_index(uid) else {
-                        continue;
-                    };
-                    if self.entities[idx].owner != player
-                        || !self.entities[idx].kind.is_mobile()
-                        || self.entities[idx].is_dying()
+                    if let Some(idx) = self.entity_index(uid)
+                        && self.entities[idx].owner == player
+                        && self.entities[idx].kind.is_mobile()
+                        && !self.entities[idx].is_dying()
                     {
-                        continue;
+                        valid.push(idx);
                     }
-                    let start = self.entities[idx].pos;
-                    let path = find_path(&self.map, start, t_pos, 900);
+                }
+                self.assign_pathing_group(&valid);
+                for idx in valid {
+                    let kind = self.entities[idx].kind;
+                    let eff_range = self.stats_for(player).get(kind).range.max(0.4);
                     let e = &mut self.entities[idx];
                     e.state = EntityState::AttackUnit(*target);
-                    e.path = VecDeque::from(path);
                     e.stuck_ticks = 0;
-                    e.move_group_id = 0;
+                    e.attack_engaged = false;
+                    self.start_move_to(idx, t_pos, Some(*target), eff_range);
                 }
             }
             Command::Gather { units, target } => {
@@ -1053,29 +1246,35 @@ impl World {
                 }
                 let t_kind = target_ent.kind;
                 let t_pos = target_ent.pos;
+                let move_range = if t_kind.is_wildlife() && !target_ent.is_carcass {
+                    2.6
+                } else {
+                    0.4
+                };
+                let mut valid = Vec::with_capacity(units.len());
                 for &uid in units {
-                    let Some(idx) = self.entity_index(uid) else {
-                        continue;
-                    };
-                    if self.entities[idx].owner != player
-                        || self.entities[idx].kind != UnitKind::Villager
-                        || self.entities[idx].is_dying()
+                    if let Some(idx) = self.entity_index(uid)
+                        && self.entities[idx].owner == player
+                        && self.entities[idx].kind == UnitKind::Villager
+                        && !self.entities[idx].is_dying()
                     {
-                        continue;
+                        valid.push(idx);
                     }
-                    let start = self.entities[idx].pos;
-                    let path = find_path(&self.map, start, t_pos, 900);
+                }
+                self.assign_pathing_group(&valid);
+                for idx in valid {
                     let e = &mut self.entities[idx];
                     e.state = EntityState::Gather {
                         target: *target,
                         kind: t_kind,
                         last_pos: t_pos,
                     };
-                    e.path = VecDeque::from(path);
+                    e.gather_phase = GatherPhase::MovingToTarget;
+                    e.action_timer = 0.0;
                     e.stuck_ticks = 0;
-                    e.move_group_id = 0;
                     e.villager_role = role_for_target(t_kind);
                     e.villager_action = VillagerAction::Walking;
+                    self.start_move_to(idx, t_pos, Some(*target), move_range);
                 }
             }
             Command::DropOff { units, dropoff } => {
@@ -1088,6 +1287,7 @@ impl World {
                 }
                 let drop_pos = b.pos;
                 let drop_kind = b.kind;
+                let mut valid = Vec::new();
                 for &uid in units {
                     let Some(idx) = self.entity_index(uid) else {
                         continue;
@@ -1102,6 +1302,11 @@ impl World {
                     if e.carry_amount <= 0.0 || !drop_kind.accepts_dropoff(rt, e.carry_from_hunt) {
                         continue;
                     }
+                    valid.push(idx);
+                }
+                self.assign_pathing_group(&valid);
+                for idx in valid {
+                    let e = &self.entities[idx];
                     let (return_to, res_kind, res_pos) = match e.state {
                         EntityState::Gather {
                             target,
@@ -1116,9 +1321,7 @@ impl World {
                         } => (return_to, res_kind, res_pos),
                         _ => (None, None, e.pos),
                     };
-                    let start = e.pos;
                     let from_hunt = e.carry_from_hunt;
-                    let path = find_path(&self.map, start, drop_pos, 700);
                     let e_mut = &mut self.entities[idx];
                     e_mut.state = EntityState::ReturnResource {
                         dropoff: *dropoff,
@@ -1127,10 +1330,10 @@ impl World {
                         res_pos,
                         from_hunt,
                     };
-                    e_mut.path = VecDeque::from(path);
+                    e_mut.action_timer = 0.0;
                     e_mut.stuck_ticks = 0;
-                    e_mut.move_group_id = 0;
                     e_mut.villager_action = VillagerAction::Carrying;
+                    self.start_move_to(idx, drop_pos, Some(*dropoff), 0.4);
                 }
             }
             Command::Build {
@@ -1156,25 +1359,25 @@ impl World {
                     tile.1 as f32 + fp.1 as f32 * 0.5,
                 );
                 let b_id = self.spawn_entity(player, *kind, center, 0, 0.02, *tile);
+                let mut valid = Vec::with_capacity(builders.len());
                 for &uid in builders {
-                    let Some(idx) = self.entity_index(uid) else {
-                        continue;
-                    };
-                    if self.entities[idx].owner != player
-                        || self.entities[idx].kind != UnitKind::Villager
-                        || self.entities[idx].is_dying()
+                    if let Some(idx) = self.entity_index(uid)
+                        && self.entities[idx].owner == player
+                        && self.entities[idx].kind == UnitKind::Villager
+                        && !self.entities[idx].is_dying()
                     {
-                        continue;
+                        valid.push(idx);
                     }
-                    let start = self.entities[idx].pos;
-                    let path = find_path(&self.map, start, center, 900);
+                }
+                self.assign_pathing_group(&valid);
+                for idx in valid {
                     let e = &mut self.entities[idx];
                     e.state = EntityState::Build(b_id);
-                    e.path = VecDeque::from(path);
+                    e.build_working = false;
                     e.stuck_ticks = 0;
-                    e.move_group_id = 0;
                     e.villager_role = VillagerRole::Builder;
                     e.villager_action = VillagerAction::Walking;
+                    self.start_move_to(idx, center, Some(b_id), 0.4);
                 }
             }
             Command::RepairOrBuild { builders, target } => {
@@ -1186,25 +1389,25 @@ impl World {
                     return;
                 }
                 let center = b.pos;
+                let mut valid = Vec::with_capacity(builders.len());
                 for &uid in builders {
-                    let Some(idx) = self.entity_index(uid) else {
-                        continue;
-                    };
-                    if self.entities[idx].owner != player
-                        || self.entities[idx].kind != UnitKind::Villager
-                        || self.entities[idx].is_dying()
+                    if let Some(idx) = self.entity_index(uid)
+                        && self.entities[idx].owner == player
+                        && self.entities[idx].kind == UnitKind::Villager
+                        && !self.entities[idx].is_dying()
                     {
-                        continue;
+                        valid.push(idx);
                     }
-                    let start = self.entities[idx].pos;
-                    let path = find_path(&self.map, start, center, 900);
+                }
+                self.assign_pathing_group(&valid);
+                for idx in valid {
                     let e = &mut self.entities[idx];
                     e.state = EntityState::Build(*target);
-                    e.path = VecDeque::from(path);
+                    e.build_working = false;
                     e.stuck_ticks = 0;
-                    e.move_group_id = 0;
                     e.villager_role = VillagerRole::Builder;
                     e.villager_action = VillagerAction::Walking;
+                    self.start_move_to(idx, center, Some(*target), 0.4);
                 }
             }
             Command::Train { building, kind } => {
@@ -1280,9 +1483,11 @@ impl World {
                         && self.entities[idx].owner == player
                         && !self.entities[idx].is_dying()
                     {
+                        self.stop_moving(idx);
                         self.entities[idx].state = EntityState::Idle;
-                        self.entities[idx].path.clear();
-                        self.entities[idx].move_group_id = 0;
+                        self.entities[idx].attack_engaged = false;
+                        self.entities[idx].build_working = false;
+                        self.entities[idx].idle_ai_ms = 1500;
                         if self.entities[idx].kind == UnitKind::Villager {
                             self.entities[idx].villager_role = VillagerRole::Idle;
                             self.entities[idx].villager_action = VillagerAction::Idle;
@@ -1348,7 +1553,7 @@ impl World {
                 if front.remaining_sec <= 0.0 {
                     b.train_queue.pop_front();
                     let (near, footprint, rally) = (b.pos, b.kind.footprint(), b.rally_point);
-                    let spawn_pos = self.find_spawn_pos_around(near, footprint);
+                    let spawn_pos = self.find_spawn_pos_around(near, footprint, ukind);
                     let uid = self.spawn_entity(
                         owner,
                         ukind,
@@ -1360,10 +1565,9 @@ impl World {
                     // Count the new unit now so a second building finishing this step sees it.
                     self.players[pidx].pop += 1;
                     if rally.distance(near) > 2.2 {
-                        let path = find_path(&self.map, spawn_pos, rally, 600);
                         if let Some(i) = self.entity_index(uid) {
                             self.entities[i].state = EntityState::Move(rally);
-                            self.entities[i].path = VecDeque::from(path);
+                            self.start_move_to(i, rally, None, 0.4);
                         }
                     }
                 }
@@ -1431,7 +1635,7 @@ impl World {
                         if o.is_dying() || o.is_carcass {
                             continue;
                         }
-                        let is_threat = (!o.owner.is_gaia() && o.kind.is_mobile())
+                        let is_threat = (!o.owner.is_gaia() && o.kind.is_mobile() && !o.kind.is_artifact())
                             || o.kind == UnitKind::Lion;
                         if !is_threat {
                             continue;
@@ -1449,11 +1653,9 @@ impl World {
                             evasive_dist,
                             self.ai_seed_for(idx) as i32,
                         );
-                        let path = find_path(&self.map, pos, goal, 250);
                         self.entities[idx].state = EntityState::Move(goal);
-                        self.entities[idx].path = VecDeque::from(path);
-                        self.entities[idx].move_group_id = 0;
                         self.entities[idx].flee_cooldown = 1.6;
+                        self.start_move_to(idx, goal, None, 0.4);
                     }
                 }
             }
@@ -1477,17 +1679,15 @@ impl World {
                         }
                         if self.entities[idx].aggro_timer <= 0.0 || pos.distance(home) > 28.0 {
                             self.entities[idx].wildlife_aggro = None;
-                            let path = find_path(&self.map, pos, home, 400);
+                            self.entities[idx].attack_engaged = false;
                             self.entities[idx].state = EntityState::Move(home);
-                            self.entities[idx].path = VecDeque::from(path);
-                            self.entities[idx].move_group_id = 0;
+                            self.start_move_to(idx, home, None, 0.4);
                         }
                     } else {
                         self.entities[idx].wildlife_aggro = None;
-                        let path = find_path(&self.map, pos, home, 400);
+                        self.entities[idx].attack_engaged = false;
                         self.entities[idx].state = EntityState::Move(home);
-                        self.entities[idx].path = VecDeque::from(path);
-                        self.entities[idx].move_group_id = 0;
+                        self.start_move_to(idx, home, None, 0.4);
                     }
                 }
             }
@@ -1505,11 +1705,10 @@ impl World {
                     if !keep {
                         let rest_sec = if target_alive.is_none() { 25.0 } else { 1.5 };
                         self.entities[idx].wildlife_aggro = None;
+                        self.entities[idx].attack_engaged = false;
                         self.entities[idx].flee_cooldown = rest_sec;
-                        let path = find_path(&self.map, pos, home, 350);
                         self.entities[idx].state = EntityState::Move(home);
-                        self.entities[idx].path = VecDeque::from(path);
-                        self.entities[idx].move_group_id = 0;
+                        self.start_move_to(idx, home, None, 0.4);
                     }
                 } else if self.entities[idx].flee_cooldown <= 0.0
                     && self.ai_scan_due(idx, ut_ms, LION_SCAN_MS)
@@ -1538,8 +1737,11 @@ impl World {
                         }
                     }
                     if let Some((pid, _)) = player_prey.or(gazelle_prey) {
+                        let ppos = self.entity(pid).map_or(pos, |e| e.pos);
                         self.entities[idx].wildlife_aggro = Some(pid);
+                        self.entities[idx].attack_engaged = false;
                         self.entities[idx].state = EntityState::AttackUnit(pid);
+                        self.start_move_to(idx, ppos, Some(pid), 0.4);
                     }
                 }
             }
@@ -1547,7 +1749,7 @@ impl World {
         }
     }
 
-    fn update_entity(&mut self, idx: usize, nearby_buf: &mut Vec<usize>, push_impulses: &mut [Vec2]) {
+    fn update_entity(&mut self, idx: usize, nearby_buf: &mut Vec<usize>) {
         let dt = self.clock.dt;
         {
             let (pstats, base) = (&self.pstats, &self.stats);
@@ -1566,7 +1768,7 @@ impl World {
         self.update_production_for(idx);
         let mut damages = Vec::new();
         let mut projectiles = Vec::new();
-        self.update_entity_body(idx, nearby_buf, push_impulses, &mut damages, &mut projectiles);
+        self.update_entity_body(idx, nearby_buf, &mut damages, &mut projectiles);
         self.flush_combat(damages, projectiles);
     }
 
@@ -1574,7 +1776,6 @@ impl World {
         &mut self,
         idx: usize,
         nearby_buf: &mut Vec<usize>,
-        push_impulses: &mut [Vec2],
         damages: &mut Vec<PendingDmg>,
         projectiles: &mut Vec<PendingProj>,
     ) {
@@ -1587,16 +1788,13 @@ impl World {
         // Carcass: still a resource while meat remains; rots by the master's decay rate
         // (`RGE_Static_Object::update`, DYING/DEAD branch).
         if self.entities[idx].is_carcass {
+            let decay = self.stats.get(self.entities[idx].kind).decay_rate;
             let e = &mut self.entities[idx];
             e.death_timer += dt;
-            let decay = self.stats.get(e.kind).decay_rate;
             e.resource_left = (e.resource_left - decay * dt).max(0.0);
             if e.resource_left <= 0.01 {
                 e.resource_left = 0.0;
-                e.is_carcass = false;
-                e.is_skeleton_corpse = true;
-                e.state = EntityState::Dying;
-                e.death_timer = 0.0;
+                self.mark_entity_dying(idx, 0.0, true);
             }
             return;
         }
@@ -1663,18 +1861,15 @@ impl World {
                 if kind == UnitKind::Villager {
                     self.entities[idx].villager_action = VillagerAction::Walking;
                 }
-                let reached = self.step_along_path(
-                    idx,
-                    goal,
-                    true,
-                    nearby_buf,
-                    push_impulses,
-                );
-                if reached {
-                    self.entities[idx].state = EntityState::Idle;
-                    self.entities[idx].path.clear();
-                    if kind == UnitKind::Villager {
-                        self.entities[idx].villager_action = VillagerAction::Idle;
+                match self.step_move_to(idx, goal, None, 0.4) {
+                    MoveOutcome::InProgress => {}
+                    MoveOutcome::Arrived | MoveOutcome::Failed => {
+                        self.stop_moving(idx);
+                        self.entities[idx].state = EntityState::Idle;
+                        self.entities[idx].idle_ai_ms = 1500;
+                        if kind == UnitKind::Villager {
+                            self.entities[idx].villager_action = VillagerAction::Idle;
+                        }
                     }
                 }
             }
@@ -1689,25 +1884,27 @@ impl World {
                     None
                 };
                 if let Some(enemy_id) = enemy_opt {
-                    let tpos = self.entity(enemy_id).map(|e| e.pos).unwrap_or(pos);
+                    let e_idx = self.entity_index(enemy_id).unwrap();
+                    let tpos = self.entities[e_idx].pos;
+                    let t_rad = self.stats.get(self.entities[e_idx].kind).radius;
                     let st = self.stats_for(owner).get(kind).clone();
-                    let t_rad = self
-                        .entity(enemy_id)
-                        .map(|e| self.stats.get(e.kind).radius)
-                        .unwrap_or(0.3);
                     let (eff_range, eff_reload, eff_atk) =
                         self.effective_combat_params(owner, kind, &st);
-                    let reach = if st.is_ranged {
-                        eff_range + t_rad
+                    let move_range = eff_range.max(0.4);
+                    let radius_diag = st.radius * std::f32::consts::SQRT_2;
+                    let max_fight_gap = radius_diag + move_range + 0.3;
+                    let gap = box_gap(pos, st.radius, tpos, t_rad);
+                    let in_reach = if self.entities[idx].attack_engaged {
+                        gap <= max_fight_gap
                     } else {
-                        st.radius + t_rad + 0.55
+                        gap <= move_range
                     };
-                    let dist = pos.distance(tpos);
-                    if dist <= reach {
+                    if in_reach {
+                        self.stop_moving(idx);
+                        self.entities[idx].attack_engaged = true;
                         let tgt_ang = angle_between(pos, tpos);
                         let e = &mut self.entities[idx];
-                        e.facing_angle = move_angle_toward(e.facing_angle, tgt_ang, 18.0 * self.clock.dt);
-                        brake_vel(&mut e.vel, dt);
+                        e.facing_angle = move_angle_toward(e.facing_angle, tgt_ang, 18.0 * dt);
                         if e.attack_cooldown <= 0.0 {
                             e.attack_cooldown = eff_reload;
                             if st.is_ranged {
@@ -1731,39 +1928,46 @@ impl World {
                             }
                         }
                     } else {
-                        self.step_toward(
-                            idx,
-                            tpos,
-                            true,
-                            nearby_buf,
-                            push_impulses,
-                        );
+                        self.entities[idx].attack_engaged = false;
+                        match self.step_move_to(idx, tpos, Some(enemy_id), move_range) {
+                            MoveOutcome::InProgress => {}
+                            MoveOutcome::Arrived => {
+                                let cur_gap = box_gap(self.entities[idx].pos, st.radius, tpos, t_rad);
+                                if cur_gap <= max_fight_gap {
+                                    self.entities[idx].attack_engaged = true;
+                                }
+                            }
+                            MoveOutcome::Failed => {}
+                        }
                     }
                 } else {
-                    let reached = self.step_along_path(
-                        idx,
-                        goal,
-                        true,
-                        nearby_buf,
-                        push_impulses,
-                    );
-                    if reached {
-                        self.entities[idx].state = EntityState::Idle;
-                        self.entities[idx].path.clear();
+                    if self.entities[idx].move_target_id.is_some() {
+                        self.entities[idx].attack_engaged = false;
+                        self.start_move_to(idx, goal, None, 0.4);
+                    }
+                    match self.step_move_to(idx, goal, None, 0.4) {
+                        MoveOutcome::InProgress => {}
+                        MoveOutcome::Arrived | MoveOutcome::Failed => {
+                            self.stop_moving(idx);
+                            self.entities[idx].state = EntityState::Idle;
+                            self.entities[idx].idle_ai_ms = 1500;
+                        }
                     }
                 }
             }
             EntityState::AttackUnit(target_id) => {
                 let Some(t_idx) = self.entity_index(target_id) else {
+                    self.stop_moving(idx);
                     self.entities[idx].state = EntityState::Idle;
-                    self.entities[idx].path.clear();
+                    self.entities[idx].attack_engaged = false;
+                    self.entities[idx].idle_ai_ms = 1500;
                     return;
                 };
                 if !self.entities[t_idx].is_alive_combat_target() {
-                    // Target gone: the action ends; unit AI picks the next target when it
-                    // next runs.
+                    self.stop_moving(idx);
                     self.entities[idx].state = EntityState::Idle;
-                    self.entities[idx].path.clear();
+                    self.entities[idx].attack_engaged = false;
+                    self.entities[idx].idle_ai_ms = 1500;
                     return;
                 }
 
@@ -1772,18 +1976,24 @@ impl World {
                 let st = self.stats_for(owner).get(kind).clone();
                 let (eff_range, eff_reload, eff_atk) =
                     self.effective_combat_params(owner, kind, &st);
+                let move_range = eff_range.max(0.4);
+                let radius_diag = st.radius * std::f32::consts::SQRT_2;
+                let max_fight_gap = radius_diag + move_range + 0.3;
                 let pos = self.entities[idx].pos;
-                let reach = if st.is_ranged {
-                    eff_range + t_rad
+                let gap = box_gap(pos, st.radius, tpos, t_rad);
+
+                let in_reach = if self.entities[idx].attack_engaged {
+                    gap <= max_fight_gap
                 } else {
-                    st.radius + t_rad + 0.55
+                    gap <= move_range
                 };
-                if pos.distance(tpos) <= reach {
+
+                if in_reach {
+                    self.stop_moving(idx);
+                    self.entities[idx].attack_engaged = true;
                     let tgt_ang = angle_between(pos, tpos);
                     let e = &mut self.entities[idx];
-                    e.path.clear();
-                    e.facing_angle = move_angle_toward(e.facing_angle, tgt_ang, 18.0 * self.clock.dt);
-                    brake_vel(&mut e.vel, dt);
+                    e.facing_angle = move_angle_toward(e.facing_angle, tgt_ang, 18.0 * dt);
                     if e.attack_cooldown <= 0.0 {
                         e.attack_cooldown = eff_reload;
                         if st.is_ranged {
@@ -1807,23 +2017,23 @@ impl World {
                         }
                     }
                 } else {
-                    if self.entities[idx].path.is_empty()
-                        || self
-                            .entities[idx]
-                            .path
-                            .back()
-                            .is_some_and(|b| b.distance(tpos) > 1.5)
-                    {
-                        let p = find_path(&self.map, pos, tpos, 600);
-                        self.entities[idx].path = VecDeque::from(p);
+                    self.entities[idx].attack_engaged = false;
+                    match self.step_move_to(idx, tpos, Some(target_id), move_range) {
+                        MoveOutcome::InProgress => {}
+                        MoveOutcome::Arrived => {
+                            let cur_gap = box_gap(self.entities[idx].pos, st.radius, tpos, t_rad);
+                            if cur_gap <= max_fight_gap {
+                                self.entities[idx].attack_engaged = true;
+                            }
+                        }
+                        MoveOutcome::Failed => {
+                            self.stop_moving(idx);
+                            self.entities[idx].state = EntityState::Idle;
+                            self.entities[idx].attack_engaged = false;
+                            // TribeSoldierUnitAIModule::idleTimeoutValue = 1500 ms before re-acquiring.
+                            self.entities[idx].idle_ai_ms = 0;
+                        }
                     }
-                    self.step_along_path(
-                        idx,
-                        tpos,
-                        false,
-                        nearby_buf,
-                        push_impulses,
-                    );
                 }
             }
             EntityState::Gather {
@@ -1831,116 +2041,236 @@ impl World {
                 kind: res_kind,
                 last_pos,
             } => {
-                let t_opt = self.entity_index(target);
-                if let Some(t_idx) = t_opt
-                    && !self.entities[t_idx].is_dying()
-                {
-                    let t_pos = self.entities[t_idx].pos;
-                    let t_kind = self.entities[t_idx].kind;
-                    let t_is_carcass = self.entities[t_idx].is_carcass;
-                    let t_is_felled = self.entities[t_idx].is_felled;
-                    let t_hp = self.entities[t_idx].hp;
-                    let t_rad = self.stats.get(t_kind).radius;
-                    let pos = self.entities[idx].pos;
-                    let my_id = self.entities[idx].id;
-
-                    // Enforce max 1 villager per Farm
-                    if t_kind == UnitKind::Farm && self.is_farm_claimed_by_other(target, my_id)
-                    {
-                        if let Some(free_farm) =
-                            self.find_nearest_unclaimed_farm(owner, pos, my_id)
-                        {
-                            let fp = self.entity(free_farm).unwrap().pos;
-                            let p = find_path(&self.map, pos, fp, 600);
-                            self.entities[idx].state = EntityState::Gather {
-                                target: free_farm,
-                                kind: UnitKind::Farm,
-                                last_pos: fp,
-                            };
-                            self.entities[idx].path = VecDeque::from(p);
-                            self.entities[idx].villager_role = VillagerRole::Farmer;
-                            self.entities[idx].villager_action = VillagerAction::Walking;
-                        } else {
-                            self.entities[idx].state = EntityState::Idle;
-                            self.entities[idx].villager_role = VillagerRole::Idle;
-                            self.entities[idx].villager_action = VillagerAction::Idle;
-                        }
-                        return;
-                    }
-
-                    // Hunt live wildlife first (Gazelle / Elephant / Lion)
-                    if t_kind.is_wildlife() && !t_is_carcass && t_hp > 0.0 {
-                        self.entities[idx].villager_role = VillagerRole::Hunter;
-                        let hunt_range = 2.6 + t_rad;
-                        if pos.distance(t_pos) <= hunt_range {
-                            let tgt_ang = angle_between(pos, t_pos);
-                            let e = &mut self.entities[idx];
-                            e.path.clear();
-                            e.facing_angle =
-                                move_angle_toward(e.facing_angle, tgt_ang, 18.0 * self.clock.dt);
-                            brake_vel(&mut e.vel, dt);
-                            e.villager_action = VillagerAction::Proceeding;
-                            if e.attack_cooldown <= 0.0 {
-                                e.attack_cooldown = 1.25;
-                                projectiles.push(PendingProj {
-                                    owner,
-                                    attacker: my_id,
-                                    start: pos,
-                                    target_pos: t_pos,
-                                    target_id: target,
-                                    damage: 4.5,
-                                    slp_id: 243,
-                                    src_master: VillagerRole::Hunter.dat_id(),
-                                });
+                let phase = self.entities[idx].gather_phase;
+                let is_human = self.player(owner).is_human;
+                match phase {
+                    GatherPhase::Searching => {
+                        self.entities[idx].villager_action = VillagerAction::Idle;
+                        self.entities[idx].vel = Vec2::ZERO;
+                        if self.entities[idx].action_timer < 0.0 {
+                            self.entities[idx].action_timer += dt;
+                            if self.entities[idx].action_timer >= 0.0 {
+                                self.enter_gather_search(idx, res_kind, last_pos);
                             }
                         } else {
-                            self.entities[idx].villager_action = VillagerAction::Walking;
-                            if self.entities[idx].path.is_empty()
-                                || self
-                                    .entities[idx]
-                                    .path
-                                    .back()
-                                    .is_some_and(|b| b.distance(t_pos) > 1.5)
+                            self.enter_gather_search(idx, res_kind, last_pos);
+                        }
+                    }
+                    GatherPhase::MovingToLastPos => {
+                        self.entities[idx].villager_action = VillagerAction::Walking;
+                        match self.step_move_to(idx, last_pos, None, 0.4) {
+                            MoveOutcome::InProgress => {}
+                            MoveOutcome::Arrived => {
+                                self.enter_gather_search(idx, res_kind, last_pos);
+                            }
+                            MoveOutcome::Failed => {
+                                if !is_human {
+                                    self.stop_moving(idx);
+                                    self.entities[idx].state = EntityState::Idle;
+                                    self.entities[idx].villager_role = VillagerRole::Idle;
+                                    self.entities[idx].villager_action = VillagerAction::Idle;
+                                } else {
+                                    self.enter_gather_search(idx, res_kind, last_pos);
+                                }
+                            }
+                        }
+                    }
+                    GatherPhase::MovingToTarget | GatherPhase::Turning => {
+                        let t_opt = self.entity_index(target).filter(|&ti| {
+                            !self.entities[ti].is_dying()
+                                && !self.entities[ti].is_skeleton_corpse
+                                && (self.entities[ti].resource_left > 0.0
+                                    || (self.entities[ti].kind.is_wildlife()
+                                        && self.entities[ti].is_alive_combat_target()))
+                        });
+                        let Some(t_idx) = t_opt else {
+                            self.entities[idx].gather_phase = GatherPhase::MovingToLastPos;
+                            self.start_move_to(idx, last_pos, None, 0.4);
+                            return;
+                        };
+                        let t_pos = self.entities[t_idx].pos;
+                        let t_kind = self.entities[t_idx].kind;
+                        let t_is_carcass = self.entities[t_idx].is_carcass;
+                        let t_hp = self.entities[t_idx].hp;
+                        let t_rad = self.stats.get(t_kind).radius;
+                        let pos = self.entities[idx].pos;
+                        let my_id = self.entities[idx].id;
+                        let my_r = self.stats.get(kind).radius;
+
+                        if t_kind == UnitKind::Farm && self.is_farm_claimed_by_other(target, my_id) {
+                            if let Some(free_farm) =
+                                self.find_nearest_unclaimed_farm(owner, pos, my_id)
                             {
-                                let p = find_path(&self.map, pos, t_pos, 600);
-                                self.entities[idx].path = VecDeque::from(p);
+                                let fp = self.entity(free_farm).unwrap().pos;
+                                self.entities[idx].state = EntityState::Gather {
+                                    target: free_farm,
+                                    kind: UnitKind::Farm,
+                                    last_pos: fp,
+                                };
+                                self.entities[idx].gather_phase = GatherPhase::MovingToTarget;
+                                self.entities[idx].villager_role = VillagerRole::Farmer;
+                                self.entities[idx].villager_action = VillagerAction::Walking;
+                                self.start_move_to(idx, fp, Some(free_farm), 0.4);
+                            } else {
+                                self.stop_moving(idx);
+                                self.entities[idx].state = EntityState::Idle;
+                                self.entities[idx].villager_role = VillagerRole::Idle;
+                                self.entities[idx].villager_action = VillagerAction::Idle;
                             }
-                            self.step_along_path(
-                                idx,
-                                t_pos,
-                                false,
-                                nearby_buf,
-                                push_impulses,
-                            );
+                            return;
                         }
-                        return;
-                    }
 
-                    // Harvest resource node, felled tree, or animal carcass
-                    let my_r = self.stats.get(kind).radius;
-                    let extent = Self::resource_extent(t_kind, t_rad);
-                    let at_work = if t_kind == UnitKind::Farm {
-                        pos.distance(t_pos) <= t_rad + 0.95
-                    } else {
-                        let gap = box_gap(pos, my_r, t_pos, extent);
-                        gap <= WORK_TOUCH_GAP
-                            || (gap < BLOCKED_ARRIVE_GAP
-                                && self.entities[idx].work_contact == Some(target))
-                    };
-                    if at_work {
+                        // Hunt live wildlife (`TRIBE_Action_Hunt`)
+                        if t_kind.is_wildlife() && !t_is_carcass && t_hp > 0.0 {
+                            self.entities[idx].villager_role = VillagerRole::Hunter;
+                            let hunt_range = 2.6;
+                            if box_gap(pos, my_r, t_pos, t_rad) <= hunt_range {
+                                self.stop_moving(idx);
+                                let tgt_ang = angle_between(pos, t_pos);
+                                let e = &mut self.entities[idx];
+                                e.facing_angle =
+                                    move_angle_toward(e.facing_angle, tgt_ang, 18.0 * dt);
+                                e.villager_action = VillagerAction::Proceeding;
+                                if e.attack_cooldown <= 0.0 {
+                                    e.attack_cooldown = 1.25;
+                                    projectiles.push(PendingProj {
+                                        owner,
+                                        attacker: my_id,
+                                        start: pos,
+                                        target_pos: t_pos,
+                                        target_id: target,
+                                        damage: 4.5,
+                                        slp_id: 243,
+                                        src_master: VillagerRole::Hunter.dat_id(),
+                                    });
+                                }
+                            } else {
+                                self.entities[idx].villager_action = VillagerAction::Walking;
+                                match self.step_move_to(idx, t_pos, Some(target), hunt_range) {
+                                    MoveOutcome::InProgress => {}
+                                    MoveOutcome::Arrived => {
+                                        self.stop_moving(idx);
+                                    }
+                                    MoveOutcome::Failed => {
+                                        if !is_human {
+                                            self.stop_moving(idx);
+                                            self.entities[idx].state = EntityState::Idle;
+                                            self.entities[idx].villager_role = VillagerRole::Idle;
+                                            self.entities[idx].villager_action = VillagerAction::Idle;
+                                        } else {
+                                            self.enter_gather_search(idx, res_kind, last_pos);
+                                        }
+                                    }
+                                }
+                            }
+                            return;
+                        }
+
+                        // Move to resource node, felled tree, carcass, or farm (`RGE_Action_Gather` state 4).
+                        self.entities[idx].villager_action = VillagerAction::Walking;
+                        match self.step_move_to(idx, t_pos, Some(target), 0.4) {
+                            MoveOutcome::InProgress => {}
+                            MoveOutcome::Arrived => {
+                                self.stop_moving(idx);
+                                self.entities[idx].gather_phase = GatherPhase::Working;
+                            }
+                            MoveOutcome::Failed => {
+                                if !is_human {
+                                    self.stop_moving(idx);
+                                    self.entities[idx].state = EntityState::Idle;
+                                    self.entities[idx].villager_role = VillagerRole::Idle;
+                                    self.entities[idx].villager_action = VillagerAction::Idle;
+                                } else {
+                                    self.enter_gather_search(idx, res_kind, last_pos);
+                                }
+                            }
+                        }
+                    }
+                    GatherPhase::Working => {
+                        let t_opt = self.entity_index(target).filter(|&ti| {
+                            !self.entities[ti].is_dying() && !self.entities[ti].is_skeleton_corpse
+                        });
+                        let Some(t_idx) = t_opt else {
+                            if self.entities[idx].carry_amount > 0.01
+                                && let Some(rt) = self.entities[idx].carry_type
+                            {
+                                let from_hunt = self.entities[idx].carry_from_hunt;
+                                let pos = self.entities[idx].pos;
+                                if let Some(drop_id) =
+                                    self.find_nearest_dropoff(owner, pos, rt, from_hunt)
+                                {
+                                    let drop_pos = self.entity(drop_id).unwrap().pos;
+                                    self.entities[idx].state = EntityState::ReturnResource {
+                                        dropoff: drop_id,
+                                        return_to: None,
+                                        res_kind: Some(res_kind),
+                                        res_pos: last_pos,
+                                        from_hunt,
+                                    };
+                                    self.entities[idx].action_timer = 0.0;
+                                    self.entities[idx].villager_action = VillagerAction::Carrying;
+                                    self.start_move_to(idx, drop_pos, Some(drop_id), 0.4);
+                                } else {
+                                    self.stop_moving(idx);
+                                    self.entities[idx].state = EntityState::Idle;
+                                    self.entities[idx].villager_action = VillagerAction::Idle;
+                                }
+                            } else {
+                                self.enter_gather_search(idx, res_kind, last_pos);
+                            }
+                            return;
+                        };
+
+                        let t_pos = self.entities[t_idx].pos;
+                        let t_kind = self.entities[t_idx].kind;
+                        let t_is_carcass = self.entities[t_idx].is_carcass;
+                        let t_is_felled = self.entities[t_idx].is_felled;
+                        let t_hp = self.entities[t_idx].hp;
+                        let pos = self.entities[idx].pos;
+                        let my_id = self.entities[idx].id;
+
+                        if t_kind == UnitKind::Farm && self.is_farm_claimed_by_other(target, my_id) {
+                            if let Some(free_farm) =
+                                self.find_nearest_unclaimed_farm(owner, pos, my_id)
+                            {
+                                let fp = self.entity(free_farm).unwrap().pos;
+                                self.entities[idx].state = EntityState::Gather {
+                                    target: free_farm,
+                                    kind: UnitKind::Farm,
+                                    last_pos: fp,
+                                };
+                                self.entities[idx].gather_phase = GatherPhase::MovingToTarget;
+                                self.entities[idx].villager_role = VillagerRole::Farmer;
+                                self.entities[idx].villager_action = VillagerAction::Walking;
+                                self.start_move_to(idx, fp, Some(free_farm), 0.4);
+                            } else {
+                                self.stop_moving(idx);
+                                self.entities[idx].state = EntityState::Idle;
+                                self.entities[idx].villager_role = VillagerRole::Idle;
+                                self.entities[idx].villager_action = VillagerAction::Idle;
+                            }
+                            return;
+                        }
+
+                        if t_kind.is_wildlife() && !t_is_carcass && t_hp > 0.0 {
+                            self.entities[idx].gather_phase = GatherPhase::MovingToTarget;
+                            self.start_move_to(idx, t_pos, Some(target), 2.6);
+                            return;
+                        }
+
+                        // `RGE_Action_Gather` state 7 never re-checks distance while gathering.
                         let tgt_ang = angle_between(pos, t_pos);
                         let e = &mut self.entities[idx];
-                        e.path.clear();
-                        e.facing_angle =
-                            move_angle_toward(e.facing_angle, tgt_ang, 18.0 * self.clock.dt);
-                        brake_vel(&mut e.vel, dt);
+                        e.vel = Vec2::ZERO;
+                        e.move_speed = 0.0;
+                        e.facing_angle = move_angle_toward(e.facing_angle, tgt_ang, 18.0 * dt);
                         e.villager_role = role_for_target(t_kind);
                         let work = self.stats_for(owner).work;
 
                         // Standing Tree must be felled before wood can be gathered
                         if t_kind == UnitKind::Tree && !t_is_felled {
                             self.entities[idx].villager_action = VillagerAction::Proceeding;
-                            self.entities[t_idx].hp -= 6.5 * self.clock.dt;
+                            self.entities[t_idx].hp -= 6.5 * dt;
                             if self.entities[t_idx].hp <= 0.0 {
                                 self.entities[t_idx].hp = 0.0;
                                 self.entities[t_idx].is_felled = true;
@@ -1948,15 +2278,15 @@ impl World {
                             return;
                         }
 
-                        self.entities[idx].villager_action = if t_kind == UnitKind::Tree
-                            || t_is_carcass
-                        {
-                            VillagerAction::Working
-                        } else {
-                            VillagerAction::Proceeding
-                        };
+                        self.entities[idx].villager_action =
+                            if t_kind == UnitKind::Tree || t_is_carcass {
+                                VillagerAction::Working
+                            } else {
+                                VillagerAction::Proceeding
+                            };
 
                         let Some(res_type) = t_kind.resource_yield() else {
+                            self.stop_moving(idx);
                             self.entities[idx].state = EntityState::Idle;
                             return;
                         };
@@ -1970,11 +2300,10 @@ impl World {
                         self.entities[idx].carry_from_hunt = from_hunt;
 
                         // Task master's `work_rate × work_val1` and `attribute_max_amount`
-                        // (after civ effects), `RGE_Action_Gather` state 7.
                         let wr = work.for_resource(res_type, from_hunt, t_kind == UnitKind::Farm);
                         let cap = wr.capacity;
                         let need = (cap - self.entities[idx].carry_amount).max(0.0);
-                        let rate = wr.rate * self.clock.dt;
+                        let rate = wr.rate * dt;
                         let avail = self.entities[t_idx].resource_left;
                         let taken = rate.min(need).min(avail);
                         self.entities[t_idx].resource_left -= taken;
@@ -1984,14 +2313,12 @@ impl World {
                         if depleted {
                             self.entities[t_idx].resource_left = 0.0;
                             self.entities[t_idx].hp = 0.0;
-                            self.entities[t_idx].state = EntityState::Dying;
-                            if self.entities[t_idx].is_carcass {
-                                self.entities[t_idx].is_carcass = false;
-                                self.entities[t_idx].is_skeleton_corpse = true;
-                                self.entities[t_idx].death_timer = 0.0;
-                            } else {
-                                self.entities[t_idx].death_timer = 1.5;
-                            }
+                            let was_carcass = self.entities[t_idx].is_carcass;
+                            self.mark_entity_dying(
+                                t_idx,
+                                if was_carcass { 0.0 } else { 1.5 },
+                                was_carcass,
+                            );
                         }
 
                         if self.entities[idx].carry_amount >= cap - 0.05
@@ -2001,7 +2328,6 @@ impl World {
                                 self.find_nearest_dropoff(owner, pos, res_type, from_hunt)
                             {
                                 let drop_pos = self.entity(drop_id).unwrap().pos;
-                                let p = find_path(&self.map, pos, drop_pos, 700);
                                 self.entities[idx].state = EntityState::ReturnResource {
                                     dropoff: drop_id,
                                     return_to: if depleted { None } else { Some(target) },
@@ -2009,73 +2335,17 @@ impl World {
                                     res_pos: t_pos,
                                     from_hunt,
                                 };
-                                self.entities[idx].path = VecDeque::from(p);
+                                self.entities[idx].action_timer = 0.0;
                                 self.entities[idx].villager_action = VillagerAction::Carrying;
+                                self.start_move_to(idx, drop_pos, Some(drop_id), 0.4);
                             } else {
+                                self.stop_moving(idx);
                                 self.entities[idx].state = EntityState::Idle;
                                 self.entities[idx].villager_action = VillagerAction::Idle;
                             }
                         } else if depleted {
-                            if let Some(next_id) =
-                                self.find_nearest_resource(owner, t_pos, t_kind, 14.0)
-                            {
-                                let np = self.entity(next_id).unwrap().pos;
-                                let p = find_path(&self.map, pos, np, 600);
-                                self.entities[idx].state = EntityState::Gather {
-                                    target: next_id,
-                                    kind: t_kind,
-                                    last_pos: np,
-                                };
-                                self.entities[idx].path = VecDeque::from(p);
-                                self.entities[idx].villager_action = VillagerAction::Walking;
-                            } else {
-                                self.entities[idx].state = EntityState::Idle;
-                                self.entities[idx].villager_role = VillagerRole::Idle;
-                                self.entities[idx].villager_action = VillagerAction::Idle;
-                            }
+                            self.enter_gather_search(idx, t_kind, t_pos);
                         }
-                    } else {
-                        self.entities[idx].villager_action = VillagerAction::Walking;
-                        // Original: the gather action moves toward the target object itself
-                        // (`RGE_Action_Gather` → move-to-object, `work_range` 0). Gatherers
-                        // block each other on the obstruction map, so crowds jam like in the
-                        // original; a blocked villager within 0.5 tiles starts working
-                        // from where it stands (see `BLOCKED_ARRIVE_GAP`).
-                        let goal = t_pos;
-                        if self.entities[idx].path.is_empty() {
-                            let p = find_path(&self.map, pos, goal, 700);
-                            self.entities[idx].path = VecDeque::from(p);
-                        }
-                        let reached =
-                            self.step_along_path(idx, goal, false, nearby_buf, push_impulses);
-                        if t_kind != UnitKind::Farm {
-                            let gap = box_gap(self.entities[idx].pos, my_r, t_pos, extent);
-                            if gap < BLOCKED_ARRIVE_GAP
-                                && (reached
-                                    || self.entities[idx].stuck_ticks >= BLOCKED_ARRIVE_TICKS)
-                            {
-                                self.entities[idx].work_contact = Some(target);
-                            }
-                        }
-                    }
-                } else {
-                    let pos = self.entities[idx].pos;
-                    if let Some(next_id) =
-                        self.find_nearest_resource(owner, last_pos, res_kind, 16.0)
-                    {
-                        let np = self.entity(next_id).unwrap().pos;
-                        let p = find_path(&self.map, pos, np, 600);
-                        self.entities[idx].state = EntityState::Gather {
-                            target: next_id,
-                            kind: res_kind,
-                            last_pos: np,
-                        };
-                        self.entities[idx].path = VecDeque::from(p);
-                        self.entities[idx].villager_action = VillagerAction::Walking;
-                    } else {
-                        self.entities[idx].state = EntityState::Idle;
-                        self.entities[idx].villager_role = VillagerRole::Idle;
-                        self.entities[idx].villager_action = VillagerAction::Idle;
                     }
                 }
             }
@@ -2087,7 +2357,6 @@ impl World {
                 from_hunt,
             } => {
                 self.entities[idx].villager_action = VillagerAction::Carrying;
-                self.entities[idx].work_contact = None;
                 let pos = self.entities[idx].pos;
                 let drop_idx = self.entity_index(dropoff).filter(|&di| {
                     !self.entities[di].is_dying() && self.entities[di].is_completed()
@@ -2098,7 +2367,6 @@ impl World {
                             self.find_nearest_dropoff(owner, pos, rt, from_hunt)
                     {
                         let dp = self.entity(new_drop).unwrap().pos;
-                        let p = find_path(&self.map, pos, dp, 700);
                         self.entities[idx].state = EntityState::ReturnResource {
                             dropoff: new_drop,
                             return_to,
@@ -2106,8 +2374,10 @@ impl World {
                             res_pos,
                             from_hunt,
                         };
-                        self.entities[idx].path = VecDeque::from(p);
+                        self.entities[idx].action_timer = 0.0;
+                        self.start_move_to(idx, dp, Some(new_drop), 0.4);
                     } else {
+                        self.stop_moving(idx);
                         self.entities[idx].state = EntityState::Idle;
                         self.entities[idx].villager_role = VillagerRole::Idle;
                         self.entities[idx].villager_action = VillagerAction::Idle;
@@ -2117,65 +2387,89 @@ impl World {
 
                 let dpos = self.entities[di].pos;
                 let drad = self.stats.get(self.entities[di].kind).radius;
-                if pos.distance(dpos) <= drad + 1.05 {
-                    if let Some(rt) = self.entities[idx].carry_type {
-                        let amt = self.entities[idx].carry_amount;
-                        self.player_mut(owner).resources.add(rt, amt);
-                    }
-                    self.entities[idx].carry_amount = 0.0;
-                    self.entities[idx].carry_type = None;
+                let my_r = self.stats.get(kind).radius;
 
-                    let next_target = return_to
-                        .filter(|&rid| {
+                // `RGE_Action_Gather` state 8 wait timer after drop-off jam (`timer = -3.0s`)
+                if self.entities[idx].action_timer < 0.0 {
+                    self.entities[idx].action_timer += dt;
+                    self.entities[idx].vel = Vec2::ZERO;
+                    self.entities[idx].move_speed = 0.0;
+                    if self.entities[idx].action_timer >= 0.0 {
+                        self.entities[idx].action_timer = 0.0;
+                        self.start_move_to(idx, dpos, Some(dropoff), 0.4);
+                    }
+                    return;
+                }
+
+                match self.step_move_to(idx, dpos, Some(dropoff), 0.4) {
+                    MoveOutcome::InProgress => {}
+                    MoveOutcome::Failed => {
+                        self.stop_moving(idx);
+                        self.entities[idx].action_timer = -3.0;
+                    }
+                    MoveOutcome::Arrived => {
+                        let cur_pos = self.entities[idx].pos;
+                        if box_gap(cur_pos, my_r, dpos, drad) > GATHER_DROPOFF_DISTANCE_THRESHOLD {
+                            self.stop_moving(idx);
+                            self.entities[idx].action_timer = -3.0;
+                            return;
+                        }
+                        if let Some(rt) = self.entities[idx].carry_type {
+                            let amt = self.entities[idx].carry_amount;
+                            self.player_mut(owner).resources.add(rt, amt);
+                        }
+                        self.entities[idx].carry_amount = 0.0;
+                        self.entities[idx].carry_type = None;
+
+                        if let Some(tid) = return_to.filter(|&rid| {
                             self.entity(rid)
                                 .is_some_and(|r| !r.is_dying() && r.resource_left > 0.0)
-                        })
-                        .or_else(|| {
-                            res_kind.and_then(|rk| {
-                                self.find_nearest_resource(owner, res_pos, rk, 16.0)
-                            })
-                        });
-
-                    if let Some(tid) = next_target {
-                        let tp = self.entity(tid).unwrap().pos;
-                        let tk = self.entity(tid).unwrap().kind;
-                        let p = find_path(&self.map, pos, tp, 700);
-                        self.entities[idx].state = EntityState::Gather {
-                            target: tid,
-                            kind: tk,
-                            last_pos: tp,
-                        };
-                        self.entities[idx].path = VecDeque::from(p);
-                        self.entities[idx].villager_role = role_for_target(tk);
-                        self.entities[idx].villager_action = VillagerAction::Walking;
-                    } else {
-                        self.entities[idx].state = EntityState::Idle;
-                        self.entities[idx].villager_role = VillagerRole::Idle;
-                        self.entities[idx].villager_action = VillagerAction::Idle;
+                        }) {
+                            let tp = self.entity(tid).unwrap().pos;
+                            let tk = self.entity(tid).unwrap().kind;
+                            self.entities[idx].state = EntityState::Gather {
+                                target: tid,
+                                kind: tk,
+                                last_pos: tp,
+                            };
+                            self.entities[idx].gather_phase = GatherPhase::MovingToTarget;
+                            self.entities[idx].villager_role = role_for_target(tk);
+                            self.entities[idx].villager_action = VillagerAction::Walking;
+                            self.start_move_to(idx, tp, Some(tid), 0.4);
+                        } else if let Some(rk) = res_kind {
+                            // `act_gath.cpp:431`: walk back to `target_x/y` first (state 11),
+                            // then transition to state 3 (`closestResourceObject`).
+                            self.entities[idx].state = EntityState::Gather {
+                                target: EntityId(0),
+                                kind: rk,
+                                last_pos: res_pos,
+                            };
+                            self.entities[idx].gather_phase = GatherPhase::MovingToLastPos;
+                            self.entities[idx].villager_role = role_for_target(rk);
+                            self.entities[idx].villager_action = VillagerAction::Walking;
+                            self.start_move_to(idx, res_pos, None, 0.4);
+                        } else {
+                            self.stop_moving(idx);
+                            self.entities[idx].state = EntityState::Idle;
+                            self.entities[idx].villager_role = VillagerRole::Idle;
+                            self.entities[idx].villager_action = VillagerAction::Idle;
+                        }
                     }
-                } else {
-                    if self.entities[idx].path.is_empty() {
-                        let p = find_path(&self.map, pos, dpos, 700);
-                        self.entities[idx].path = VecDeque::from(p);
-                    }
-                    self.step_along_path(
-                        idx,
-                        dpos,
-                        false,
-                        nearby_buf,
-                        push_impulses,
-                    );
                 }
             }
             EntityState::Build(target_id) => {
                 let Some(b_idx) = self.entity_index(target_id) else {
+                    self.stop_moving(idx);
                     self.entities[idx].state = EntityState::Idle;
+                    self.entities[idx].build_working = false;
                     self.entities[idx].villager_role = VillagerRole::Idle;
                     self.entities[idx].villager_action = VillagerAction::Idle;
                     return;
                 };
                 if self.entities[b_idx].is_dying() {
+                    self.stop_moving(idx);
                     self.entities[idx].state = EntityState::Idle;
+                    self.entities[idx].build_working = false;
                     self.entities[idx].villager_role = VillagerRole::Idle;
                     self.entities[idx].villager_action = VillagerAction::Idle;
                     return;
@@ -2184,16 +2478,20 @@ impl World {
                 let bkind = self.entities[b_idx].kind;
                 let brad = self.stats.get(bkind).radius;
                 let pos = self.entities[idx].pos;
+                let my_r = self.stats.get(kind).radius;
 
                 let done_building = self.entities[b_idx].is_completed()
                     && self.entities[b_idx].hp >= self.entities[b_idx].max_hp;
                 if done_building {
+                    self.stop_moving(idx);
+                    self.entities[idx].build_working = false;
                     if bkind == UnitKind::Farm {
                         self.entities[idx].state = EntityState::Gather {
                             target: target_id,
                             kind: UnitKind::Farm,
                             last_pos: bpos,
                         };
+                        self.entities[idx].gather_phase = GatherPhase::Working;
                         self.entities[idx].villager_role = VillagerRole::Farmer;
                         self.entities[idx].villager_action = VillagerAction::Proceeding;
                     } else {
@@ -2204,122 +2502,65 @@ impl World {
                     return;
                 }
 
-                if pos.distance(bpos) <= brad + 1.1 {
-                    let tgt_ang = angle_between(pos, bpos);
-                    let e = &mut self.entities[idx];
-                    e.path.clear();
-                    e.facing_angle =
-                        move_angle_toward(e.facing_angle, tgt_ang, 18.0 * self.clock.dt);
-                    brake_vel(&mut e.vel, dt);
-                    e.villager_role = VillagerRole::Builder;
-                    e.villager_action = VillagerAction::Proceeding;
-                    let work_mult = self.stats_for(owner).work.build;
-                    // `TRIBE_Action_Build` state 7: work_val1 × work_rate × dt build points
-                    // per builder; done at `build_pts_required` (`TRIBE_Building_Object::build`).
-                    let btime = self.stats_for(owner).get(bkind).build_time_sec.max(0.001);
-                    if self.entities[b_idx].build_progress < 1.0 {
-                        let delta = (self.clock.dt * work_mult) / btime;
-                        let next_p = (self.entities[b_idx].build_progress + delta).min(1.0);
-                        self.entities[b_idx].build_progress = next_p;
-                        self.entities[b_idx].hp = (self.entities[b_idx].hp
-                            + self.entities[b_idx].max_hp * delta)
-                            .min(self.entities[b_idx].max_hp);
-                        if next_p >= 1.0 && bkind == UnitKind::Farm {
-                            self.entities[idx].state = EntityState::Gather {
-                                target: target_id,
-                                kind: UnitKind::Farm,
-                                last_pos: bpos,
-                            };
-                            self.entities[idx].villager_role = VillagerRole::Farmer;
-                            self.entities[idx].villager_action = VillagerAction::Proceeding;
-                        }
+                if !self.entities[idx].build_working {
+                    if box_gap(pos, my_r, bpos, brad) <= 0.4 {
+                        self.stop_moving(idx);
+                        self.entities[idx].build_working = true;
                     } else {
-                        self.entities[b_idx].hp = (self.entities[b_idx].hp
-                            + (self.entities[b_idx].max_hp / btime) * work_mult * self.clock.dt)
-                            .min(self.entities[b_idx].max_hp);
+                        self.entities[idx].villager_role = VillagerRole::Builder;
+                        self.entities[idx].villager_action = VillagerAction::Walking;
+                        match self.step_move_to(idx, bpos, Some(target_id), 0.4) {
+                            MoveOutcome::InProgress => return,
+                            MoveOutcome::Arrived => {
+                                self.stop_moving(idx);
+                                self.entities[idx].build_working = true;
+                            }
+                            MoveOutcome::Failed => {
+                                self.stop_moving(idx);
+                                self.entities[idx].state = EntityState::Idle;
+                                self.entities[idx].villager_role = VillagerRole::Idle;
+                                self.entities[idx].villager_action = VillagerAction::Idle;
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                let tgt_ang = angle_between(self.entities[idx].pos, bpos);
+                let e = &mut self.entities[idx];
+                e.vel = Vec2::ZERO;
+                e.move_speed = 0.0;
+                e.facing_angle = move_angle_toward(e.facing_angle, tgt_ang, 18.0 * dt);
+                e.villager_role = VillagerRole::Builder;
+                e.villager_action = VillagerAction::Proceeding;
+                let work_mult = self.stats_for(owner).work.build;
+                let btime = self.stats_for(owner).get(bkind).build_time_sec.max(0.001);
+                if self.entities[b_idx].build_progress < 1.0 {
+                    let delta = (dt * work_mult) / btime;
+                    let next_p = (self.entities[b_idx].build_progress + delta).min(1.0);
+                    self.entities[b_idx].build_progress = next_p;
+                    self.entities[b_idx].hp = (self.entities[b_idx].hp
+                        + self.entities[b_idx].max_hp * delta)
+                        .min(self.entities[b_idx].max_hp);
+                    if next_p >= 1.0 && bkind == UnitKind::Farm {
+                        self.entities[idx].build_working = false;
+                        self.entities[idx].state = EntityState::Gather {
+                            target: target_id,
+                            kind: UnitKind::Farm,
+                            last_pos: bpos,
+                        };
+                        self.entities[idx].gather_phase = GatherPhase::Working;
+                        self.entities[idx].villager_role = VillagerRole::Farmer;
+                        self.entities[idx].villager_action = VillagerAction::Proceeding;
                     }
                 } else {
-                    self.entities[idx].villager_role = VillagerRole::Builder;
-                    self.entities[idx].villager_action = VillagerAction::Walking;
-                    if self.entities[idx].path.is_empty() {
-                        let p = find_path(&self.map, pos, bpos, 700);
-                        self.entities[idx].path = VecDeque::from(p);
-                    }
-                    self.step_along_path(
-                        idx,
-                        bpos,
-                        false,
-                        nearby_buf,
-                        push_impulses,
-                    );
+                    self.entities[b_idx].hp = (self.entities[b_idx].hp
+                        + (self.entities[b_idx].max_hp / btime) * work_mult * dt)
+                        .min(self.entities[b_idx].max_hp);
                 }
             }
             EntityState::Dying => {}
         }
-    }
-
-    /// SC2-style idle ally push-aside and smooth deceleration to rest (not in the original).
-    fn apply_push_aside(&mut self, push_impulses: &[Vec2]) {
-        let count = push_impulses.len().min(self.entities.len());
-        for idx in 0..count {
-            if !self.entities[idx].is_idle()
-                || !self.entities[idx].kind.is_mobile()
-                || self.entities[idx].is_dying()
-                || self.entities[idx].is_carcass
-            {
-                continue;
-            }
-            let max_speed = self.effective_move_speed(idx);
-            let tile_r = self.stats.get(self.entities[idx].kind).radius.clamp(0.22, 0.36);
-            let push = push_impulses[idx];
-            if push.length_squared() > 1e-4 {
-                let max_yield = max_speed * 0.78;
-                let target_vel = if push.length() > max_yield {
-                    push.normalize() * max_yield
-                } else {
-                    push
-                };
-                let old_vel = self.entities[idx].vel;
-                let accel = max_speed * 10.0 * self.clock.dt;
-                let dv = target_vel - old_vel;
-                let new_vel = if dv.length() <= accel {
-                    target_vel
-                } else {
-                    old_vel + dv.normalize() * accel
-                };
-                let old_pos = self.entities[idx].pos;
-                let resolved =
-                    resolve_tile_collision(&self.map, old_pos, old_pos + new_vel * self.clock.dt, tile_r);
-                let actual_vel = (resolved - old_pos) / self.clock.dt;
-                self.entities[idx].pos = resolved;
-                self.entities[idx].vel = actual_vel;
-                if actual_vel.length() > 0.35 {
-                    let ang = actual_vel.y.atan2(actual_vel.x);
-                    self.entities[idx].facing_angle =
-                        move_angle_toward(self.entities[idx].facing_angle, ang, 10.0 * self.clock.dt);
-                }
-            } else if self.entities[idx].vel.length_squared() > 1e-5 {
-                let old_vel = self.entities[idx].vel;
-                let spd = old_vel.length();
-                let decel = max_speed * 14.0 * self.clock.dt;
-                let new_spd = (spd - decel).max(0.0);
-                if new_spd < 0.05 {
-                    self.entities[idx].vel = Vec2::ZERO;
-                } else {
-                    let new_vel = (old_vel / spd) * new_spd;
-                    let old_pos = self.entities[idx].pos;
-                    let resolved = resolve_tile_collision(
-                        &self.map,
-                        old_pos,
-                        old_pos + new_vel * self.clock.dt,
-                        tile_r,
-                    );
-                    self.entities[idx].pos = resolved;
-                    self.entities[idx].vel = (resolved - old_pos) / self.clock.dt;
-                }
-            }
-        }
-
     }
 
     fn flush_combat(&mut self, damages: Vec<PendingDmg>, projectiles: Vec<PendingProj>) {
@@ -2490,14 +2731,12 @@ impl World {
                 self.entities[t_idx].is_carcass = true;
                 self.entities[t_idx].is_skeleton_corpse = false;
                 self.entities[t_idx].death_timer = 0.0;
-                self.entities[t_idx].vel = Vec2::ZERO;
                 self.entities[t_idx].wildlife_aggro = None;
+                self.entities[t_idx].attack_engaged = false;
                 self.entities[t_idx].state = EntityState::Idle;
-                self.entities[t_idx].path.clear();
+                self.stop_moving(t_idx);
             } else {
-                self.entities[t_idx].state = EntityState::Dying;
-                self.entities[t_idx].death_timer = 0.0;
-                self.entities[t_idx].path.clear();
+                self.mark_entity_dying(t_idx, 0.0, false);
             }
         } else if let Some(atk_id) = attacker_id {
             // `RGE_Combat_Object::damage` → `notify(UNIT_AI_NOTIFY_ATTACKED)`: the reaction
@@ -2511,9 +2750,12 @@ impl World {
         let tk = self.entities[t_idx].kind;
         if tk == UnitKind::Elephant || tk == UnitKind::Lion {
             // Elephant lures onto whichever unit hit it!
+            let atk_pos = self.entity(atk_id).map_or(self.entities[t_idx].pos, |a| a.pos);
             self.entities[t_idx].wildlife_aggro = Some(atk_id);
             self.entities[t_idx].aggro_timer = 14.0;
+            self.entities[t_idx].attack_engaged = false;
             self.entities[t_idx].state = EntityState::AttackUnit(atk_id);
+            self.start_move_to(t_idx, atk_pos, Some(atk_id), 0.4);
         } else if tk == UnitKind::Gazelle {
             if let Some(a_idx) = self.entity_index(atk_id) {
                 let v_pos = self.entities[t_idx].pos;
@@ -2525,11 +2767,9 @@ impl World {
                     max_spd * 4.0,
                     self.ai_seed_for(t_idx) as i32,
                 );
-                let path = find_path(&self.map, v_pos, flee_goal, 250);
                 self.entities[t_idx].state = EntityState::Move(flee_goal);
-                self.entities[t_idx].path = VecDeque::from(path);
-                self.entities[t_idx].move_group_id = 0;
                 self.entities[t_idx].flee_cooldown = 2.2;
+                self.start_move_to(t_idx, flee_goal, None, 0.4);
 
                 // Herd panic: nearby idle Gazelles within 3.5 tiles bolt together
                 self.spatial.query_radius(v_pos, 3.5, herd_buf);
@@ -2554,27 +2794,129 @@ impl World {
                             max_spd * 3.5,
                             self.ai_seed_for(oi) as i32,
                         );
-                        let gp = find_path(&self.map, g_pos, g_goal, 250);
                         self.entities[oi].state = EntityState::Move(g_goal);
-                        self.entities[oi].path = VecDeque::from(gp);
-                        self.entities[oi].move_group_id = 0;
                         self.entities[oi].flee_cooldown = 1.8;
+                        self.start_move_to(oi, g_goal, None, 0.4);
                     }
                 }
                 *herd_buf = herd;
             }
         } else if self.entities[t_idx].is_idle() && tk.is_military() {
+            let eff_range = self
+                .stats_for(self.entities[t_idx].owner)
+                .get(tk)
+                .range
+                .max(0.4);
+            let atk_pos = self.entity(atk_id).map_or(self.entities[t_idx].pos, |a| a.pos);
+            self.entities[t_idx].attack_engaged = false;
             self.entities[t_idx].state = EntityState::AttackUnit(atk_id);
+            self.start_move_to(t_idx, atk_pos, Some(atk_id), eff_range);
         }
     }
 
-    /// Half-extent used for gather contact. Trees, bushes and mines also block their whole
-    /// tile, so a gatherer can get no closer than the tile edge.
-    fn resource_extent(kind: UnitKind, radius: f32) -> f32 {
-        if kind.is_gaia_resource() { radius.max(0.5) } else { radius }
+    // ---------------------------------------------------------------- ObstructionMap maintenance
+
+    fn add_entity_to_obstruction(&mut self, idx: usize) {
+        let e = &self.entities[idx];
+        if e.in_obstruction_map || e.is_dying() {
+            return;
+        }
+        let st = self.stats.get(e.kind);
+        if st.radius_z <= 0.0 {
+            return;
+        }
+        let b = ObstructionMap::subtile_box(e.pos, st.radius);
+        self.path_sys.obstruction.add_box(b);
+        let e = &mut self.entities[idx];
+        e.in_obstruction_map = true;
+        e.ob_box = b;
     }
 
-    /// Another own villager gathering `target` holds or is heading to `spot`.
+    fn remove_entity_from_obstruction(&mut self, idx: usize) {
+        if !self.entities[idx].in_obstruction_map {
+            return;
+        }
+        let b = self.entities[idx].ob_box;
+        self.path_sys.obstruction.remove_box(b);
+        self.entities[idx].in_obstruction_map = false;
+    }
+
+    fn register_static_tiles(
+        &mut self,
+        kind: UnitKind,
+        pos: Vec2,
+        building_tile: (i32, i32),
+        present: bool,
+    ) {
+        if kind.is_mobile() || self.stats.get(kind).radius_z <= 0.0 {
+            return;
+        }
+        if kind.is_building() {
+            let fp = kind.footprint();
+            for dy in 0..fp.1 {
+                for dx in 0..fp.0 {
+                    let tx = building_tile.0 + dx;
+                    let ty = building_tile.1 + dy;
+                    if present {
+                        self.path_sys.obstruction.add_static_tile(tx, ty);
+                    } else {
+                        self.path_sys.obstruction.remove_static_tile(tx, ty);
+                    }
+                }
+            }
+        } else {
+            // Ruins cover 3x3 tiles (radius 1.5); other static objects one tile.
+            let r = if kind == UnitKind::Ruins { 1 } else { 0 };
+            let tx = pos.x.floor() as i32;
+            let ty = pos.y.floor() as i32;
+            for y in ty - r..=ty + r {
+                for x in tx - r..=tx + r {
+                    if present {
+                        self.path_sys.obstruction.add_static_tile(x, y);
+                    } else {
+                        self.path_sys.obstruction.remove_static_tile(x, y);
+                    }
+                }
+            }
+        }
+    }
+
+    fn teleport_entity(&mut self, idx: usize, new_pos: Vec2) {
+        let was_in = self.entities[idx].in_obstruction_map;
+        if was_in {
+            self.remove_entity_from_obstruction(idx);
+        }
+        self.entities[idx].pos = new_pos;
+        if was_in {
+            self.add_entity_to_obstruction(idx);
+        }
+    }
+
+    fn mark_entity_dying(&mut self, idx: usize, death_timer: f32, is_skeleton: bool) {
+        let already_dying = self.entities[idx].is_dying();
+        let kind = self.entities[idx].kind;
+        let pos = self.entities[idx].pos;
+        let building_tile = self.entities[idx].building_tile;
+        self.remove_entity_from_obstruction(idx);
+        if !already_dying && !kind.is_mobile() {
+            self.register_static_tiles(kind, pos, building_tile, false);
+            if kind.is_building() {
+                self.map
+                    .set_building_footprint(building_tile, kind.footprint(), kind, false);
+            } else if kind.is_gaia_resource() {
+                self.map
+                    .set_blocked(pos.x.floor() as i32, pos.y.floor() as i32, false);
+            }
+        }
+        self.stop_moving(idx);
+        let e = &mut self.entities[idx];
+        e.state = EntityState::Dying;
+        e.death_timer = death_timer;
+        e.is_carcass = false;
+        e.is_skeleton_corpse = is_skeleton;
+        e.attack_engaged = false;
+        e.build_working = false;
+    }
 
     #[inline]
     fn effective_move_speed(&self, idx: usize) -> f32 {
@@ -2592,282 +2934,775 @@ impl World {
         speed
     }
 
-    fn is_blocked_by_arrived_groupmates(
+    // ---------------------------------------------------------------- Genie Movement (move_obj.cpp / act_move.cpp)
+
+    fn stop_moving(&mut self, idx: usize) {
+        let e = &mut self.entities[idx];
+        e.move_speed = 0.0;
+        e.vel = Vec2::ZERO;
+        e.move_phase = MovePhase::Inactive;
+        e.waiting_to_move = false;
+        e.pathing_group.clear();
+        e.path.clear();
+        e.collision_avoidance_dist = 0.0;
+    }
+
+    fn start_move_to(
         &mut self,
         idx: usize,
-        fallback_goal: Vec2,
-        nearby_buf: &mut Vec<usize>,
-    ) -> bool {
-        let my_gid = self.entities[idx].move_group_id;
-        if my_gid == 0 {
+        goal: Vec2,
+        target_id: Option<EntityId>,
+        action_range: f32,
+    ) {
+        let eff_range = if action_range <= 0.0 { 0.4 } else { action_range };
+        let target_rad = target_id
+            .and_then(|tid| self.entity_index(tid))
+            .filter(|&ti| !self.entities[ti].is_dying())
+            .map_or(0.0, |ti| self.stats.get(self.entities[ti].kind).radius);
+        let e = &mut self.entities[idx];
+        e.move_phase = MovePhase::Planning;
+        e.move_goal = goal;
+        e.move_target_id = target_id;
+        e.move_target_radius = target_rad;
+        e.move_action_range = eff_range;
+        e.path.clear();
+        e.closest_dist_to_wp = 100_000.0;
+        e.collision_avoidance_dist = 0.0;
+    }
+
+    /// `RGE_Moving_Object::waitingToMove` (`move_obj.cpp:1934-1941`).
+    fn is_waiting_to_move_for_group(&self, idx: usize) -> bool {
+        let e = &self.entities[idx];
+        let actively_working = match e.state {
+            EntityState::Gather { .. } => {
+                matches!(e.gather_phase, GatherPhase::Turning | GatherPhase::Working)
+            }
+            EntityState::Build(_) => e.build_working,
+            EntityState::AttackUnit(_) => e.attack_engaged,
+            _ => false,
+        };
+        if actively_working {
             return false;
         }
-        let pos = self.entities[idx].pos;
-        let my_r = self.stats.get(self.entities[idx].kind).radius;
-        let my_goal_dist = pos.distance(fallback_goal);
-        self.spatial.query_radius(pos, 1.45, nearby_buf);
-        for &oi in nearby_buf.iter() {
-            if oi == idx {
-                continue;
-            }
-            let o = &self.entities[oi];
-            if o.is_dying()
-                || o.is_carcass
-                || !o.kind.is_mobile()
-                || o.move_group_id != my_gid
-                || !o.is_idle()
-            {
-                continue;
-            }
-            let o_r = self.stats.get(o.kind).radius;
-            let reach = (my_r + o_r) * 1.45;
-            if pos.distance(o.pos) <= reach
-                && (o.pos.distance(fallback_goal) < my_goal_dist + 0.05 || my_goal_dist <= 0.75)
-            {
-                return true;
-            }
-        }
-        false
+        e.waiting_to_move
     }
 
-    fn step_along_path(
+    fn run_find_tile_path(
         &mut self,
         idx: usize,
-        fallback_goal: Vec2,
-        is_group_move: bool,
-        nearby_buf: &mut Vec<usize>,
-        push_impulses: &mut [Vec2],
+        goal_tile: (i32, i32),
+        action_range: f32,
+        target_id: Option<EntityId>,
+        copy_path: bool,
     ) -> bool {
-        let pos = self.entities[idx].pos;
-        let had_path = !self.entities[idx].path.is_empty();
+        let e_pos = self.entities[idx].pos;
+        let e_kind = self.entities[idx].kind;
+        let e_owner = self.entities[idx].owner;
+        let e_radius = self.stats.get(e_kind).radius;
+        let continue_counter = self.entities[idx].continue_counter;
+        let is_gaia = e_owner.is_gaia();
+        let is_computer = !is_gaia && !self.player(e_owner).is_human;
 
-        // Lookahead corner-rounding: cut intermediate corners early when clear LOS opens up
-        while self.entities[idx].path.len() >= 2 {
-            let wp0 = self.entities[idx].path[0];
-            let wp1 = self.entities[idx].path[1];
-            if pos.distance(wp0) <= 0.35
-                || (pos.distance(wp0) <= 1.25
-                    && has_line_of_sight(&self.map, pos, wp1, PATH_CLEARANCE))
-            {
-                self.entities[idx].path.pop_front();
-            } else {
-                break;
-            }
-        }
-        if self.entities[idx].path.len() == 1
-            && pos.distance(self.entities[idx].path[0]) <= 0.22
-        {
-            self.entities[idx].path.pop_front();
+        let was_in_ob = self.entities[idx].in_obstruction_map;
+        if was_in_ob {
+            self.remove_entity_from_obstruction(idx);
         }
 
-        let (target_wp, is_final_goal) = match self.entities[idx].path.front().copied() {
-            Some(wp) => (wp, self.entities[idx].path.len() == 1),
-            None => {
-                if pos.distance(fallback_goal) <= 0.25 {
-                    return true;
-                }
-                if is_group_move
-                    && had_path
-                    && !self
-                        .map
-                        .is_walkable(fallback_goal.x.floor() as i32, fallback_goal.y.floor() as i32)
+        let mut removed_group: Vec<usize> = Vec::new();
+        if continue_counter >= 10 && !self.entities[idx].pathing_group.is_empty() {
+            let group_ids: Vec<EntityId> = self.entities[idx].pathing_group.clone();
+            for gid in group_ids {
+                if let Some(o_idx) = self.entity_index(gid)
+                    && o_idx != idx
                 {
-                    return true;
-                }
-                (fallback_goal, true)
-            }
-        };
-
-        let blocked_by_group = is_group_move
-            && is_final_goal
-            && pos.distance(fallback_goal) <= 2.2
-            && self.is_blocked_by_arrived_groupmates(idx, fallback_goal, nearby_buf);
-        if blocked_by_group && self.entities[idx].stuck_ticks >= 3 {
-            return true;
-        }
-
-        let moved_well = self.step_toward(
-            idx,
-            target_wp,
-            is_final_goal,
-            nearby_buf,
-            push_impulses,
-        );
-
-        if blocked_by_group || !moved_well {
-            self.entities[idx].stuck_ticks = self.entities[idx].stuck_ticks.saturating_add(1);
-            if !moved_well
-                && !self.entities[idx].path.is_empty()
-                && self.entities[idx].stuck_ticks >= 8
-            {
-                self.entities[idx].stuck_ticks = 0;
-                let cur_pos = self.entities[idx].pos;
-                let new_path = find_path(&self.map, cur_pos, fallback_goal, 500);
-                self.entities[idx].path = VecDeque::from(new_path);
-            }
-        } else {
-            self.entities[idx].stuck_ticks = 0;
-        }
-
-        let cur_pos = self.entities[idx].pos;
-        if self.entities[idx].path.is_empty() {
-            if cur_pos.distance(fallback_goal) <= 0.25 {
-                return true;
-            }
-            if is_group_move
-                && ((cur_pos.distance(fallback_goal) <= 1.0 && self.entities[idx].stuck_ticks >= 10)
-                    || self.entities[idx].stuck_ticks >= 14)
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// SC2-style continuous velocity + arrival damping + lightweight RVO/push-aside + circle-vs-tile sliding.
-    /// Returns `true` when the unit made solid forward progress this tick.
-    fn step_toward(
-        &mut self,
-        idx: usize,
-        target: Vec2,
-        is_final_goal: bool,
-        nearby_buf: &mut Vec<usize>,
-        push_impulses: &mut [Vec2],
-    ) -> bool {
-        let pos = self.entities[idx].pos;
-        let kind = self.entities[idx].kind;
-        let owner = self.entities[idx].owner;
-        let max_speed = self.effective_move_speed(idx);
-        let my_r = self.stats.get(kind).radius;
-        let tile_r = my_r.clamp(0.22, 0.36);
-
-        let to_target = target - pos;
-        let dist = to_target.length();
-        if dist < 1e-4 {
-            return true;
-        }
-        let desired_dir = to_target / dist;
-        let desired_speed = if is_final_goal && dist < 0.45 {
-            max_speed * (dist / 0.45).clamp(0.20, 1.0)
-        } else {
-            max_speed
-        };
-        let desired_vel = desired_dir * desired_speed;
-        let right_perp = Vec2::new(desired_dir.y, -desired_dir.x);
-
-        let mut avoid = Vec2::ZERO;
-        self.spatial.query_radius(pos, my_r + 1.35, nearby_buf);
-        for &oi in nearby_buf.iter() {
-            if oi == idx {
-                continue;
-            }
-            let o = &self.entities[oi];
-            if !o.kind.is_mobile() || o.is_dying() || o.is_carcass {
-                continue;
-            }
-            let o_pos = o.pos;
-            let o_vel = o.vel;
-            let o_owner = o.owner;
-            let o_idle = o.is_idle();
-            let o_r = self.stats.get(o.kind).radius;
-            let min_sep = (my_r + o_r) * 1.08;
-            let rel_pos = o_pos - pos;
-            let d_sq = rel_pos.length_squared();
-            let d = d_sq.sqrt();
-
-            if d < min_sep {
-                let away = if d > 1e-4 {
-                    -rel_pos / d
-                } else {
-                    let a = ((idx.wrapping_mul(73) ^ oi.wrapping_mul(31)) % 16) as f32
-                        * (std::f32::consts::TAU / 16.0);
-                    Vec2::new(a.cos(), a.sin())
-                };
-                let pen = (min_sep - d) / min_sep;
-                avoid += away * (max_speed * (0.65 + 1.35 * pen));
-
-                if o_owner == owner && o_idle {
-                    let cross = desired_dir.x * rel_pos.y - desired_dir.y * rel_pos.x;
-                    let perp = if cross >= 0.0 {
-                        Vec2::new(-desired_dir.y, desired_dir.x)
-                    } else {
-                        Vec2::new(desired_dir.y, -desired_dir.x)
-                    };
-                    let push_dir = (perp * 0.7 + (-away) * 0.3).normalize_or_zero();
-                    push_impulses[oi] += push_dir * (max_speed * 0.85 * (0.45 + pen));
-                }
-            } else if d < min_sep + 0.95 {
-                let rel_vel = desired_vel - o_vel;
-                let rv_sq = rel_vel.length_squared();
-                if rv_sq > 1e-4 {
-                    let ttc = rel_pos.dot(rel_vel) / rv_sq;
-                    if ttc > 0.0 && ttc < 0.70 {
-                        let closest = rel_pos - rel_vel * ttc;
-                        let cdist = closest.length();
-                        if cdist < min_sep * 1.12 {
-                            let side = if closest.length_squared() > 1e-4 {
-                                -closest.normalize()
-                            } else {
-                                right_perp
-                            };
-                            let lateral = if side.dot(desired_dir) < -0.7 {
-                                right_perp
-                            } else {
-                                (side + right_perp * 0.35).normalize_or_zero()
-                            };
-                            let weight =
-                                (1.0 - ttc / 0.70) * (1.0 - cdist / (min_sep * 1.12));
-                            avoid += lateral * (max_speed * 0.85 * weight);
-
-                            if o_owner == owner && o_idle && d < min_sep * 1.5 {
-                                let cross =
-                                    desired_dir.x * rel_pos.y - desired_dir.y * rel_pos.x;
-                                let yield_dir = if cross >= 0.0 {
-                                    Vec2::new(-desired_dir.y, desired_dir.x)
-                                } else {
-                                    Vec2::new(desired_dir.y, -desired_dir.x)
-                                };
-                                push_impulses[oi] += yield_dir * (max_speed * 0.55 * weight);
-                            }
-                        }
+                    let can_share = self.is_waiting_to_move_for_group(o_idx)
+                        || self.entities[o_idx].move_speed != 0.0
+                        || self.entities[o_idx].collision_avoidance_dist > 0.0;
+                    if can_share && self.entities[o_idx].in_obstruction_map {
+                        self.remove_entity_from_obstruction(o_idx);
+                        removed_group.push(o_idx);
                     }
                 }
             }
         }
 
-        let max_avoid = max_speed * 1.15;
-        if avoid.length() > max_avoid {
-            avoid = avoid.normalize() * max_avoid;
+        let target_box = target_id
+            .and_then(|tid| self.entity_index(tid))
+            .filter(|&ti| {
+                !self.entities[ti].is_dying()
+                    && self.stats.get(self.entities[ti].kind).radius_z > 0.0
+            })
+            .map(|ti| {
+                let t = &self.entities[ti];
+                let r = self.stats.get(t.kind).radius;
+                [
+                    ((t.pos.x - r) * 4.0) as i32,
+                    ((t.pos.y - r) * 4.0) as i32,
+                    ((t.pos.x + r) * 4.0) as i32,
+                    ((t.pos.y + r) * 4.0) as i32,
+                ]
+            });
+
+        let params = TilePathParams {
+            start_pos: e_pos,
+            goal_tile,
+            radius: e_radius,
+            action_range,
+            target_box,
+            is_gaia,
+            is_computer,
+            copy_path,
+            check_collisions: true,
+            iteration_cap_override: None,
+        };
+        let mut tmp_path = Vec::new();
+        let found = self
+            .path_sys
+            .find_tile_path(&self.map, &params, &mut tmp_path);
+
+        for o_idx in removed_group {
+            self.add_entity_to_obstruction(o_idx);
         }
-        let mut target_vel = desired_vel + avoid;
-        if target_vel.length() > max_speed {
-            target_vel = target_vel.normalize() * max_speed;
+        if was_in_ob {
+            self.add_entity_to_obstruction(idx);
         }
 
-        let old_vel = self.entities[idx].vel;
-        let max_dv = max_speed * 11.5 * self.clock.dt;
-        let dv = target_vel - old_vel;
-        let new_vel = if dv.length() <= max_dv {
-            target_vel
+        if copy_path {
+            self.entities[idx].path = VecDeque::from(tmp_path);
+        }
+        found
+    }
+
+    fn passable_for(&mut self, idx: usize, new_x: f32, new_y: f32, check_terrain: bool) -> bool {
+        let radius = self.stats.get(self.entities[idx].kind).radius;
+        let was_in_ob = self.entities[idx].in_obstruction_map;
+        if was_in_ob {
+            self.remove_entity_from_obstruction(idx);
+        }
+        let ok = self
+            .path_sys
+            .passable(&self.map, new_x, new_y, radius, check_terrain);
+        if was_in_ob {
+            self.add_entity_to_obstruction(idx);
+        }
+        ok
+    }
+
+    /// `RGE_Moving_Object::findPath` (`move_obj.cpp:557-649`).
+    /// Returns `true` when pathing succeeded (transition to `MovePhase::Moving`),
+    /// or `false` when throttled or snapping to tile center (`WaitingOnPathingCap`).
+    fn find_path_for_entity(&mut self, idx: usize) -> bool {
+        let owner = self.entities[idx].owner;
+        let kind = self.entities[idx].kind;
+        let st = self.stats.get(kind);
+        let goal = self.entities[idx].move_goal;
+        if st.radius_z <= 0.0 {
+            let e = &mut self.entities[idx];
+            e.waiting_to_move = false;
+            e.pathing_group.clear();
+            e.path.clear();
+            e.path.push_back(goal);
+            e.closest_dist_to_wp = 100_000.0;
+            return true;
+        }
+
+        let wait_delays = self.entities[idx].number_wait_delays;
+        let pidx = (owner.0 as usize).min(self.players.len() - 1);
+        if !self.players[pidx].available_pathing_attempts(wait_delays) {
+            self.entities[idx].number_wait_delays += 1;
+            return false;
+        }
+        self.players[pidx].pathing_attempts += 1;
+        let is_human = self.players[pidx].is_human;
+
+        let e = &mut self.entities[idx];
+        e.number_wait_delays = 0;
+        e.waiting_to_move = false;
+        e.continue_counter = if is_human { 26 } else { 16 };
+        e.closest_dist_to_wp = 100_000.0;
+        let action_range = e.move_action_range;
+        let target_id = e.move_target_id;
+        let goal_tile = (goal.x.floor() as i32, goal.y.floor() as i32);
+
+        let found = self.run_find_tile_path(idx, goal_tile, action_range, target_id, true);
+
+        if !found && self.entities[idx].path.is_empty() {
+            let pos = self.entities[idx].pos;
+            let cx = pos.x.floor() + 0.5;
+            let cy = pos.y.floor() + 0.5;
+            if self.passable_for(idx, cx, cy, true)
+                && (((pos.x - pos.x.floor()) - 0.5).abs() > 1e-5
+                    || ((pos.y - pos.y.floor()) - 0.5).abs() > 1e-5)
+            {
+                self.teleport_entity(idx, Vec2::new(cx, cy));
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `RGE_Moving_Object::doMove` (`move_obj.cpp:651-1067`).
+    fn do_move(&mut self, idx: usize) -> MoveOutcome {
+        self.entities[idx].waiting_to_move = false;
+        let pos = self.entities[idx].pos;
+        let goal = self.entities[idx].move_goal;
+        let target_r = self.entities[idx].move_target_radius;
+        let action_range = self.entities[idx].move_action_range;
+        let my_r = self.stats.get(self.entities[idx].kind).radius;
+
+        let dist_to_goal = box_gap(pos, my_r, goal, target_r);
+        if action_range > 0.0 && dist_to_goal <= action_range {
+            self.stop_moving(idx);
+            return MoveOutcome::Arrived;
+        }
+
+        if dist_to_goal < 0.5 {
+            let trivial_dist = self.entities[idx]
+                .path
+                .front()
+                .map_or(dist_to_goal, |&wp| pos.distance(wp));
+            if trivial_dist == 0.0 {
+                self.stop_moving(idx);
+                return MoveOutcome::Arrived;
+            }
+            let trivial = self.do_trivial_move(idx, goal.x, goal.y);
+            match trivial {
+                5 | 2 | 3 | 4 => {
+                    self.stop_moving(idx);
+                    return MoveOutcome::Arrived;
+                }
+                1 | 6 => {
+                    self.entities[idx].move_speed = 0.0;
+                    self.entities[idx].vel = Vec2::ZERO;
+                    return MoveOutcome::InProgress;
+                }
+                _ => return MoveOutcome::InProgress,
+            }
+        }
+
+        let radius_dist = my_r * std::f32::consts::SQRT_2;
+        if let Some(wp) = self.entities[idx].path.front().copied()
+            && pos.distance(wp) < 1e-5
+        {
+            if self.passable_for(idx, wp.x, wp.y, true) {
+                self.teleport_entity(idx, wp);
+            }
+            self.entities[idx].path.pop_front();
+            self.entities[idx].closest_dist_to_wp = 100_000.0;
+        }
+
+        if self.entities[idx].path.is_empty() {
+            self.stop_moving(idx);
+            return if dist_to_goal <= radius_dist + action_range {
+                MoveOutcome::Arrived
+            } else {
+                MoveOutcome::Failed
+            };
+        }
+
+        let wp = self.entities[idx].path[0];
+        let trivial = self.do_trivial_move(idx, wp.x, wp.y);
+        match trivial {
+            5 => {
+                self.stop_moving(idx);
+                MoveOutcome::Arrived
+            }
+            0 => MoveOutcome::InProgress,
+            1 => {
+                self.entities[idx].move_speed = 0.0;
+                self.entities[idx].vel = Vec2::ZERO;
+                MoveOutcome::InProgress
+            }
+            2 => {
+                self.entities[idx].path.pop_front();
+                self.entities[idx].closest_dist_to_wp = 100_000.0;
+                if !self.entities[idx].path.is_empty() {
+                    return MoveOutcome::InProgress;
+                }
+                let cur_pos = self.entities[idx].pos;
+                let cur_dist = box_gap(cur_pos, my_r, goal, target_r);
+                self.stop_moving(idx);
+                if cur_dist <= radius_dist + action_range {
+                    MoveOutcome::Arrived
+                } else {
+                    MoveOutcome::Failed
+                }
+            }
+            _ => {
+                self.stop_moving(idx);
+                MoveOutcome::Failed
+            }
+        }
+    }
+
+    /// `RGE_Moving_Object::doTrivialMove` (`move_obj.cpp:1069-1406`).
+    fn do_trivial_move(&mut self, idx: usize, wp_x: f32, wp_y: f32) -> i32 {
+        let already_moving = self.entities[idx].move_speed != 0.0;
+        if !already_moving {
+            self.entities[idx].move_speed = self.effective_move_speed(idx);
+        }
+        let dt = self.clock.dt;
+        let dist_to_cover = dt * self.entities[idx].move_speed;
+
+        if self.entities[idx].collision_avoidance_dist > 0.0 {
+            self.entities[idx].collision_avoidance_dist -= dist_to_cover;
+            if self.entities[idx].collision_avoidance_dist > 0.0 {
+                self.entities[idx].move_speed = 0.0;
+                self.entities[idx].vel = Vec2::ZERO;
+                return 0;
+            }
+            self.entities[idx].collision_avoidance_dist = -1.0;
+        }
+
+        let owner = self.entities[idx].owner;
+        let kind = self.entities[idx].kind;
+        let turn_speed = self.stats_for(owner).get(kind).turn_speed;
+        let radius_z = self.stats_for(owner).get(kind).radius_z;
+        let my_r = self.stats_for(owner).get(kind).radius;
+
+        if turn_speed > 0.0 {
+            if self.entities[idx].turn_timer >= 0.0 {
+                self.entities[idx].turn_timer -= dt;
+            } else {
+                self.entities[idx].turn_timer = 0.0;
+            }
+        }
+
+        let number_facets = 8;
+        let pos = self.entities[idx].pos;
+        let (dx, dy) = if already_moving {
+            (wp_x - pos.x, wp_y - pos.y)
         } else {
-            old_vel + dv.normalize() * max_dv
+            (
+                wp_x - (pos.x.floor() + 0.5),
+                wp_y - (pos.y.floor() + 0.5),
+            )
         };
 
-        let desired_pos = pos + new_vel * self.clock.dt;
-        let resolved = resolve_tile_collision(&self.map, pos, desired_pos, tile_r);
-        let actual_delta = resolved - pos;
-        let actual_vel = actual_delta / self.clock.dt;
+        let mut angle = self.entities[idx].facing_angle;
+        let mut turn_timer = self.entities[idx].turn_timer;
+        let new_angle = bound_angle(dy.atan2(dx), -1);
+        let mut angle_delta = new_angle - angle;
+        while angle_delta < -std::f32::consts::PI {
+            angle_delta += std::f32::consts::TAU;
+        }
+        while angle_delta > std::f32::consts::PI {
+            angle_delta -= std::f32::consts::TAU;
+        }
+        let mut facet_delta = angle_delta * (number_facets as f32) / std::f32::consts::TAU;
+        angle = bound_angle(angle, number_facets);
+        let mut guard = 0;
+        while turn_timer <= 0.0 && (facet_delta > 0.8 || facet_delta < -0.8) && guard < 16 {
+            turn_timer += turn_speed;
+            if angle_delta >= 0.0 {
+                facet_delta -= 1.0;
+                angle += std::f32::consts::TAU / (number_facets as f32);
+            } else {
+                facet_delta += 1.0;
+                angle -= std::f32::consts::TAU / (number_facets as f32);
+            }
+            guard += 1;
+        }
+        angle = bound_angle(angle, number_facets);
+        self.entities[idx].turn_timer = turn_timer;
+        self.entities[idx].facing_angle = angle;
+        self.entities[idx].facet = facet_from_angle(angle, number_facets);
 
-        self.entities[idx].pos = resolved;
-        self.entities[idx].vel = actual_vel;
+        let mut vx = angle.cos() * dist_to_cover;
+        let mut vy = angle.sin() * dist_to_cover;
+        let mut new_x = pos.x + vx;
+        let mut new_y = pos.y + vy;
 
-        if actual_vel.length_squared() > 0.04 {
-            let target_ang = actual_vel.y.atan2(actual_vel.x);
-            self.entities[idx].facing_angle =
-                move_angle_toward(self.entities[idx].facing_angle, target_ang, 14.0 * self.clock.dt);
+        let blocked = if radius_z > 0.0 {
+            !self.passable_for(idx, new_x, new_y, true)
+        } else {
+            false
+        };
+
+        if blocked {
+            if self.entities[idx].collision_avoidance_dist == 0.0 {
+                let spd = self.entities[idx].move_speed;
+                let r = (self.rand.rand() % 6) as f32 * 0.1;
+                self.entities[idx].collision_avoidance_dist =
+                    if spd > 0.0 { r + 0.5 / spd } else { r + 0.5 };
+                self.entities[idx].move_speed = 0.0;
+                self.entities[idx].vel = Vec2::ZERO;
+                return 0;
+            }
+
+            self.entities[idx].collision_avoidance_dist = 0.0;
+            let cx = pos.x.floor() + 0.5;
+            let cy = pos.y.floor() + 0.5;
+            if self.passable_for(idx, cx, cy, true) {
+                self.teleport_entity(idx, Vec2::new(cx, cy));
+            }
+
+            let cur_pos = self.entities[idx].pos;
+            if let Some(tid) = self.entities[idx].move_target_id
+                && let Some(ti) = self.entity_index(tid)
+                && !self.entities[ti].is_dying()
+            {
+                let tpos = self.entities[ti].pos;
+                let action_range = self.entities[idx].move_action_range;
+                let radius_diag = my_r * std::f32::consts::SQRT_2;
+                if cur_pos.distance(tpos) < radius_diag + action_range + 0.3 {
+                    return 5;
+                }
+            }
+
+            if !self.passable_for(idx, wp_x, wp_y, true) {
+                return 2;
+            }
+
+            self.entities[idx].continue_counter -= 1;
+            if self.entities[idx].continue_counter < 1 {
+                return 4;
+            }
+
+            let pidx = (owner.0 as usize).min(self.players.len() - 1);
+            let wait_delays = self.entities[idx].number_wait_delays;
+            if !self.players[pidx].available_pathing_attempts(wait_delays) {
+                self.entities[idx].number_wait_delays += 1;
+                return 1;
+            }
+            self.players[pidx].pathing_attempts += 1;
+            self.entities[idx].number_wait_delays = 0;
+
+            let goal = self.entities[idx].move_goal;
+            let action_range = self.entities[idx].move_action_range;
+            let target_id = self.entities[idx].move_target_id;
+            let goal_tile = (goal.x.floor() as i32, goal.y.floor() as i32);
+            let found = self.run_find_tile_path(idx, goal_tile, action_range, target_id, true);
+
+            if !found && self.entities[idx].path.is_empty() {
+                let cx = cur_pos.x.floor() + 0.5;
+                let cy = cur_pos.y.floor() + 0.5;
+                if self.passable_for(idx, cx, cy, true) {
+                    if ((cur_pos.x - cur_pos.x.floor()) - 0.5).abs() < 1e-5
+                        && ((cur_pos.y - cur_pos.y.floor()) - 0.5).abs() < 1e-5
+                    {
+                        return 4;
+                    }
+                    self.teleport_entity(idx, Vec2::new(cx, cy));
+                }
+            }
+
+            if self.entities[idx].path.is_empty() {
+                return 4;
+            }
+            self.entities[idx].closest_dist_to_wp = 100_000.0;
+            let new_wp = self.entities[idx].path[0];
+            let now_pos = self.entities[idx].pos;
+            let (ndx, ndy) = if already_moving {
+                (new_wp.x - now_pos.x, new_wp.y - now_pos.y)
+            } else {
+                (
+                    new_wp.x - (now_pos.x.floor() + 0.5),
+                    new_wp.y - (now_pos.y.floor() + 0.5),
+                )
+            };
+
+            let mut r_angle = self.entities[idx].facing_angle;
+            let mut r_turn = self.entities[idx].turn_timer;
+            if r_turn > 0.0 {
+                self.entities[idx].move_speed = 0.0;
+                self.entities[idx].vel = Vec2::ZERO;
+                return 0;
+            }
+            let r_new_ang = bound_angle(ndy.atan2(ndx), -1);
+            let mut r_delta = r_new_ang - r_angle;
+            while r_delta < -std::f32::consts::PI {
+                r_delta += std::f32::consts::TAU;
+            }
+            while r_delta > std::f32::consts::PI {
+                r_delta -= std::f32::consts::TAU;
+            }
+            let mut r_facet_delta = r_delta * (number_facets as f32) / std::f32::consts::TAU;
+            let mut r_guard = 0;
+            while (r_facet_delta > 0.9 || r_facet_delta < -0.9) && r_guard < 16 {
+                r_turn += turn_speed;
+                if r_delta >= 0.0 {
+                    r_facet_delta -= 1.0;
+                    r_angle += std::f32::consts::TAU / (number_facets as f32);
+                } else {
+                    r_facet_delta += 1.0;
+                    r_angle -= std::f32::consts::TAU / (number_facets as f32);
+                }
+                r_guard += 1;
+                if r_turn > 0.0 {
+                    break;
+                }
+            }
+            r_angle = bound_angle(r_angle, number_facets);
+            self.entities[idx].turn_timer = r_turn;
+            self.entities[idx].facing_angle = r_angle;
+            self.entities[idx].facet = facet_from_angle(r_angle, number_facets);
+
+            vx = r_angle.cos() * dist_to_cover;
+            vy = r_angle.sin() * dist_to_cover;
+            new_x = now_pos.x + vx;
+            new_y = now_pos.y + vy;
+
+            if !self.passable_for(idx, new_x, new_y, true) {
+                let is_computer = !owner.is_gaia() && !self.players[pidx].is_human;
+                if is_computer {
+                    return 4;
+                }
+                let spd = self.entities[idx].move_speed;
+                let r = (self.rand.rand() % 6) as f32 * 0.1;
+                self.entities[idx].collision_avoidance_dist =
+                    if spd > 0.0 { r + 0.5 / spd } else { r + 0.5 };
+                self.entities[idx].move_speed = 0.0;
+                self.entities[idx].vel = Vec2::ZERO;
+                return 0;
+            }
         }
 
-        actual_delta.length() >= max_speed * self.clock.dt * 0.18
+        let cur_pos = self.entities[idx].pos;
+        let old_tx = cur_pos.x.floor() as i32;
+        let old_ty = cur_pos.y.floor() as i32;
+        let old_z = self.map.vertex_height(old_tx, old_ty) as f32;
+
+        let cur_dist;
+        if let Some(wp) = self.entities[idx].path.front().copied() {
+            cur_dist = cur_pos.distance(wp);
+            let new_dist = Vec2::new(cur_pos.x + vx, cur_pos.y + vy).distance(wp);
+            let e = &self.entities[idx];
+            if (e.closest_dist_to_wp < new_dist && cur_dist < 0.25)
+                || (e.last_facet2 == e.facet && e.last_facet2 != e.last_facet && cur_dist < 0.5)
+            {
+                if !self.passable_for(idx, wp.x, wp.y, true) {
+                    return 2;
+                }
+                self.teleport_entity(idx, wp);
+            } else {
+                self.teleport_entity(idx, Vec2::new(new_x, new_y));
+            }
+        } else {
+            cur_dist = Vec2::new(wp_x - new_x, wp_y - new_y).length();
+            self.teleport_entity(idx, Vec2::new(new_x, new_y));
+        }
+
+        let after_pos = self.entities[idx].pos;
+        let new_tx = after_pos.x.floor() as i32;
+        let new_ty = after_pos.y.floor() as i32;
+        let new_z = self.map.vertex_height(new_tx, new_ty) as f32;
+        let dz = old_z - new_z;
+        let base_spd = self.effective_move_speed(idx);
+
+        let e = &mut self.entities[idx];
+        e.vel = if dt > 0.0 { (after_pos - cur_pos) / dt } else { Vec2::ZERO };
+        let old_facet = e.last_facet;
+        e.last_facet = e.facet;
+        e.last_facet2 = old_facet;
+        e.closest_dist_to_wp = cur_dist;
+
+        e.move_speed = if dz < -0.02 {
+            base_spd * 0.9
+        } else if dz > 0.02 {
+            base_spd * 1.03
+        } else {
+            base_spd
+        };
+        0
+    }
+
+    /// `RGE_Action_Move_To::update` (`act_move.cpp:120-238`).
+    fn step_move_to(
+        &mut self,
+        idx: usize,
+        goal: Vec2,
+        target_id: Option<EntityId>,
+        action_range: f32,
+    ) -> MoveOutcome {
+        let eff_range = if action_range <= 0.0 { 0.4 } else { action_range };
+        if self.entities[idx].move_phase == MovePhase::Inactive
+            || self.entities[idx].move_target_id != target_id
+        {
+            self.start_move_to(idx, goal, target_id, eff_range);
+        }
+        self.entities[idx].move_action_range = eff_range;
+
+        if self.entities[idx].move_phase == MovePhase::Planning {
+            if let Some(tid) = target_id
+                && let Some(ti) = self.entity_index(tid)
+                && !self.entities[ti].is_dying()
+            {
+                let my_r = self.stats.get(self.entities[idx].kind).radius;
+                let t_pos = self.entities[ti].pos;
+                let t_r = self.stats.get(self.entities[ti].kind).radius;
+                if box_gap(self.entities[idx].pos, my_r, t_pos, t_r) < eff_range {
+                    self.stop_moving(idx);
+                    return MoveOutcome::Arrived;
+                }
+            }
+            self.entities[idx].move_goal = goal;
+            self.entities[idx].move_target_radius = target_id
+                .and_then(|tid| self.entity_index(tid))
+                .filter(|&ti| !self.entities[ti].is_dying())
+                .map_or(0.0, |ti| self.stats.get(self.entities[ti].kind).radius);
+            if self.find_path_for_entity(idx) {
+                self.entities[idx].move_phase = MovePhase::Moving;
+            }
+            return MoveOutcome::InProgress;
+        }
+
+        // MovePhase::Moving: replan once if tracked target moved > 1 tile (`act_move.cpp:183-189`).
+        if target_id.is_some() {
+            let mg = self.entities[idx].move_goal;
+            if (mg.x - goal.x).abs() > 1.0 || (mg.y - goal.y).abs() > 1.0 {
+                self.entities[idx].move_phase = MovePhase::Planning;
+                self.entities[idx].move_goal = goal;
+                if self.find_path_for_entity(idx) {
+                    self.entities[idx].move_phase = MovePhase::Moving;
+                }
+                return MoveOutcome::InProgress;
+            }
+        }
+
+        let outcome = self.do_move(idx);
+        if matches!(outcome, MoveOutcome::Arrived) && target_id.is_some() {
+            let mg = self.entities[idx].move_goal;
+            if (mg.x - goal.x).abs() > 1.0 || (mg.y - goal.y).abs() > 1.0 {
+                self.start_move_to(idx, goal, target_id, eff_range);
+                return MoveOutcome::InProgress;
+            }
+        }
+        outcome
+    }
+
+    /// Exact port of `RGE_Moving_Object::canPath` (`move_obj.cpp:1468-1510`).
+    fn can_path(&mut self, idx: usize, target_id: EntityId, action_range: f32) -> bool {
+        let Some(ti) = self.entity_index(target_id) else {
+            return false;
+        };
+        if self.entities[ti].is_dying() {
+            return false;
+        }
+        let spos = self.entities[idx].pos;
+        let tpos = self.entities[ti].pos;
+        let sx = spos.x.floor() as i32;
+        let sy = spos.y.floor() as i32;
+        let gx = tpos.x.floor() as i32;
+        let gy = tpos.y.floor() as i32;
+
+        let start_zone = self.zone_map.zone_at(sx, sy);
+        let goal_zone = self.zone_map.zone_at(gx, gy);
+        if start_zone != goal_zone && !self.zone_map.within_range(start_zone, (gx, gy), action_range) {
+            return false;
+        }
+
+        self.run_find_tile_path(idx, (gx, gy), action_range, Some(target_id), false)
+    }
+
+    // ---------------------------------------------------------------- Next-Resource Search (`closestResourceObject`, aiuaimod.cpp:1556 / vis_unit.cpp:471)
+
+    fn closest_resource_object(&mut self, idx: usize, kind: UnitKind) -> Option<EntityId> {
+        let pos = self.entities[idx].pos;
+        let owner = self.entities[idx].owner;
+        let my_id = self.entities[idx].id;
+        let vx = pos.x as i32;
+        let vy = pos.y as i32;
+        let max_dist = self.stats_for(owner).get(self.entities[idx].kind).los + 5.0;
+        let mut exclude_list: Vec<EntityId> = Vec::with_capacity(16);
+
+        while exclude_list.len() < 100 {
+            let mut best: Option<(EntityId, i32)> = None;
+            for e in &self.entities {
+                if e.kind != kind || e.is_dying() || e.is_skeleton_corpse {
+                    continue;
+                }
+                if kind == UnitKind::Farm {
+                    if e.owner != owner || !e.is_completed() || e.resource_left <= 0.0 {
+                        continue;
+                    }
+                    if self.is_farm_claimed_by_other(e.id, my_id) {
+                        continue;
+                    }
+                } else if kind.is_wildlife() {
+                    if !e.is_alive_combat_target() && !(e.is_carcass && e.resource_left > 0.0) {
+                        continue;
+                    }
+                } else if e.resource_left <= 0.0 {
+                    continue;
+                }
+
+                if exclude_list.contains(&e.id) {
+                    continue;
+                }
+
+                let rx = e.pos.x as i32;
+                let ry = e.pos.y as i32;
+                if self.config.reveal_mode != RevealMode::AllVisible
+                    && !owner.is_gaia()
+                    && self.fog.state_at(owner, rx, ry) == FogState::Unexplored
+                {
+                    continue;
+                }
+
+                // Exact integer octile distance (`Get_Closest_Resource`, `vis_unit.cpp:497-504`).
+                let xd = (rx - vx).abs();
+                let yd = (ry - vy).abs();
+                let dist = if xd > yd {
+                    (xd - (-0.61_f64 - (yd as f64) * 1.4) as i32) - yd
+                } else {
+                    (yd - (-0.61_f64 - (xd as f64) * 1.4) as i32) - xd
+                };
+
+                if best.is_none_or(|(_, bd)| dist < bd) {
+                    best = Some((e.id, dist));
+                }
+            }
+
+            let Some((best_id, best_dist)) = best else {
+                return None;
+            };
+            if (best_dist as f32) > max_dist {
+                return None;
+            }
+            if self.can_path(idx, best_id, 1.0) {
+                return Some(best_id);
+            }
+            exclude_list.push(best_id);
+        }
+        None
+    }
+
+    fn enter_gather_search(&mut self, idx: usize, kind: UnitKind, last_pos: Vec2) {
+        let owner = self.entities[idx].owner;
+        let is_human = self.player(owner).is_human;
+        if let Some(next_id) = self.closest_resource_object(idx, kind) {
+            let np = self.entity(next_id).unwrap().pos;
+            let move_range = self
+                .entity(next_id)
+                .filter(|t| t.kind.is_wildlife() && !t.is_carcass)
+                .map_or(0.4, |_| 2.6);
+            self.entities[idx].state = EntityState::Gather {
+                target: next_id,
+                kind,
+                last_pos: np,
+            };
+            self.entities[idx].gather_phase = GatherPhase::MovingToTarget;
+            self.entities[idx].action_timer = 0.0;
+            self.entities[idx].villager_role = role_for_target(kind);
+            self.entities[idx].villager_action = VillagerAction::Walking;
+            self.start_move_to(idx, np, Some(next_id), move_range);
+        } else if !is_human {
+            self.stop_moving(idx);
+            self.entities[idx].state = EntityState::Idle;
+            self.entities[idx].villager_role = VillagerRole::Idle;
+            self.entities[idx].villager_action = VillagerAction::Idle;
+        } else {
+            self.stop_moving(idx);
+            self.entities[idx].state = EntityState::Gather {
+                target: EntityId(0),
+                kind,
+                last_pos,
+            };
+            self.entities[idx].gather_phase = GatherPhase::Searching;
+            self.entities[idx].action_timer = -10.0;
+            self.entities[idx].villager_action = VillagerAction::Idle;
+        }
     }
 
     fn find_nearest_enemy(
@@ -2877,14 +3712,18 @@ impl World {
         radius: f32,
         nearby_buf: &mut Vec<usize>,
     ) -> Option<EntityId> {
-        self.spatial.query_radius(pos, radius, nearby_buf);
+        self.spatial.query_radius(pos, radius + 2.0, nearby_buf);
         let mut best: Option<(EntityId, f32)> = None;
         for &oi in nearby_buf.iter() {
             let o = &self.entities[oi];
             if !self.is_hostile(owner, o.owner) || !o.is_alive_combat_target() {
                 continue;
             }
-            let d = pos.distance(o.pos);
+            let d = if o.kind.is_building() {
+                box_gap(pos, 0.0, o.pos, self.stats.get(o.kind).radius)
+            } else {
+                pos.distance(o.pos)
+            };
             if d <= radius && best.is_none_or(|(_, bd)| d < bd) {
                 best = Some((o.id, d));
             }
@@ -2916,31 +3755,19 @@ impl World {
         best.map(|(id, _)| id)
     }
 
-    fn find_nearest_resource(
-        &self,
-        owner: PlayerId,
-        pos: Vec2,
-        kind: UnitKind,
-        max_radius: f32,
-    ) -> Option<EntityId> {
-        let mut best: Option<(EntityId, f32)> = None;
-        for e in &self.entities {
-            if e.kind != kind || e.is_dying() || e.resource_left <= 0.0 {
-                continue;
-            }
-            if kind == UnitKind::Farm && (e.owner != owner || !e.is_completed()) {
-                continue;
-            }
-            let d = pos.distance(e.pos);
-            if d <= max_radius && best.is_none_or(|(_, bd)| d < bd) {
-                best = Some((e.id, d));
+    fn find_spawn_pos_around(&self, center: Vec2, footprint: (i32, i32), ukind: UnitKind) -> Vec2 {
+        let r_start = (footprint.0.max(footprint.1) as f32) * 0.5 + 0.6;
+        let urad = self.stats.get(ukind).radius;
+        for ring in 0..10 {
+            let r = r_start + ring as f32 * 0.8;
+            for step in 0..16 {
+                let ang = (step as f32) * (std::f32::consts::TAU / 16.0);
+                let cand = self.clamp_world(center + Vec2::new(ang.cos(), ang.sin()) * r);
+                if self.path_sys.passable(&self.map, cand.x, cand.y, urad, true) {
+                    return cand;
+                }
             }
         }
-        best.map(|(id, _)| id)
-    }
-
-    fn find_spawn_pos_around(&self, center: Vec2, footprint: (i32, i32)) -> Vec2 {
-        let r_start = (footprint.0.max(footprint.1) as f32) * 0.5 + 0.6;
         for ring in 0..10 {
             let r = r_start + ring as f32 * 0.8;
             for step in 0..16 {
@@ -2954,7 +3781,7 @@ impl World {
         center + Vec2::new(0.0, r_start)
     }
 
-    /// Pushes mobile units out of a newly placed building footprint onto the nearest walkable perimeter tile.
+    /// Pushes mobile units out of a newly placed building footprint onto the nearest passable perimeter tile.
     fn eject_units_from_footprint(&mut self, top_left: (i32, i32), footprint: (i32, i32)) {
         let min_x = top_left.0 as f32;
         let min_y = top_left.1 as f32;
@@ -2967,7 +3794,7 @@ impl World {
                 continue;
             }
             let pos = self.entities[idx].pos;
-            let r = self.stats.get(kind).radius.clamp(0.22, 0.36);
+            let r = self.stats.get(kind).radius;
             let overlaps = pos.x + r > min_x
                 && pos.x - r < max_x
                 && pos.y + r > min_y
@@ -2982,10 +3809,10 @@ impl World {
             for ring in 1..=6i32 {
                 for ry in (top_left.1 - ring)..=(top_left.1 + footprint.1 - 1 + ring) {
                     for rx in (top_left.0 - ring)..=(top_left.0 + footprint.0 - 1 + ring) {
-                        if !self.map.is_walkable(rx, ry) {
+                        let cand = Vec2::new(rx as f32 + 0.5, ry as f32 + 0.5);
+                        if !self.path_sys.passable(&self.map, cand.x, cand.y, r, true) {
                             continue;
                         }
-                        let cand = Vec2::new(rx as f32 + 0.5, ry as f32 + 0.5);
                         let d_sq = cand.distance_squared(pos);
                         if best.is_none_or(|(_, bd)| d_sq < bd) {
                             best = Some((cand, d_sq));
@@ -2996,85 +3823,35 @@ impl World {
                     break;
                 }
             }
-            if let Some((esc, _)) = best {
-                self.entities[idx].pos = esc;
-                self.entities[idx].vel = Vec2::ZERO;
-                self.entities[idx].path.clear();
-            }
-        }
-    }
-
-    fn compute_group_goals(&self, valid: &[usize], tgt: Vec2) -> Vec<Vec2> {
-        if valid.len() <= 1 {
-            return vec![tgt; valid.len()];
-        }
-        let mut sum = Vec2::ZERO;
-        for &idx in valid {
-            sum += self.entities[idx].pos;
-        }
-        let center = sum / valid.len() as f32;
-        let spread = valid
-            .iter()
-            .map(|&idx| self.entities[idx].pos.distance(center))
-            .fold(0.0_f32, f32::max);
-        let move_dist = center.distance(tgt);
-
-        // SC2-style Magic Box: preserve spread formation over long moves, cluster cleanly on short clicks
-        if spread >= 1.6 && move_dist > spread * 1.15 {
-            return valid
-                .iter()
-                .map(|&idx| {
-                    let cand = self.clamp_world(tgt + (self.entities[idx].pos - center));
-                    if self.map.is_walkable(cand.x as i32, cand.y as i32) {
-                        cand
-                    } else {
-                        tgt
+            if best.is_none() {
+                for ring in 1..=6i32 {
+                    for ry in (top_left.1 - ring)..=(top_left.1 + footprint.1 - 1 + ring) {
+                        for rx in (top_left.0 - ring)..=(top_left.0 + footprint.0 - 1 + ring) {
+                            if !self.map.is_walkable(rx, ry) {
+                                continue;
+                            }
+                            let cand = Vec2::new(rx as f32 + 0.5, ry as f32 + 0.5);
+                            let d_sq = cand.distance_squared(pos);
+                            if best.is_none_or(|(_, bd)| d_sq < bd) {
+                                best = Some((cand, d_sq));
+                            }
+                        }
                     }
-                })
-                .collect();
-        }
-
-        let slots: Vec<Vec2> = hex_formation_offsets(valid.len(), 0.78)
-            .into_iter()
-            .map(|off| {
-                let s = self.clamp_world(tgt + off);
-                if self.map.is_walkable(s.x as i32, s.y as i32) {
-                    s
-                } else {
-                    tgt
-                }
-            })
-            .collect();
-
-        let mut order: Vec<usize> = (0..valid.len()).collect();
-        order.sort_by(|&a, &b| {
-            self.entities[valid[b]]
-                .pos
-                .distance_squared(center)
-                .total_cmp(&self.entities[valid[a]].pos.distance_squared(center))
-                .then_with(|| self.entities[valid[a]].id.cmp(&self.entities[valid[b]].id))
-        });
-
-        let mut used = vec![false; slots.len()];
-        let mut goals = vec![tgt; valid.len()];
-        for ui in order {
-            let u_pos = self.entities[valid[ui]].pos;
-            let mut best_si = 0usize;
-            let mut best_d = f32::MAX;
-            for (si, &sp) in slots.iter().enumerate() {
-                if used[si] {
-                    continue;
-                }
-                let d = u_pos.distance_squared(sp);
-                if d < best_d {
-                    best_d = d;
-                    best_si = si;
+                    if best.is_some() {
+                        break;
+                    }
                 }
             }
-            used[best_si] = true;
-            goals[ui] = slots[best_si];
+            if let Some((esc, _)) = best {
+                self.teleport_entity(idx, esc);
+                self.entities[idx].vel = Vec2::ZERO;
+                self.entities[idx].move_speed = 0.0;
+                self.entities[idx].path.clear();
+                if self.entities[idx].move_phase == MovePhase::Moving {
+                    self.entities[idx].move_phase = MovePhase::Planning;
+                }
+            }
         }
-        goals
     }
 
     fn prune_dead_and_rebuild_index(&mut self) {
@@ -3089,24 +3866,29 @@ impl World {
                 e.death_timer >= 1.5 || e.kind.is_building() || e.kind.is_gaia_resource()
             }
         };
-        for e in &self.entities {
-            if should_remove(e) {
+        for idx in 0..self.entities.len() {
+            if should_remove(&self.entities[idx]) {
                 removed_any = true;
-                if e.kind.is_building() {
-                    self.map.set_building_footprint(
-                        e.building_tile,
-                        e.kind.footprint(),
-                        e.kind,
-                        false,
-                    );
-                } else if e.kind.is_gaia_resource() {
-                    self.map.set_blocked(e.pos.x as i32, e.pos.y as i32, false);
+                let kind = self.entities[idx].kind;
+                let pos = self.entities[idx].pos;
+                let building_tile = self.entities[idx].building_tile;
+                if self.entities[idx].in_obstruction_map {
+                    self.remove_entity_from_obstruction(idx);
+                    self.register_static_tiles(kind, pos, building_tile, false);
                 }
-                if e.train_queue
+                if kind.is_building() {
+                    self.map
+                        .set_building_footprint(building_tile, kind.footprint(), kind, false);
+                } else if kind.is_gaia_resource() {
+                    self.map.set_blocked(pos.x as i32, pos.y as i32, false);
+                }
+                if self.entities[idx]
+                    .train_queue
                     .iter()
                     .any(|j| matches!(j.kind, TrainJobKind::AdvanceAge(_)))
                 {
-                    let pidx = (e.owner.0 as usize).min(self.players.len().saturating_sub(1));
+                    let pidx =
+                        (self.entities[idx].owner.0 as usize).min(self.players.len().saturating_sub(1));
                     self.players[pidx].researching_age = None;
                 }
             }
@@ -3121,12 +3903,21 @@ impl World {
         }
     }
 
-    /// Removes entities for which `keep` is false and rebuilds the id index (scenario setup).
+    /// Removes entities for which `keep` is false and rebuilds the id index and ObstructionMap (scenario setup).
     pub fn retain_entities(&mut self, keep: impl FnMut(&Entity) -> bool) {
         self.entities.retain(keep);
         self.id_to_index.clear();
-        for (i, e) in self.entities.iter().enumerate() {
-            self.id_to_index.insert(e.id, i);
+        self.path_sys.obstruction.clear();
+        for idx in 0..self.entities.len() {
+            self.entities[idx].in_obstruction_map = false;
+            self.id_to_index.insert(self.entities[idx].id, idx);
+        }
+        for idx in 0..self.entities.len() {
+            self.add_entity_to_obstruction(idx);
+            let kind = self.entities[idx].kind;
+            let pos = self.entities[idx].pos;
+            let btile = self.entities[idx].building_tile;
+            self.register_static_tiles(kind, pos, btile, true);
         }
     }
 
@@ -3137,7 +3928,7 @@ impl World {
         }
         let max_pop = self.config.pop_limit;
         for e in &self.entities {
-            if e.owner.is_gaia() || e.is_dying() {
+            if e.owner.is_gaia() || e.is_dying() || e.kind.is_artifact() {
                 continue;
             }
             let idx = (e.owner.0 as usize).min(self.players.len().saturating_sub(1));
@@ -3168,6 +3959,172 @@ impl World {
         }
     }
 
+    /// Artifact ownership (`RGE_Combat_Object::update` capture on first sight and
+    /// `TRIBE_Action_Artifact`, `tact_art.cpp`).
+    fn update_artifacts(&mut self) {
+        let dt = self.clock.dt;
+        let n = self.num_players();
+        let arts: Vec<usize> = (0..self.entities.len())
+            .filter(|&i| self.entities[i].kind.is_artifact() && !self.entities[i].is_dying())
+            .collect();
+        for idx in arts {
+            let (pos, owner) = (self.entities[idx].pos, self.entities[idx].owner);
+            let (tx, ty) = (pos.x as i32, pos.y as i32);
+            // Sight bits of the object's tile; the capture runs only when they change.
+            let mut mask = 0u16;
+            for pi in 1..=n {
+                let pid = PlayerId(pi as u8);
+                if self.config.reveal_mode == RevealMode::AllVisible
+                    || self.fog.state_at(pid, tx, ty) == FogState::Visible
+                {
+                    mask |= 1 << pi;
+                }
+            }
+            let old = std::mem::replace(&mut self.entities[idx].seen_mask, mask);
+            if mask != old && self.entities[idx].capture_flag {
+                // The lowest-numbered other player that sees it; only a human takes it
+                // (`computerPlayer() == 0`).
+                if let Some(pi) = (1..=n).find(|&pi| pi != owner.0 as usize && mask & (1 << pi) != 0)
+                    && self.players[pi].is_human
+                {
+                    self.change_artifact_owner(idx, PlayerId(pi as u8));
+                    self.entities[idx].capture_flag = false;
+                    continue;
+                }
+            }
+            // TRIBE_Action_Artifact: state 10 waits 3 s, then state 6 checks ownership.
+            let e = &mut self.entities[idx];
+            e.artifact_timer -= dt;
+            if e.artifact_timer > 0.0 {
+                continue;
+            }
+            e.artifact_timer = 3.0;
+            if let Some(new_owner) = self.artifact_check_ownership(idx) {
+                self.change_artifact_owner(idx, new_owner);
+            }
+        }
+    }
+
+    /// `TRIBE_Action_Artifact::check_ownership`: the one player (other than the owner) with
+    /// active objects in the box `radius + 1` around the artifact, if exactly one has any.
+    fn artifact_check_ownership(&self, idx: usize) -> Option<PlayerId> {
+        let e = &self.entities[idx];
+        let r = self.stats.get(e.kind).radius;
+        let (w, h) = (self.map.width as i32, self.map.height as i32);
+        let x_min = ((e.pos.x - 1.0 - r) as i16 as i32).max(0);
+        let y_min = ((e.pos.y - 1.0 - r) as i16 as i32).max(0);
+        let x_max = ((r + e.pos.x + 1.0) as i16 as i32).min(w - 1);
+        let y_max = ((r + e.pos.y + 1.0) as i16 as i32).min(h - 1);
+        let mut seen = 0u16;
+        for o in &self.entities {
+            // Groups 1 (artifact), 11 (dead units) and 30 (flags) do not count.
+            if o.owner.is_gaia() || o.kind.is_artifact() || o.is_dying() || o.is_carcass || !o.is_completed() {
+                continue;
+            }
+            let (ox, oy) = (o.pos.x as i32, o.pos.y as i32);
+            if ox >= x_min && ox <= x_max && oy >= y_min && oy <= y_max {
+                seen |= 1 << o.owner.0;
+            }
+        }
+        if seen.count_ones() == 1 {
+            let best = PlayerId(seen.trailing_zeros() as u8);
+            if best != e.owner {
+                return Some(best);
+            }
+        }
+        None
+    }
+
+    /// `RGE_Action_Object::change_ownership` for an artifact: stop, new owner.
+    fn change_artifact_owner(&mut self, idx: usize, new_owner: PlayerId) {
+        let was_in = self.entities[idx].in_obstruction_map;
+        if was_in {
+            self.remove_entity_from_obstruction(idx);
+        }
+        let e = &mut self.entities[idx];
+        e.owner = new_owner;
+        e.state = EntityState::Idle;
+        e.path.clear();
+        e.vel = Vec2::ZERO;
+        e.move_phase = MovePhase::Inactive;
+        if was_in {
+            self.add_entity_to_obstruction(idx);
+        }
+    }
+
+    /// Standard victory by holding every artifact or every ruin for 2000 "years"
+    /// (`TRIBE_World::update`, `tworld.cpp:965`). Allied players (same team above 1) pool
+    /// their count; the timer runs at 2 years per game second.
+    fn check_artifact_victory(&mut self) {
+        if self.winner.is_some() || (self.artifact_count == 0 && self.ruin_count == 0) {
+            return;
+        }
+        let n = self.num_players();
+        let mut teams: Vec<Vec<usize>> = Vec::new();
+        let mut assigned = vec![false; n + 1];
+        for i in 1..=n {
+            if assigned[i] {
+                continue;
+            }
+            assigned[i] = true;
+            let mut t = vec![i];
+            let ti = self.players[i].team;
+            if ti > 1 {
+                for j in 1..=n {
+                    if !assigned[j] && self.players[j].team == ti {
+                        assigned[j] = true;
+                        t.push(j);
+                    }
+                }
+            }
+            teams.push(t);
+        }
+        let mut held = vec![(0u32, 0u32); n + 1];
+        for e in &self.entities {
+            if e.owner.is_gaia() || e.is_dying() || (e.owner.0 as usize) > n {
+                continue;
+            }
+            match e.kind {
+                UnitKind::Artifact => held[e.owner.0 as usize].0 += 1,
+                UnitKind::Ruins => held[e.owner.0 as usize].1 += 1,
+                _ => {}
+            }
+        }
+        let dt = self.clock.dt;
+        for t in &teams {
+            for which in 0..2 {
+                let count = if which == 0 { self.artifact_count } else { self.ruin_count };
+                if count == 0 {
+                    continue;
+                }
+                let total: u32 = t.iter().map(|&p| if which == 0 { held[p].0 } else { held[p].1 }).sum();
+                fn timer(p: &mut PlayerState, which: usize) -> &mut f32 {
+                    if which == 0 { &mut p.artifact_held_time } else { &mut p.ruin_held_time }
+                }
+                let first = t[0];
+                let cur = *timer(&mut self.players[first], which);
+                let next = if total == count {
+                    if cur == -1.0 {
+                        2000.0
+                    } else if cur >= 1.0 {
+                        cur - dt * 2.0
+                    } else {
+                        cur
+                    }
+                } else {
+                    -1.0
+                };
+                for &p in t {
+                    *timer(&mut self.players[p], which) = next;
+                }
+                if total == count && cur >= 1.0 && next < 1.0 {
+                    self.winner = Some(PlayerId(first as u8));
+                    return;
+                }
+            }
+        }
+    }
+
     fn check_winner(&mut self) {
         if self.clock.world_time_ms < 1000 || !self.had_opposing_teams {
             return;
@@ -3178,7 +4135,7 @@ impl World {
             let alive = self
                 .entities
                 .iter()
-                .any(|e| e.owner == pid && !e.is_dying() && e.kind != UnitKind::Farm);
+                .any(|e| e.owner == pid && !e.is_dying() && e.kind != UnitKind::Farm && !e.kind.is_artifact());
             if alive {
                 alive_players.push((pid, self.players[pi].team));
             }
@@ -3285,33 +4242,45 @@ fn move_angle_toward(current: f32, target: f32, max_delta: f32) -> f32 {
     }
 }
 
+/// Exact port of `RGE_Moving_Object::boundAngle` (`move_obj.cpp:2092-2139`).
 #[inline]
-fn brake_vel(vel: &mut Vec2, dt: f32) {
-    let damp = (1.0 - 16.0 * dt).max(0.0);
-    *vel *= damp;
-    if vel.length_squared() < 0.01 {
-        *vel = Vec2::ZERO;
+fn bound_angle(angle: f32, num_facets: i32) -> f32 {
+    let wrapped = if angle.is_finite() {
+        angle.rem_euclid(std::f32::consts::TAU)
+    } else {
+        0.0
+    };
+    if num_facets < 0 {
+        return wrapped;
     }
+    let step = if num_facets == 8 {
+        std::f32::consts::FRAC_PI_4
+    } else {
+        std::f32::consts::FRAC_PI_4 * 0.5
+    };
+    let mut best_diff = step;
+    let mut best_facet = 0i32;
+    for i in 0..=num_facets {
+        let diff = (wrapped - (i as f32) * step).abs();
+        if diff < best_diff {
+            best_diff = diff;
+            best_facet = i;
+        }
+        if best_diff < 0.1 {
+            break;
+        }
+    }
+    ((best_facet as f32) * step).rem_euclid(std::f32::consts::TAU)
 }
 
-fn hex_formation_offsets(n: usize, spacing: f32) -> Vec<Vec2> {
-    if n <= 1 {
-        return vec![Vec2::ZERO; n];
+/// Exact port of `RGE_Moving_Object::set_angle` (`move_obj.cpp:406-422`).
+#[inline]
+fn facet_from_angle(angle: f32, num_facets: i32) -> u8 {
+    let mut temp = (angle - std::f32::consts::FRAC_PI_4) * (num_facets as f32)
+        / std::f32::consts::TAU
+        + 0.5;
+    if temp < 0.0 {
+        temp += num_facets as f32;
     }
-    let cols = (n as f32).sqrt().ceil() as usize;
-    let rows = n.div_ceil(cols);
-    let half_c = (cols as f32 - 1.0) * 0.5;
-    let half_r = (rows as f32 - 1.0) * 0.5;
-    let row_step = spacing * 0.866;
-    (0..n)
-        .map(|i| {
-            let r = i / cols;
-            let c = i % cols;
-            let stagger = if r % 2 == 1 { 0.5 } else { 0.0 };
-            Vec2::new(
-                (c as f32 - half_c + stagger) * spacing,
-                (r as f32 - half_r) * row_step,
-            )
-        })
-        .collect()
+    (temp as i32).rem_euclid(num_facets) as u8
 }

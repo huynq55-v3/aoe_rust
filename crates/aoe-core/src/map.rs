@@ -391,6 +391,8 @@ impl TileMap {
                     65 => (UnitKind::Gazelle, 0),
                     48 => (UnitKind::Elephant, 0),
                     126 => (UnitKind::Lion, 0),
+                    158 | 163 => (UnitKind::Ruins, 0),
+                    159 => (UnitKind::Artifact, 0),
                     id => match stats.tree_variant_ids.iter().position(|&t| t == id) {
                         Some(v) => (UnitKind::Tree, v as u8),
                         None => continue,
@@ -407,6 +409,12 @@ impl TileMap {
                     && slot.is_none()
                 {
                     *slot = Some(pos);
+                }
+            } else if kind == UnitKind::Ruins {
+                for y in tile.1 - 1..=tile.1 + 1 {
+                    for x in tile.0 - 1..=tile.0 + 1 {
+                        map.set_blocked(x, y, true);
+                    }
                 }
             } else if matches!(kind, UnitKind::Tree | UnitKind::BerryBush | UnitKind::GoldMine | UnitKind::StoneMine) {
                 let Some(i) = map.idx(tile.0, tile.1) else { continue };

@@ -11,7 +11,7 @@ fn dat() -> Option<DatFile> {
 
 fn make(dat: &DatFile, map_type: u8, size: i32, n: usize, seed: u32) -> rmm::RmmMap {
     let players: Vec<RmmPlayer> = (0..n).map(|i| RmmPlayer { civ_index: 1 + i, team: 1 }).collect();
-    rmm::generate(&RmmParams { dat, size, map_type, players: &players, seed, fixed_positions: true })
+    rmm::generate(&RmmParams { dat, size, map_type, players: &players, seed, fixed_positions: true, random_game: true })
         .unwrap()
 }
 
