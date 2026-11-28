@@ -187,3 +187,24 @@ fn repair_stops_without_resources() {
     assert_eq!(w.entity(h).unwrap().hp, 10.0);
     assert!(w.entity(vil).unwrap().is_idle());
 }
+
+#[test]
+fn farms_and_undamaged_buildings_get_no_repair_task() {
+    let Some(dat) = dat() else { return };
+    let (mut w, vil, tile) = setup(&dat);
+    let h = place_house(&mut w, vil, tile);
+    while !w.entity(h).unwrap().is_completed() {
+        w.step(&[]);
+    }
+    w.step(&[(PlayerId::PLAYER1, Command::Stop { units: vec![vil] })]);
+    w.step(&[(PlayerId::PLAYER1, Command::RepairOrBuild { builders: vec![vil], target: h })]);
+    assert!(w.entity(vil).unwrap().is_idle(), "full hp: no task");
+
+    let ft = w.find_build_spot_near(PlayerId::PLAYER1, UnitKind::Farm, w.p1_spawn, 4, 14).unwrap();
+    let fp = Vec2::new(ft.0 as f32 + 1.5, ft.1 as f32 + 1.5);
+    let farm = w.spawn_entity(PlayerId::PLAYER1, UnitKind::Farm, fp, 0, 1.0, ft);
+    let i = w.entity_index(farm).unwrap();
+    w.entities[i].hp = w.entities[i].max_hp * 0.5;
+    w.step(&[(PlayerId::PLAYER1, Command::RepairOrBuild { builders: vec![vil], target: farm })]);
+    assert!(w.entity(vil).unwrap().is_idle(), "farms are never repaired (ttsk_lst.cpp:85)");
+}

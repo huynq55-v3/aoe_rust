@@ -1437,9 +1437,15 @@ impl World {
                 let b = &self.entities[t_idx];
                 // Build: own foundations. Repair (`TRIBE_Action_Repair::update`): an active
                 // building of the player or an ally.
-                let allowed = b.owner == player
-                    || (b.is_completed() && !b.owner.is_gaia() && !self.is_hostile(player, b.owner));
-                if !allowed || !b.kind.is_building() || b.is_dying() {
+                // `TRIBE_Task_List::get_target_task` (`ttsk_lst.cpp:61-92`): an own foundation
+                // gets the build task; a damaged active building (own or allied, never a
+                // farm) gets the repair task; anything else has no task.
+                let build = b.owner == player && !b.is_completed();
+                let repair = b.is_completed()
+                    && b.hp < b.max_hp
+                    && b.kind != UnitKind::Farm
+                    && (b.owner == player || (!b.owner.is_gaia() && !self.is_hostile(player, b.owner)));
+                if !(build || repair) || !b.kind.is_building() || b.is_dying() {
                     return;
                 }
                 let center = b.pos;
@@ -2591,11 +2597,18 @@ impl World {
                                 self.entities[idx].build_working = true;
                             }
                             MoveOutcome::Failed => {
+                                // Repair state 4: whatever the move result, work if
+                                // `distance_to_object - 2.0 <= 0.4` (`tact_rep.cpp:229`).
+                                let gap = box_gap(self.entities[idx].pos, my_r, bpos, brad);
                                 self.stop_moving(idx);
-                                self.entities[idx].state = EntityState::Idle;
-                                self.entities[idx].villager_role = VillagerRole::Idle;
-                                self.entities[idx].villager_action = VillagerAction::Idle;
-                                return;
+                                if self.entities[b_idx].is_completed() && gap <= 2.4 {
+                                    self.entities[idx].build_working = true;
+                                } else {
+                                    self.entities[idx].state = EntityState::Idle;
+                                    self.entities[idx].villager_role = VillagerRole::Idle;
+                                    self.entities[idx].villager_action = VillagerAction::Idle;
+                                    return;
+                                }
                             }
                         }
                     }

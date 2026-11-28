@@ -67,6 +67,8 @@ pub struct AoeApp {
     selection: Vec<EntityId>,
     control_groups: [Vec<EntityId>; 10],
     build_mode: Option<UnitKind>,
+    /// `TRIBE_GAME_MODE_BUILD_MENU`: the villager panel shows the building list (after B).
+    build_menu_open: bool,
     attack_move_mode: bool,
     drag_start: Option<Pos2>,
     suppress_next_primary_click: bool,
@@ -143,6 +145,7 @@ impl AoeApp {
             selection: Vec::new(),
             control_groups: Default::default(),
             build_mode: None,
+            build_menu_open: false,
             attack_move_mode: false,
             drag_start: None,
             suppress_next_primary_click: false,
@@ -325,10 +328,20 @@ impl AoeApp {
             self.delete_selected();
         }
         if esc {
-            self.build_mode = None;
+            if self.build_mode.is_some() {
+                self.build_mode = None;
+            } else {
+                self.build_menu_open = false;
+            }
             self.attack_move_mode = false;
             self.drag_start = None;
         }
+        if self.selected_own_villagers().is_empty() {
+            self.build_menu_open = false;
+        }
+        // In the build menu letters pick buildings; the unit command keys are off
+        // (`TRIBE_Screen_Game::handle_key`, `scr_game.cpp:1587, 1757`).
+        let in_build_menu = self.build_menu_open && !esc;
         if h_pressed {
             if let Some(tc) = self
                 .world
@@ -365,12 +378,12 @@ impl AoeApp {
             }
         }
 
-        if s_pressed && !self.selected_own_mobile().is_empty() {
+        if s_pressed && !in_build_menu && !self.selected_own_mobile().is_empty() {
             let units = self.selected_own_mobile();
             self.pending_commands
                 .push((PlayerId::PLAYER1, Command::Stop { units }));
         }
-        if a_pressed && !self.selected_own_mobile().is_empty() {
+        if a_pressed && !in_build_menu && !self.selected_own_mobile().is_empty() {
             self.attack_move_mode = true;
             self.build_mode = None;
         }
@@ -410,21 +423,18 @@ impl AoeApp {
         }
 
         if !self.selected_own_villagers().is_empty() {
-            let build_hotkeys = [
-                (egui::Key::E, UnitKind::House),
-                (egui::Key::B, UnitKind::Barracks),
-                (egui::Key::G, UnitKind::Granary),
-                (egui::Key::R, UnitKind::StoragePit),
-                (egui::Key::Y, UnitKind::ArcheryRange),
-                (egui::Key::L, UnitKind::Stable),
-                (egui::Key::M, UnitKind::Market),
-                (egui::Key::F, UnitKind::Farm),
-                (egui::Key::T, UnitKind::WatchTower),
-            ];
-            for (k, bkind) in build_hotkeys {
-                if ctx.input(|i| i.key_pressed(k)) {
-                    self.try_enter_build_mode(bkind);
+            if in_build_menu {
+                for &bkind in UnitKind::buildable_list() {
+                    if let Some(k) = build_hotkey(bkind)
+                        && ctx.input(|i| i.key_pressed(k))
+                    {
+                        self.try_enter_build_mode(bkind);
+                        break;
+                    }
                 }
+            } else if ctx.input(|i| i.key_pressed(egui::Key::B)) {
+                // `command_build`: STRING_ID_HOTKEY_BUILD = 'B'.
+                self.build_menu_open = true;
             }
         }
 
@@ -655,6 +665,7 @@ impl AoeApp {
                     }
                     if !shift {
                         self.build_mode = None;
+                        self.build_menu_open = false;
                     }
                 } else {
                     self.set_notice("Requires flat, unobstructed ground");
@@ -842,65 +853,49 @@ impl AoeApp {
                     });
                     return;
                 }
-                if target_ent.owner == PlayerId::PLAYER1
-                    && target_ent.kind.is_building()
-                    && (!target_ent.is_completed() || target_ent.hp < target_ent.max_hp)
-                    && !villagers.is_empty()
-                {
-                    self.pending_commands.push((
-                        PlayerId::PLAYER1,
-                        Command::RepairOrBuild {
-                            builders: villagers,
-                            target: tid,
-                        },
-                    ));
-                    self.target_flashes.push(TargetFlash {
-                        entity_id: tid,
-                        color: Color32::from_rgb(100, 230, 120),
-                        ttl: 0.45,
-                    });
-                    self.ripples.push(ClickRipple {
-                        world_pos: target_ent.pos,
-                        color: Color32::from_rgb(100, 230, 120),
-                        ttl: 0.45,
-                    });
-                    return;
-                }
-                if target_ent.owner == PlayerId::PLAYER1
-                    && target_ent.kind.is_building()
-                    && target_ent.is_completed()
-                    && !villagers.is_empty()
-                {
-                    let carriers: Vec<EntityId> = villagers
-                        .iter()
-                        .copied()
-                        .filter(|&vid| {
-                            self.world.entity(vid).is_some_and(|v| {
-                                v.carry_amount > 0.0
-                                    && v.carry_type.is_some_and(|rt| {
-                                        target_ent.kind.accepts_dropoff(rt, v.carry_from_hunt)
-                                    })
+                // `TRIBE_Task_List::get_target_task`, per villager: a carrier whose load this
+                // building takes drops it off; then an own foundation is built; then a
+                // damaged own building (not a farm) is repaired.
+                if target_ent.owner == PlayerId::PLAYER1 && target_ent.kind.is_building() && !villagers.is_empty() {
+                    let carriers: Vec<EntityId> = if target_ent.is_completed() {
+                        villagers
+                            .iter()
+                            .copied()
+                            .filter(|&vid| {
+                                self.world.entity(vid).is_some_and(|v| {
+                                    v.carry_amount > 0.0
+                                        && v.carry_type.is_some_and(|rt| {
+                                            target_ent.kind.accepts_dropoff(rt, v.carry_from_hunt)
+                                        })
+                                })
                             })
-                        })
-                        .collect();
-                    if !carriers.is_empty() {
-                        self.pending_commands.push((
-                            PlayerId::PLAYER1,
-                            Command::DropOff {
-                                units: carriers,
-                                dropoff: tid,
-                            },
-                        ));
-                        self.target_flashes.push(TargetFlash {
-                            entity_id: tid,
-                            color: Color32::WHITE,
-                            ttl: 0.45,
-                        });
-                        self.ripples.push(ClickRipple {
-                            world_pos: target_ent.pos,
-                            color: Color32::WHITE,
-                            ttl: 0.45,
-                        });
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let workable = !target_ent.is_completed()
+                        || (target_ent.hp < target_ent.max_hp && target_ent.kind != UnitKind::Farm);
+                    let workers: Vec<EntityId> = if workable {
+                        villagers.iter().copied().filter(|v| !carriers.contains(v)).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if !carriers.is_empty() || !workers.is_empty() {
+                        if !carriers.is_empty() {
+                            self.pending_commands.push((
+                                PlayerId::PLAYER1,
+                                Command::DropOff { units: carriers.clone(), dropoff: tid },
+                            ));
+                        }
+                        if !workers.is_empty() {
+                            self.pending_commands.push((
+                                PlayerId::PLAYER1,
+                                Command::RepairOrBuild { builders: workers.clone(), target: tid },
+                            ));
+                        }
+                        let color = if workers.is_empty() { Color32::WHITE } else { Color32::from_rgb(100, 230, 120) };
+                        self.target_flashes.push(TargetFlash { entity_id: tid, color, ttl: 0.45 });
+                        self.ripples.push(ClickRipple { world_pos: target_ent.pos, color, ttl: 0.45 });
                         return;
                     }
                 }
@@ -2297,7 +2292,23 @@ impl AoeApp {
                             }
                         }
 
-                        if has_villagers {
+                        if has_villagers && !self.build_menu_open {
+                            ui.horizontal(|ui| {
+                                if ui.button("Build [B]").clicked() {
+                                    self.build_menu_open = true;
+                                }
+                                if ui.button("Stop [S]").clicked() {
+                                    let units = self.selected_own_mobile();
+                                    self.pending_commands
+                                        .push((PlayerId::PLAYER1, Command::Stop { units }));
+                                }
+                            });
+                            ui.label("Right-click a damaged building to repair it.");
+                        } else if has_villagers {
+                            if ui.button("Back [Esc]").clicked() {
+                                self.build_menu_open = false;
+                                self.build_mode = None;
+                            }
                             egui::Grid::new("build_grid").spacing([6.0, 6.0]).show(ui, |ui| {
                                 for (i, &bkind) in UnitKind::buildable_list().iter().enumerate() {
                                     let c = self.world.unit_cost(p1.id, bkind);
@@ -2616,20 +2627,26 @@ fn draw_building_square(
     painter.line_segment([pts[3], pts[0]], stroke);
 }
 
+/// Build-menu key of a building: the language.dll string of its DAT `hotkey_id`
+/// (16120 E, 16008 B, 16107 G, 16194 S, 16155 A, 16193 L, 16133 M, 16089 F, 16301 T, 16256 N).
+fn build_hotkey(kind: UnitKind) -> Option<egui::Key> {
+    Some(match kind {
+        UnitKind::House => egui::Key::E,
+        UnitKind::Barracks => egui::Key::B,
+        UnitKind::Granary => egui::Key::G,
+        UnitKind::StoragePit => egui::Key::S,
+        UnitKind::ArcheryRange => egui::Key::A,
+        UnitKind::Stable => egui::Key::L,
+        UnitKind::Market => egui::Key::M,
+        UnitKind::Farm => egui::Key::F,
+        UnitKind::WatchTower => egui::Key::T,
+        UnitKind::TownCenter => egui::Key::N,
+        _ => return None,
+    })
+}
+
 fn build_hotkey_label(kind: UnitKind) -> &'static str {
-    match kind {
-        UnitKind::House => "E",
-        UnitKind::Barracks => "B",
-        UnitKind::Granary => "G",
-        UnitKind::StoragePit => "R",
-        UnitKind::ArcheryRange => "Y",
-        UnitKind::Stable => "L",
-        UnitKind::Market => "M",
-        UnitKind::Farm => "F",
-        UnitKind::WatchTower => "T",
-        UnitKind::TownCenter => "-",
-        _ => "",
-    }
+    build_hotkey(kind).map_or("", |k| k.name())
 }
 
 fn format_cost(c: aoe_core::Resources) -> String {

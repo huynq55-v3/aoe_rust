@@ -735,3 +735,22 @@ bắn unit đang chạy, villager thu gỗ) rồi so từng bước với engine
   khoảng cách octile nguyên, `canPath` với danh sách loại trừ 100. Rust khớp.
   - Còn lệch: khi hoà khoảng cách, gốc chọn theo thứ tự danh sách VR (thêm lúc nhìn thấy, xoá
     kiểu swap-remove), Rust chọn theo thứ tự entity.
+
+### Menu xây và sửa nhà bằng chuột phải (2026-11-28)
+
+- **Menu xây** (`TRIBE_Screen_Game::command_build`, `handle_key`, `scr_game.cpp:1587, 1757, 3736`):
+  - Bảng của dân chỉ có Build (B) và Stop (S). Bấm B mới vào `BUILD_MENU`; khi đó phím chữ chọn
+    công trình, và phím lệnh unit (S, A…) tắt.
+  - Phím là chuỗi language.dll của `hotkey_id` trong DAT: House E, Barracks B, Granary G,
+    Storage Pit S, Archery Range A, Stable L, Market M, Farm F, Watch Tower T, Town Center N
+    (Dock D, Temple P, Wall W khi có).
+  - Esc huỷ đặt móng, bấm thêm lần nữa thì đóng menu. Đặt móng xong (không giữ Shift) cũng đóng menu.
+- **Chuột phải** (`TRIBE_Task_List::get_target_task`, `ttsk_lst.cpp:15-92`), xét riêng từng dân:
+  1. Dân đang cầm hàng mà công trình nhận loại đó thì đi trả hàng.
+  2. Móng của mình thì xây.
+  3. Công trình của mình hoặc đồng minh, `hp < max`, **không phải Farm**, thì sửa.
+
+  Trước đây Rust cho sửa Farm và ưu tiên sửa hơn trả hàng.
+- **Tầm sửa** (`tact_rep.cpp:229`): dân đi sát nhà (Repairman tầm 0). Nếu bị chặn, vẫn sửa được khi
+  `distance_to_object − 2.0 ≤ 0.4`, tức cách mép tối đa 2.4 ô.
+- **Chưa làm:** nút Repair (R) để bấm chọn rồi click nhà (gốc có); hiện chỉ sửa bằng chuột phải.
