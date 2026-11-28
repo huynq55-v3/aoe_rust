@@ -780,7 +780,49 @@ Ported from `tech.cpp` (`TRIBE_Player_Tech`), `do_command_research`, `TRIBE_Acti
     impact point;
   - victims need `area_effect_object_level >= area_effect_level`;
   - it uses box distance and hits own units too, except for masters 46/40/339/345.
-- Not modelled: `base_hit_chance`.
 - Units hit by friendly splash do not counter-attack.
 - `minimum_weapon_range`: a unit closer than this is not shot at.
-- Not done yet: Temple/Priest (conversion), Dock/ships, walls, Wonder.
+- Not done yet: Dock/ships, Wonder.
+
+## Temple, priest, walls, hit chance, research cancel, cheat (2026-11-28)
+
+- **Temple (104):** `on_build_make_tech` 17 enables the Priest (125). The Temple is enabled by
+  tech 98 (Market + Bronze Age).
+- **Conversion (`tact_cnv.cpp`):**
+  - Requires faith ≥ 100. Cannot convert the Town Center, walls, artifacts or ruins. Priests
+    need attribute 27 and buildings need attribute 28 (Monotheism).
+  - Range: the priest's `weapon_range`, or 1 against a building.
+  - Every `work_val2` seconds (3 s) it rolls `rand × 1/32767`:
+    - the roll is ×4 if the target's owner is Macedonian, ×2 against a priest, ×8 against a
+      chariot;
+    - the target converts if the roll ≤ `work_val1 × work_rate` (0.3 × work_rate; Astrology
+      raises work_rate).
+  - On success, `change_ownership` runs and faith goes to 0. If the target becomes an ally
+    during conversion (another priest converted it), faith is also lost (original behaviour).
+  - The target receives an "attacked" notification every step during conversion.
+- **Faith:** +attribute 35 per second (2/s; ×1.5 with Fanaticism), capped at 100.
+- **Healing (`tact_hea.cpp`):**
+  - Move to within 0.4, then heal `work_val1 × work_rate × dt` (3 HP/s), times attribute 56
+    when it is above 0.1 (Medicine).
+  - When the target is full, `bestUnitToHeal` picks the next unit within 4 tiles: own units
+    first, then allies. The score keeps the original operator-precedence bug:
+    `max_hp - hp / distance`.
+  - Idle human priests do nothing on their own (`processIdle` returns 5).
+  - Not modelled: Martyrdom (attribute 57), the AI's priest logic, and the
+    conversions-count attribute 41.
+- **Walls (`do_command_build_wall` / `place_line_of_walls`):**
+  - The drag places a diagonal when |dx| = |dy|, otherwise an L with the longer leg first.
+  - Each tile that passes `check_placement` is paid in full; placing stops when money runs
+    out. The villagers go to the first foundation.
+  - When a builder finishes, it moves to the nearest own unfinished foundation in sight of
+    the same group (wall or building), then of the other group (`UNIT_AI_ACTION_BUILD`
+    request-task).
+  - `connect()` picks the wall facet: 1 for north-south, 0 for east-west, 2 for a post. It
+    only joins the same master and the same owner.
+- **Hit chance:** every attack rolls `rand × 100 / 0x7FFF <= base_hit_chance`. This covers
+  melee, missile hits and each victim of an area attack. Military units have 100 (they still
+  consume a random number); the Hunter (122) has 80. Without a DAT there is no roll.
+- **Stop on a building:** `TRIBE_Action_Make_Tech::stop` cancels the research with a full
+  refund (`cancel_research(id, 1)`).
+- **Cheat mode** (lobby checkbox, `GameConfig::cheats`): press Enter and type `resource` for
+  +1000 of each resource. This is the user's own code, not the original cheats.

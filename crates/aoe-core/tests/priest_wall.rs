@@ -1,0 +1,167 @@
+//! Temple / priest (convert, heal), walls, research cancel, cheat, hit chance.
+
+use aoe_assets::DatFile;
+use aoe_core::{Command, EntityId, EntityState, GameConfig, MapSize, PlayerId, UnitKind, World};
+use glam::Vec2;
+
+const P1: PlayerId = PlayerId::PLAYER1;
+const P2: PlayerId = PlayerId::PLAYER2;
+
+fn dat() -> Option<DatFile> {
+    let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+        .join("AOE1/data2/empires.dat");
+    path.exists().then(|| DatFile::load_file(&path).unwrap())
+}
+
+fn world(dat: &DatFile, cheats: bool) -> World {
+    let mut cfg = GameConfig::default();
+    cfg.seed = 11;
+    cfg.map_size = MapSize::Small;
+    cfg.full_tech_tree = true;
+    cfg.cheats = cheats;
+    let mut w = World::new(cfg, Some(dat));
+    // Tool Age (walls, watch tower research).
+    w.do_tech(P1, 101);
+    let r = &mut w.player_mut(P1).resources;
+    r.food = 20_000.0;
+    r.wood = 20_000.0;
+    r.gold = 20_000.0;
+    r.stone = 20_000.0;
+    w
+}
+
+fn tc_pos(w: &World) -> Vec2 {
+    w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::TownCenter).unwrap().pos
+}
+
+fn unit(w: &mut World, owner: PlayerId, kind: UnitKind, p: Vec2) -> EntityId {
+    w.spawn_entity(owner, kind, p, 0, 1.0, (p.x as i32, p.y as i32))
+}
+
+fn add_building(w: &mut World, kind: UnitKind) -> EntityId {
+    let tile = w.find_build_spot_near(P1, kind, w.p1_spawn, 4, 30).expect("spot");
+    let fp = kind.footprint();
+    let c = Vec2::new(tile.0 as f32 + fp.0 as f32 * 0.5, tile.1 as f32 + fp.1 as f32 * 0.5);
+    w.map.set_building_footprint(tile, fp, kind, true);
+    w.spawn_entity(P1, kind, c, 0, 1.0, tile)
+}
+
+#[test]
+fn temple_enables_priest() {
+    let Some(dat) = dat() else { return };
+    let mut w = world(&dat, false);
+    assert!(!w.is_unlocked(P1, UnitKind::Priest));
+    add_building(&mut w, UnitKind::Temple);
+    assert!(w.is_unlocked(P1, UnitKind::Priest), "17 Temple enables the priest");
+    assert_eq!(w.trainable_at(P1, UnitKind::Temple), vec![UnitKind::Priest]);
+}
+
+#[test]
+fn priest_converts_an_enemy_and_loses_faith() {
+    let Some(dat) = dat() else { return };
+    let mut w = world(&dat, false);
+    let at = tc_pos(&w) + Vec2::new(10.0, 6.0);
+    let priest = unit(&mut w, P1, UnitKind::Priest, at);
+    let enemy = unit(&mut w, P2, UnitKind::Clubman, at + Vec2::new(4.0, 0.0));
+    let i = w.entity_index(enemy).unwrap();
+    w.entities[i].state = EntityState::Idle;
+    w.step(&[(P1, Command::AttackUnit { units: vec![priest], target: enemy })]);
+    let mut converted = false;
+    for _ in 0..20 * 120 {
+        // Keep the clubman from fighting back.
+        let i = w.entity_index(enemy).unwrap();
+        w.entities[i].state = EntityState::Idle;
+        w.entities[i].hp = w.entities[i].max_hp;
+        w.step(&[]);
+        if w.entity(enemy).unwrap().owner == P1 {
+            converted = true;
+            break;
+        }
+    }
+    assert!(converted, "30% per 3 s converts within two minutes");
+    let p = w.entity(priest).unwrap();
+    assert!(p.faith < 5.0, "faith emptied, got {}", p.faith);
+    // No faith: a new conversion is refused.
+    let enemy2 = unit(&mut w, P2, UnitKind::Clubman, at + Vec2::new(4.0, 2.0));
+    w.step(&[(P1, Command::AttackUnit { units: vec![priest], target: enemy2 })]);
+    assert!(!matches!(w.entity(priest).unwrap().state, EntityState::Convert(_)));
+}
+
+#[test]
+fn priest_heals_a_wounded_unit() {
+    let Some(dat) = dat() else { return };
+    let mut w = world(&dat, false);
+    let at = tc_pos(&w) + Vec2::new(0.0, 8.0);
+    let priest = unit(&mut w, P1, UnitKind::Priest, at);
+    let hurt = unit(&mut w, P1, UnitKind::Clubman, at + Vec2::new(3.0, 0.0));
+    let i = w.entity_index(hurt).unwrap();
+    w.entities[i].hp = 10.0;
+    w.step(&[(P1, Command::Heal { units: vec![priest], target: hurt })]);
+    for _ in 0..20 * 60 {
+        w.step(&[]);
+    }
+    let h = w.entity(hurt).unwrap();
+    assert_eq!(h.hp, h.max_hp);
+}
+
+#[test]
+fn wall_line_places_foundations_and_connects() {
+    let Some(dat) = dat() else { return };
+    let mut w = world(&dat, false);
+    let vill = w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::Villager).unwrap().id;
+    let tc = tc_pos(&w);
+    add_building(&mut w, UnitKind::Granary);
+    w.do_tech(P1, 11);
+    // Five free, visible tiles in a row near the town center.
+    let (cx, cy) = (tc.x as i32, tc.y as i32);
+    let (x, y) = (-8..=8)
+        .flat_map(|dy| (-8..=4).map(move |dx| (cx + dx, cy + dy)))
+        .find(|&(x, y)| (0..5).all(|i| w.check_build_placement(P1, UnitKind::Wall, (x + i, y)) == 0))
+        .expect("free row");
+    assert!(w.is_unlocked(P1, UnitKind::Wall));
+    let stone = w.player(P1).resources.stone;
+    w.step(&[(P1, Command::BuildWall { builders: vec![vill], from: (x, y), to: (x + 4, y) })]);
+    let walls: Vec<EntityId> = w.entities.iter().filter(|e| e.kind == UnitKind::Wall).map(|e| e.id).collect();
+    assert_eq!(walls.len(), 5, "x..=x+4");
+    assert!(w.player(P1).resources.stone < stone, "each segment paid");
+    for _ in 0..20 * 200 {
+        w.step(&[]);
+        if walls.iter().all(|&id| w.entity(id).unwrap().is_completed()) {
+            break;
+        }
+    }
+    let facets: Vec<u8> = walls.iter().map(|&id| w.entity(id).unwrap().wall_facet).collect();
+    assert!(walls.iter().all(|&id| w.entity(id).unwrap().is_completed()), "the villager walks on to the next one");
+    assert_eq!(facets[1..4], [0, 0, 0], "east-west middle pieces; ends are posts");
+    assert_eq!((facets[0], facets[4]), (2, 2));
+}
+
+#[test]
+fn stop_cancels_research_with_refund() {
+    let Some(dat) = dat() else { return };
+    let mut w = world(&dat, false);
+    let gran = add_building(&mut w, UnitKind::Granary);
+    let before = w.player(P1).resources;
+    w.step(&[(P1, Command::Research { building: gran, tech: 16 })]);
+    assert_eq!(w.tech_state(P1, 16), 2);
+    assert!(w.player(P1).resources.food < before.food);
+    w.step(&[(P1, Command::Stop { units: vec![gran] })]);
+    assert_eq!(w.tech_state(P1, 16), 1);
+    assert_eq!(w.player(P1).resources.food, before.food);
+    assert!(w.entity(gran).unwrap().train_queue.is_empty());
+}
+
+#[test]
+fn resource_cheat_only_with_cheats() {
+    let Some(dat) = dat() else { return };
+    for cheats in [false, true] {
+        let mut w = world(&dat, cheats);
+        let f = w.player(P1).resources.food;
+        w.step(&[(P1, Command::Cheat { code: "resource".into() })]);
+        let add = if cheats { 1000.0 } else { 0.0 };
+        let r = w.player(P1).resources;
+        assert_eq!(r.food, f + add);
+        assert_eq!(r.stone, 20_000.0 + add);
+    }
+}
+

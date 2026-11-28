@@ -69,6 +69,11 @@ pub struct AoeApp {
     build_mode: Option<UnitKind>,
     /// `TRIBE_GAME_MODE_BUILD_MENU`: the villager panel shows the building list (after B).
     build_menu_open: bool,
+    /// Wall placement: tile where the drag started.
+    wall_drag_start: Option<(i32, i32)>,
+    /// Chat line (Enter): cheat codes when the game allows them.
+    chat_open: bool,
+    chat_text: String,
     attack_move_mode: bool,
     drag_start: Option<Pos2>,
     suppress_next_primary_click: bool,
@@ -146,6 +151,9 @@ impl AoeApp {
             control_groups: Default::default(),
             build_mode: None,
             build_menu_open: false,
+            wall_drag_start: None,
+            chat_open: false,
+            chat_text: String::new(),
             attack_move_mode: false,
             drag_start: None,
             suppress_next_primary_click: false,
@@ -263,7 +271,12 @@ impl AoeApp {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context, frame_dt: f32) {
-        if ctx.wants_keyboard_input() {
+        if ctx.wants_keyboard_input() || self.chat_open {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            self.chat_open = true;
+            self.chat_text.clear();
             return;
         }
         let pan_speed = 760.0 / self.camera.zoom;
@@ -328,6 +341,7 @@ impl AoeApp {
             self.delete_selected();
         }
         if esc {
+            self.wall_drag_start = None;
             if self.build_mode.is_some() {
                 self.build_mode = None;
             } else {
@@ -636,6 +650,28 @@ impl AoeApp {
         let shift = ctx.input(|i| i.modifiers.shift);
         let pointer_pos = response.hover_pos().or_else(|| ctx.pointer_interact_pos());
 
+        if let Some(start) = self.wall_drag_start
+            && ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary))
+        {
+            self.wall_drag_start = None;
+            if let Some(sp) = pointer_pos {
+                let wp = screen_to_world_elev(sp, &self.camera, viewport, &self.world.map);
+                let end = (wp.x.floor() as i32, wp.y.floor() as i32);
+                let builders = self.selected_own_villagers();
+                if !builders.is_empty() {
+                    self.pending_commands.push((
+                        PlayerId::PLAYER1,
+                        Command::BuildWall { builders, from: start, to: end },
+                    ));
+                }
+                if !shift {
+                    self.build_mode = None;
+                    self.build_menu_open = false;
+                }
+            }
+            return;
+        }
+
         // Instant mouse-down handling for building placement ("vay E") and Attack-Move
         if response.hovered()
             && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary))
@@ -644,6 +680,11 @@ impl AoeApp {
         {
             let wp = screen_to_world_elev(sp, &self.camera, viewport, &self.world.map);
             self.suppress_next_primary_click = true;
+            if self.build_mode == Some(UnitKind::Wall) {
+                // Walls are dragged: the line goes from here to where the button is released.
+                self.wall_drag_start = Some((wp.x.floor() as i32, wp.y.floor() as i32));
+                return;
+            }
             if let Some(bkind) = self.build_mode {
                 let fp = bkind.footprint();
                 let tile = (
@@ -860,6 +901,24 @@ impl AoeApp {
                     });
                     return;
                 }
+                // Priests: heal an own or allied wounded unit (`TRIBE_Action_Heal`).
+                let priests: Vec<EntityId> = mobile
+                    .iter()
+                    .copied()
+                    .filter(|&u| self.world.entity(u).is_some_and(|e| e.kind == UnitKind::Priest) && u != tid)
+                    .collect();
+                if !priests.is_empty()
+                    && self.world.is_ally(PlayerId::PLAYER1, target_ent.owner)
+                    && target_ent.kind.is_mobile()
+                    && target_ent.is_alive_combat_target()
+                    && target_ent.hp < target_ent.max_hp
+                {
+                    self.pending_commands.push((PlayerId::PLAYER1, Command::Heal { units: priests, target: tid }));
+                    let color = Color32::from_rgb(120, 230, 255);
+                    self.target_flashes.push(TargetFlash { entity_id: tid, color, ttl: 0.45 });
+                    self.ripples.push(ClickRipple { world_pos: target_ent.pos, color, ttl: 0.45 });
+                    return;
+                }
                 // `TRIBE_Task_List::get_target_task`, per villager: a carrier whose load this
                 // building takes drops it off; then an own foundation is built; then a
                 // damaged own building (not a farm) is repaired.
@@ -1016,13 +1075,18 @@ impl AoeApp {
                 let slp_frames = self.atlas.slp_frame_count(Some(assets), layer.slp_id);
                 let fc = (layer.frame_count as usize).max(1);
                 let prev_oct = self.visual_octants.get(&e.id).copied();
-                let (angle_idx, flip_x, oct) = angle_to_slp_facet_hysteresis(
-                    render_facing,
-                    prev_oct,
-                    layer.angle_count,
-                    layer.mirroring_mode,
-                );
-                if li == 0 && layer.angle_count > 1 {
+                let (angle_idx, flip_x, oct) = if e.kind.is_wall() && e.is_completed() {
+                    // `TRIBE_Building_Object::connect` picks the wall's facet.
+                    ((e.wall_facet as usize).min(layer.angle_count.max(1) as usize - 1), false, 0)
+                } else {
+                    angle_to_slp_facet_hysteresis(
+                        render_facing,
+                        prev_oct,
+                        layer.angle_count,
+                        layer.mirroring_mode,
+                    )
+                };
+                if li == 0 && layer.angle_count > 1 && !e.kind.is_wall() {
                     self.visual_octants.insert(e.id, oct);
                 }
                 let frame_in_angle = match playback {
@@ -1390,23 +1454,31 @@ impl AoeApp {
         {
             let wp = screen_to_world_elev(pointer, &self.camera, viewport, &self.world.map);
             let fp = bkind.footprint();
-            let tile = (
-                (wp.x - fp.0 as f32 * 0.5).round() as i32,
-                (wp.y - fp.1 as f32 * 0.5).round() as i32,
-            );
-            let valid = self.world.check_build_placement(PlayerId::PLAYER1, bkind, tile) == 0;
-            let pos = Vec2::new(tile.0 as f32 + fp.0 as f32 * 0.5, tile.1 as f32 + fp.1 as f32 * 0.5);
-            let elev = self.world.map.elevation_at_world(pos);
-            let scr = world_to_screen_elev(pos, elev, &self.camera, viewport);
-            let tint = if valid { [1.0, 1.0, 1.0, 0.7] } else { [1.0, 0.35, 0.35, 0.7] };
-            for (reg, ox, oy) in self.building_ghost_layers(bkind) {
-                let dst_x = (scr.x - viewport.min.x)
-                    + (ox as f32 - reg.hotspot_x as f32) * self.camera.zoom;
-                let dst_y = (scr.y - viewport.min.y)
-                    + (oy as f32 - reg.hotspot_y as f32) * self.camera.zoom;
-                let dst_w = reg.width as f32 * self.camera.zoom;
-                let dst_h = reg.height as f32 * self.camera.zoom;
-                push_sprite(&mut instances, &mut batches, reg, [dst_x, dst_y, dst_w, dst_h], tint);
+            let tiles = if bkind.is_wall() {
+                let end = (wp.x.floor() as i32, wp.y.floor() as i32);
+                World::wall_line_tiles(self.wall_drag_start.unwrap_or(end), end)
+            } else {
+                vec![(
+                    (wp.x - fp.0 as f32 * 0.5).round() as i32,
+                    (wp.y - fp.1 as f32 * 0.5).round() as i32,
+                )]
+            };
+            let layers = self.building_ghost_layers(bkind);
+            for tile in tiles {
+                let valid = self.world.check_build_placement(PlayerId::PLAYER1, bkind, tile) == 0;
+                let pos = Vec2::new(tile.0 as f32 + fp.0 as f32 * 0.5, tile.1 as f32 + fp.1 as f32 * 0.5);
+                let elev = self.world.map.elevation_at_world(pos);
+                let scr = world_to_screen_elev(pos, elev, &self.camera, viewport);
+                let tint = if valid { [1.0, 1.0, 1.0, 0.7] } else { [1.0, 0.35, 0.35, 0.7] };
+                for &(reg, ox, oy) in &layers {
+                    let dst_x = (scr.x - viewport.min.x)
+                        + (ox as f32 - reg.hotspot_x as f32) * self.camera.zoom;
+                    let dst_y = (scr.y - viewport.min.y)
+                        + (oy as f32 - reg.hotspot_y as f32) * self.camera.zoom;
+                    let dst_w = reg.width as f32 * self.camera.zoom;
+                    let dst_h = reg.height as f32 * self.camera.zoom;
+                    push_sprite(&mut instances, &mut batches, reg, [dst_x, dst_y, dst_w, dst_h], tint);
+                }
             }
         }
 
@@ -1986,6 +2058,9 @@ impl AoeApp {
                         &mut self.lobby_config.bronze_age_combat_only,
                         "D3KT: No PvP attacks before Bronze Age",
                     );
+                    ui.add_space(8.0);
+                    ui.checkbox(&mut self.lobby_config.cheats, "Cheat mode")
+                        .on_hover_text("In game press Enter and type \"resource\": +1000 of each resource");
                 });
 
                 // Right column: Players & Civilizations
@@ -2202,6 +2277,9 @@ impl AoeApp {
                                 if e.max_hp > 0.0 {
                                     ui.label(format!("HP: {:.0} / {:.0}", e.hp, e.max_hp));
                                 }
+                                if e.kind == UnitKind::Priest {
+                                    ui.label(format!("Faith: {:.0} / 100", e.faith));
+                                }
                                 if e.resource_left > 0.0 {
                                     ui.label(format!("Remaining: {:.0}", e.resource_left));
                                 }
@@ -2232,12 +2310,21 @@ impl AoeApp {
                                             .map_or_else(String::new, |t| t.name.clone()),
                                     };
                                     let verb = if matches!(front.kind, TrainJobKind::Unit(_)) { "Training" } else { "Researching" };
-                                    ui.label(format!(
-                                        "{verb}: {} ({:.0}%) [Q: {}]",
-                                        lbl,
-                                        pct,
-                                        e.train_queue.len()
-                                    ));
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!(
+                                            "{verb}: {} ({:.0}%) [Q: {}]",
+                                            lbl,
+                                            pct,
+                                            e.train_queue.len()
+                                        ));
+                                        // `TRIBE_Action_Make_Tech::stop`: cancel with a full refund.
+                                        if matches!(front.kind, TrainJobKind::Research(_))
+                                            && e.owner == PlayerId::PLAYER1
+                                            && ui.button("Cancel").clicked()
+                                        {
+                                            self.pending_commands.push((PlayerId::PLAYER1, Command::Stop { units: vec![e.id] }));
+                                        }
+                                    });
                                 }
                             }
                         } else {
@@ -2540,6 +2627,33 @@ impl eframe::App for AoeApp {
                 self.render_world(ui, viewport, alpha);
             });
 
+        if self.chat_open {
+            egui::Area::new(egui::Id::new("chat_line"))
+                .anchor(egui::Align2::LEFT_BOTTOM, [12.0, -190.0])
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Chat:");
+                            let r = ui.add(egui::TextEdit::singleline(&mut self.chat_text).desired_width(320.0));
+                            r.request_focus();
+                            let (enter, esc) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+                            if enter {
+                                let text = self.chat_text.trim().to_string();
+                                if !text.is_empty() {
+                                    if self.world.config.cheats && text.eq_ignore_ascii_case("resource") {
+                                        self.set_notice("Cheat: +1000 food, wood, gold, stone");
+                                    }
+                                    self.pending_commands.push((PlayerId::PLAYER1, Command::Cheat { code: text }));
+                                }
+                                self.chat_open = false;
+                            } else if esc {
+                                self.chat_open = false;
+                            }
+                        });
+                    });
+                });
+        }
+
         if let Some(winner) = self.world.winner {
             egui::Window::new("Match Finished")
                 .collapsible(false)
@@ -2662,7 +2776,7 @@ fn draw_building_square(
 
 /// Build-menu key of a building: the language.dll string of its DAT `hotkey_id`
 /// (16120 E, 16008 B, 16107 G, 16194 S, 16155 A, 16193 L, 16133 M, 16089 F, 16301 T, 16256 N,
-/// 16002 Y Academy, 16106 C Government Center, 16163 K Siege Workshop).
+/// 16002 Y Academy, 16106 C Government Center, 16163 K Siege Workshop, P Temple, W Wall).
 fn build_hotkey(kind: UnitKind) -> Option<egui::Key> {
     Some(match kind {
         UnitKind::House => egui::Key::E,
@@ -2678,6 +2792,8 @@ fn build_hotkey(kind: UnitKind) -> Option<egui::Key> {
         UnitKind::Academy => egui::Key::Y,
         UnitKind::GovernmentCenter => egui::Key::C,
         UnitKind::SiegeWorkshop => egui::Key::K,
+        UnitKind::Temple => egui::Key::P,
+        UnitKind::Wall => egui::Key::W,
         _ => return None,
     })
 }
@@ -2716,6 +2832,11 @@ fn master_display_name(dat_name: &str) -> Option<&'static str> {
         "Soldier-Catapult3" => "Heavy Catapult",
         "Soldier-Balista" => "Ballista",
         "Soldier-Balista2" => "Helepolis",
+        "Priest" => "Priest",
+        "Wall_Small" => "Small Wall",
+        "Wall_Med" => "Medium Wall",
+        "Wall_Large" => "Fortified Wall",
+        "Temple1" => "Temple",
         "Watch_Tower" => "Watch Tower",
         "Sentry_Tower" => "Sentry Tower",
         "Guard_Tower" => "Guard Tower",

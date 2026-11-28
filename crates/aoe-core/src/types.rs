@@ -200,6 +200,8 @@ pub enum UnitKind {
     Hoplite,
     StoneThrower,
     Ballista,
+    /// Priest (125): converts and heals (`TRIBE_Action_Convert` / `TRIBE_Action_Heal`).
+    Priest,
     // Buildings
     TownCenter,
     House,
@@ -214,6 +216,9 @@ pub enum UnitKind {
     Academy,
     GovernmentCenter,
     SiegeWorkshop,
+    Temple,
+    /// `Wall_Small` (72); Medium / Fortified walls are copies into this master.
+    Wall,
     // Gaia resources & wildlife
     Tree,
     BerryBush,
@@ -229,7 +234,7 @@ pub enum UnitKind {
 }
 
 impl UnitKind {
-    pub const ALL: [UnitKind; 40] = [
+    pub const ALL: [UnitKind; 43] = [
         UnitKind::Villager,
         UnitKind::Clubman,
         UnitKind::Axeman,
@@ -248,6 +253,7 @@ impl UnitKind {
         UnitKind::Hoplite,
         UnitKind::StoneThrower,
         UnitKind::Ballista,
+        UnitKind::Priest,
         UnitKind::TownCenter,
         UnitKind::House,
         UnitKind::Barracks,
@@ -261,6 +267,8 @@ impl UnitKind {
         UnitKind::Academy,
         UnitKind::GovernmentCenter,
         UnitKind::SiegeWorkshop,
+        UnitKind::Temple,
+        UnitKind::Wall,
         UnitKind::Tree,
         UnitKind::BerryBush,
         UnitKind::GoldMine,
@@ -295,6 +303,9 @@ impl UnitKind {
             UnitKind::Academy => "Academy",
             UnitKind::GovernmentCenter => "Government Center",
             UnitKind::SiegeWorkshop => "Siege Workshop",
+            UnitKind::Priest => "Priest",
+            UnitKind::Temple => "Temple",
+            UnitKind::Wall => "Wall",
             UnitKind::TownCenter => "Town Center",
             UnitKind::House => "House",
             UnitKind::Barracks => "Barracks",
@@ -340,6 +351,9 @@ impl UnitKind {
             UnitKind::Academy => 0,
             UnitKind::GovernmentCenter => 82,
             UnitKind::SiegeWorkshop => 49,
+            UnitKind::Priest => 125,
+            UnitKind::Temple => 104,
+            UnitKind::Wall => 72,
             UnitKind::TownCenter => 109,
             UnitKind::House => 70,
             UnitKind::Barracks => 12,
@@ -379,7 +393,14 @@ impl UnitKind {
                 | UnitKind::Academy
                 | UnitKind::GovernmentCenter
                 | UnitKind::SiegeWorkshop
+                | UnitKind::Temple
+                | UnitKind::Wall
         )
+    }
+
+    /// Object group 27 (`OBJECT_GROUP_WALL`).
+    pub fn is_wall(self) -> bool {
+        self == UnitKind::Wall
     }
 
     pub fn is_military(self) -> bool {
@@ -456,6 +477,7 @@ impl UnitKind {
                 | UnitKind::Hoplite
                 | UnitKind::StoneThrower
                 | UnitKind::Ballista
+                | UnitKind::Priest
                 | UnitKind::Gazelle
                 | UnitKind::Elephant
                 | UnitKind::Lion
@@ -505,7 +527,8 @@ impl UnitKind {
             | UnitKind::Farm
             | UnitKind::Academy
             | UnitKind::GovernmentCenter
-            | UnitKind::SiegeWorkshop => (3, 3),
+            | UnitKind::SiegeWorkshop
+            | UnitKind::Temple => (3, 3),
             UnitKind::House | UnitKind::WatchTower => (2, 2),
             _ => (1, 1),
         }
@@ -528,7 +551,8 @@ impl UnitKind {
             | UnitKind::ArcheryRange
             | UnitKind::Stable
             | UnitKind::Market
-            | UnitKind::WatchTower => Age::Tool,
+            | UnitKind::WatchTower
+            | UnitKind::Wall => Age::Tool,
             UnitKind::ShortSwordsman
             | UnitKind::ChariotArcher
             | UnitKind::Chariot
@@ -537,7 +561,9 @@ impl UnitKind {
             | UnitKind::Camel
             | UnitKind::Academy
             | UnitKind::GovernmentCenter
-            | UnitKind::SiegeWorkshop => Age::Bronze,
+            | UnitKind::SiegeWorkshop
+            | UnitKind::Temple
+            | UnitKind::Priest => Age::Bronze,
             UnitKind::HorseArcher
             | UnitKind::ElephantArcher
             | UnitKind::WarElephant
@@ -566,6 +592,7 @@ impl UnitKind {
             | UnitKind::Camel => Some(UnitKind::Stable),
             UnitKind::Hoplite => Some(UnitKind::Academy),
             UnitKind::StoneThrower | UnitKind::Ballista => Some(UnitKind::SiegeWorkshop),
+            UnitKind::Priest => Some(UnitKind::Temple),
             _ => None,
         }
     }
@@ -597,6 +624,8 @@ impl UnitKind {
             UnitKind::ArcheryRange,
             UnitKind::Stable,
             UnitKind::WatchTower,
+            UnitKind::Wall,
+            UnitKind::Temple,
             UnitKind::Academy,
             UnitKind::GovernmentCenter,
             UnitKind::SiegeWorkshop,
@@ -629,6 +658,7 @@ impl UnitKind {
             ],
             UnitKind::Academy => &[UnitKind::Hoplite],
             UnitKind::SiegeWorkshop => &[UnitKind::StoneThrower, UnitKind::Ballista],
+            UnitKind::Temple => &[UnitKind::Priest],
             _ => &[],
         }
     }
@@ -1307,7 +1337,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
         UnitKind::WarElephant | UnitKind::Camel => UnitKind::Cavalry,
         UnitKind::Hoplite => UnitKind::ShortSwordsman,
         UnitKind::StoneThrower | UnitKind::Ballista => UnitKind::ChariotArcher,
-        UnitKind::Academy | UnitKind::GovernmentCenter | UnitKind::SiegeWorkshop => UnitKind::Barracks,
+        UnitKind::Academy | UnitKind::GovernmentCenter | UnitKind::SiegeWorkshop | UnitKind::Temple => {
+            UnitKind::Barracks
+        }
+        UnitKind::Wall => UnitKind::House,
+        UnitKind::Priest => UnitKind::Bowman,
         k => k,
     };
     if template != kind {

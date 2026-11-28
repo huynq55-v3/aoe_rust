@@ -36,6 +36,10 @@ pub enum EntityState {
         from_hunt: bool,
     },
     Build(EntityId),
+    /// `TRIBE_Action_Convert` (priest).
+    Convert(EntityId),
+    /// `TRIBE_Action_Heal` (priest).
+    Heal(EntityId),
     Dying,
 }
 
@@ -181,6 +185,16 @@ pub struct Entity {
     /// Players that see this object's tile (`Unified_Map_Value`, bit = player id).
     #[serde(default)]
     pub seen_mask: u16,
+    /// Priest faith (`attribute_amount_held`, `RGE_RESOURCE_FAITH`): 100 when made,
+    /// recharged by player attribute 35, emptied by a conversion.
+    #[serde(default)]
+    pub faith: f32,
+    /// Wall frame set by `TRIBE_Building_Object::connect` (0 east-west, 1 north-south, 2 post).
+    #[serde(default)]
+    pub wall_facet: u8,
+    /// Convert / heal action `target_x/y` (position of the target when last checked).
+    #[serde(default)]
+    pub action_pos: Vec2,
 }
 
 impl Entity {
@@ -364,6 +378,11 @@ fn box_gap(a: Vec2, ra: f32, b: Vec2, rb: f32) -> f32 {
     let dy = ((a.y - b.y).abs() - ra - rb).max(0.0);
     (dx * dx + dy * dy).sqrt()
 }
+
+const PRIEST_CONVERSION: usize = 27;
+const BUILDING_CONVERSION: usize = 28;
+const PRIEST_FAITH_RECHARGE: usize = 35;
+const HEAL_RATE: usize = 56;
 
 /// Melee hit produced by an object's update, applied right after it.
 struct PendingDmg {
@@ -775,6 +794,9 @@ impl World {
     /// `set_object_state(ACTIVE)` of a building: `do_tech(on_build_make_tech)`.
     fn on_building_completed(&mut self, idx: usize) {
         let (owner, kind) = (self.entities[idx].owner, self.entities[idx].kind);
+        if kind.is_wall() {
+            self.wall_connect(idx);
+        }
         let tech = self
             .tech
             .get(owner.0 as usize)
@@ -978,6 +1000,9 @@ impl World {
             artifact_timer: 3.0,
             capture_flag: owner.is_gaia() && kind.is_artifact(),
             seen_mask: 0,
+            faith: if kind == UnitKind::Priest { 100.0 } else { 0.0 },
+            wall_facet: 2,
+            action_pos: Vec2::ZERO,
         });
         self.id_to_index.insert(id, idx);
         self.add_entity_to_obstruction(idx);
@@ -1037,11 +1062,465 @@ impl World {
         }
     }
 
+    /// `closestObject(group, own, UNBUILT)` within the builder's sight.
+    fn next_foundation(&self, idx: usize, wall_first: bool) -> Option<EntityId> {
+        let me = &self.entities[idx];
+        let los = self.stats_for(me.owner).get(me.kind).los;
+        for walls in [wall_first, !wall_first] {
+            let best = self
+                .entities
+                .iter()
+                .filter(|b| {
+                    b.owner == me.owner
+                        && b.kind.is_building()
+                        && b.kind.is_wall() == walls
+                        && !b.is_completed()
+                        && !b.is_dying()
+                        && b.pos.distance(me.pos) <= los
+                })
+                .min_by(|a, b| a.pos.distance_squared(me.pos).total_cmp(&b.pos.distance_squared(me.pos)));
+            if let Some(b) = best {
+                return Some(b.id);
+            }
+        }
+        None
+    }
+
+    /// `debug_rand() * 100 / 0x7FFF <= base_hit_chance` (every attack rolls, `com_obj.cpp:379`).
+    fn hit_roll(&mut self, owner: PlayerId, master: i16) -> bool {
+        // Without a DAT there is no `base_hit_chance`: every attack hits, no roll.
+        let Some(hc) = self
+            .tech
+            .get(owner.0 as usize)
+            .and_then(|t| t.master(master))
+            .filter(|m| m.unit_type >= 50)
+            .map(|m| m.combat_ext.base_hit_chance as i32)
+        else {
+            return true;
+        };
+        let chance = self.rand.rand() * 100 / 0x7FFF;
+        chance <= hc
+    }
+
+    fn player_attribute(&self, owner: PlayerId, attr: usize) -> f32 {
+        self.tech.get(owner.0 as usize).map_or(0.0, |t| t.attribute(attr))
+    }
+
+    /// Same player or the same team (`isAlly`).
+    pub fn is_ally(&self, a: PlayerId, b: PlayerId) -> bool {
+        a == b || (!a.is_gaia() && !b.is_gaia() && !self.is_hostile(a, b))
+    }
+
+    /// `TRIBE_Action_Make_Tech::stop` (Stop on a building): `cancel_research(id, refund = 1)`
+    /// gives back the paid cost and the tech returns to state 1.
+    fn stop_research(&mut self, idx: usize) {
+        let Some(TrainJobKind::Research(t)) = self.entities[idx].train_queue.front().map(|j| j.kind.clone()) else {
+            return;
+        };
+        let t = t as usize;
+        let owner = self.entities[idx].owner;
+        let pi = owner.0 as usize;
+        if self.tech.get(pi).is_some_and(|pt| pt.state(t) == crate::tech::tech_state::RESEARCHING) {
+            let cost = self.tech_cost(t);
+            let r = &mut self.player_mut(owner).resources;
+            r.food += cost.food;
+            r.wood += cost.wood;
+            r.gold += cost.gold;
+            r.stone += cost.stone;
+            self.tech[pi].cancel_research(t);
+        }
+        self.entities[idx].train_queue.pop_front();
+        if [Age::Tool, Age::Bronze, Age::Iron].into_iter().any(|a| self.age_tech_id(owner, a) == Some(t)) {
+            self.players[pi].researching_age = None;
+        }
+    }
+
+    /// `(work_val1, work_val2, work_range, work_rate)` of `owner`'s priest task `action`
+    /// (104 convert, 105 heal).
+    fn priest_task(&self, owner: PlayerId, action: i16) -> (f32, f32, f32, f32) {
+        let m = self.master_of(owner, UnitKind::Priest);
+        let rate = m.map_or(1.0, |m| m.moving_ext.work_rate);
+        let task = m.and_then(|m| m.tasks.iter().find(|t| t.action_type == action));
+        match task {
+            Some(t) => (t.work_val1, t.work_val2, t.work_range, rate),
+            None if action == 104 => (0.3, 3.0, 0.0, rate),
+            None => (3.0, 0.0, 0.0, rate),
+        }
+    }
+
+    /// Why a priest of `owner` with `faith` cannot convert `t_idx`
+    /// (`TRIBE_Action_Convert::first_in_stack`, `TribePriestUnitAIModule::canConvert`).
+    fn convert_blocker(&self, owner: PlayerId, faith: f32, t_idx: usize) -> Option<&'static str> {
+        let t = &self.entities[t_idx];
+        if t.kind == UnitKind::TownCenter || t.kind.is_wall() || t.kind.is_artifact() {
+            return Some("Cannot convert");
+        }
+        if t.owner.is_gaia() || !self.is_hostile(owner, t.owner) || !t.is_alive_combat_target() {
+            return Some("Not an enemy");
+        }
+        if faith < 100.0 {
+            return Some("Not enough faith");
+        }
+        if t.kind == UnitKind::Priest && self.player_attribute(owner, PRIEST_CONVERSION) <= 0.0 {
+            return Some("Needs Monotheism");
+        }
+        if t.kind.is_building() && self.player_attribute(owner, BUILDING_CONVERSION) <= 0.0 {
+            return Some("Needs Monotheism");
+        }
+        None
+    }
+
+    fn priest_idle(&mut self, idx: usize) {
+        self.stop_moving(idx);
+        let e = &mut self.entities[idx];
+        e.state = EntityState::Idle;
+        e.attack_engaged = false;
+    }
+
+    /// `TRIBE_Action_Convert` constructor + `first_in_stack(1)`: walk into range.
+    fn start_convert(&mut self, idx: usize, target: EntityId) {
+        let Some(t_idx) = self.entity_index(target) else { return };
+        let owner = self.entities[idx].owner;
+        if self.convert_blocker(owner, self.entities[idx].faith, t_idx).is_some() {
+            return;
+        }
+        let range = self.convert_range(owner, t_idx);
+        let tpos = self.entities[t_idx].pos;
+        let e = &mut self.entities[idx];
+        e.state = EntityState::Convert(target);
+        e.attack_engaged = false;
+        e.stuck_ticks = 0;
+        e.action_pos = tpos;
+        self.start_move_to(idx, tpos, Some(target), range);
+    }
+
+    /// `requiredRange`: 1 for a building, else the priest's `weapon_range`.
+    fn convert_range(&self, owner: PlayerId, t_idx: usize) -> f32 {
+        if self.entities[t_idx].kind.is_building() {
+            1.0
+        } else {
+            self.stats_for(owner).get(UnitKind::Priest).range.max(0.4)
+        }
+    }
+
+    /// `TRIBE_Action_Convert::update`: move (4) → turn (6) → convert (7). Every `work_val2`
+    /// seconds in state 7 one roll: `rand × 1/32767` (×4 for a Macedonian owner, ×2 for
+    /// priests, ×8 for chariots) ≤ `work_val1 × work_rate` converts.
+    fn update_convert(&mut self, idx: usize, target: EntityId, dt: f32) {
+        let owner = self.entities[idx].owner;
+        let Some(t_idx) = self
+            .entity_index(target)
+            .filter(|&t| self.entities[t].is_alive_combat_target() && self.entities[t].is_completed())
+        else {
+            self.priest_idle(idx);
+            return;
+        };
+        let t_owner = self.entities[t_idx].owner;
+        if self.is_ally(owner, t_owner) {
+            // The target became an ally (another priest converted it): faith is lost.
+            self.entities[idx].faith = 0.0;
+            self.priest_idle(idx);
+            return;
+        }
+        let tpos = self.entities[t_idx].pos;
+        if !self.entities[idx].attack_engaged {
+            let range = self.convert_range(owner, t_idx);
+            match self.step_move_to(idx, tpos, Some(target), range) {
+                MoveOutcome::InProgress => return,
+                MoveOutcome::Failed => {
+                    self.priest_idle(idx);
+                    return;
+                }
+                MoveOutcome::Arrived => {
+                    self.stop_moving(idx);
+                    // State 7: `timer = work_val2`.
+                    let (_, v2, _, _) = self.priest_task(owner, 104);
+                    let e = &mut self.entities[idx];
+                    e.attack_engaged = true;
+                    e.action_timer = v2;
+                    e.facing_angle = angle_between(e.pos, tpos);
+                }
+            }
+        }
+        let my_id = self.entities[idx].id;
+        self.entities[t_idx].notify.push(Notify::Attacked { attacker: my_id });
+        self.entities[idx].action_timer -= dt;
+        if self.entities[idx].action_timer > 0.0 {
+            return;
+        }
+        let (v1, _, _, rate) = self.priest_task(owner, 104);
+        let mut chance = self.rand.rand() as f32 * 3.051851e-05;
+        let tk = self.entities[t_idx].kind;
+        if self.player(t_owner).civ == crate::config::CivId::Macedonian {
+            chance *= 4.0;
+        } else if tk == UnitKind::Priest {
+            chance += chance;
+        } else if tk.is_chariot() {
+            chance *= 8.0;
+        }
+        if chance <= v1 * rate {
+            self.convert_entity(t_idx, owner);
+            self.entities[idx].faith = 0.0;
+            self.priest_idle(idx);
+            return;
+        }
+        // `set_state(4)`: back into range, then another `work_val2` seconds.
+        self.entities[idx].attack_engaged = false;
+        let range = self.convert_range(owner, t_idx);
+        self.start_move_to(idx, tpos, Some(target), range);
+    }
+
+    /// `RGE_Static_Object::change_ownership` for a converted object.
+    fn convert_entity(&mut self, idx: usize, new_owner: PlayerId) {
+        let old = self.entities[idx].owner;
+        let was_in = self.entities[idx].in_obstruction_map;
+        if was_in {
+            self.remove_entity_from_obstruction(idx);
+        }
+        // A building loses its queue; a research in it is cancelled without refund.
+        let jobs: Vec<TrainJobKind> = self.entities[idx].train_queue.drain(..).map(|j| j.kind).collect();
+        for j in jobs {
+            match j {
+                TrainJobKind::Research(t) => {
+                    if let Some(pt) = self.tech.get_mut(old.0 as usize) {
+                        pt.cancel_research(t as usize);
+                    }
+                    if let Some(p) = self.players.get_mut(old.0 as usize) {
+                        p.researching_age = None;
+                    }
+                }
+                TrainJobKind::AdvanceAge(_) => {
+                    if let Some(p) = self.players.get_mut(old.0 as usize) {
+                        p.researching_age = None;
+                    }
+                }
+                TrainJobKind::Unit(_) => {}
+            }
+        }
+        self.stop_moving(idx);
+        let kind = self.entities[idx].kind;
+        let max_hp = self.stats_for(new_owner).get(kind).max_hp;
+        let e = &mut self.entities[idx];
+        e.owner = new_owner;
+        e.state = EntityState::Idle;
+        e.attack_engaged = false;
+        e.pathing_group.clear();
+        e.max_hp = max_hp;
+        e.hp = e.hp.min(max_hp);
+        e.carry_amount = 0.0;
+        e.carry_type = None;
+        if kind == UnitKind::Villager {
+            e.villager_role = VillagerRole::Idle;
+            e.villager_action = VillagerAction::Idle;
+        }
+        if was_in {
+            self.add_entity_to_obstruction(idx);
+        }
+        if kind.is_building() && self.entities[idx].is_completed() {
+            self.on_building_completed(idx);
+        }
+        self.recompute_pop_and_caps();
+    }
+
+    /// `TRIBE_Action_Heal::first_in_stack`: move to within 0.4 of the target.
+    fn start_heal(&mut self, idx: usize, target: EntityId) {
+        let Some(t_idx) = self.entity_index(target) else { return };
+        let tpos = self.entities[t_idx].pos;
+        let e = &mut self.entities[idx];
+        e.state = EntityState::Heal(target);
+        e.attack_engaged = false;
+        e.stuck_ticks = 0;
+        e.action_pos = tpos;
+        self.start_move_to(idx, tpos, Some(target), 0.4);
+    }
+
+    /// `TRIBE_Action_Heal::update`: in state 7 heal `work_val1 × work_rate × dt` (× attribute
+    /// 56 above 0.1) per step; a moved target is followed (or dropped beyond 0.5 tiles).
+    /// When the target is whole, `bestUnitToHeal` picks the next wounded unit within 4 tiles.
+    fn update_heal(&mut self, idx: usize, target: EntityId, dt: f32) {
+        let owner = self.entities[idx].owner;
+        let Some(t_idx) = self.entity_index(target).filter(|&t| self.entities[t].is_alive_combat_target()) else {
+            self.heal_next_or_idle(idx);
+            return;
+        };
+        if !self.is_ally(owner, self.entities[t_idx].owner) {
+            self.priest_idle(idx);
+            return;
+        }
+        let tpos = self.entities[t_idx].pos;
+        if !self.entities[idx].attack_engaged {
+            match self.step_move_to(idx, tpos, Some(target), 0.4) {
+                MoveOutcome::InProgress => return,
+                MoveOutcome::Failed => {
+                    self.priest_idle(idx);
+                    return;
+                }
+                MoveOutcome::Arrived => {
+                    self.stop_moving(idx);
+                    let e = &mut self.entities[idx];
+                    e.attack_engaged = true;
+                    e.action_pos = tpos;
+                    e.facing_angle = angle_between(e.pos, tpos);
+                    return;
+                }
+            }
+        }
+        let (v1, _, work_range, rate) = self.priest_task(owner, 105);
+        if tpos != self.entities[idx].action_pos {
+            let st = self.stats_for(owner).get(UnitKind::Priest).radius;
+            let tr = self.stats_for(self.entities[t_idx].owner).get(self.entities[t_idx].kind).radius;
+            let d = box_gap(self.entities[idx].pos, st, tpos, tr);
+            if work_range < d && 0.5 < d {
+                self.heal_next_or_idle(idx);
+            } else {
+                self.entities[idx].action_pos = tpos;
+            }
+            return;
+        }
+        let mut work = v1 * rate * dt;
+        let heal_rate = self.player_attribute(owner, HEAL_RATE);
+        if heal_rate > 0.1 {
+            work *= heal_rate;
+        }
+        let t = &mut self.entities[t_idx];
+        t.hp += work;
+        if t.hp >= t.max_hp {
+            t.hp = t.max_hp;
+            self.heal_next_or_idle(idx);
+        }
+    }
+
+    /// Heal state 3 → `UNIT_AI_NOTIFY_REQUEST_TASK` → `bestUnitToHeal(0)`.
+    fn heal_next_or_idle(&mut self, idx: usize) {
+        let owner = self.entities[idx].owner;
+        let me = self.entities[idx].id;
+        let pos = self.entities[idx].pos;
+        let mut best: Option<(EntityId, f32)> = None;
+        // Own units first (list 1), then allies (list 2).
+        for pass in 0..2 {
+            for e in &self.entities {
+                let ok_owner = if pass == 0 { e.owner == owner } else { e.owner != owner && self.is_ally(owner, e.owner) };
+                if !ok_owner || e.id == me || e.kind.is_building() || !e.kind.is_mobile() || e.kind.is_artifact() {
+                    continue;
+                }
+                if !e.is_alive_combat_target() || (e.max_hp as i32 as f32) <= e.hp {
+                    continue;
+                }
+                let dist = pos.distance(e.pos) as i32;
+                if dist > 4 {
+                    continue;
+                }
+                // Original precedence: `max_hp - hp / (int) distance`.
+                let need = e.max_hp as i32 as f32 - e.hp / dist as f32;
+                if best.is_none_or(|(_, n)| need < n) {
+                    best = Some((e.id, need));
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+        }
+        match best {
+            Some((id, _)) => self.start_heal(idx, id),
+            None => self.priest_idle(idx),
+        }
+    }
+
+    /// `TRIBE_Command::do_command_build_wall` (`tcommand.cpp:239`): a straight or diagonal
+    /// line, else an L (the long leg first); every tile that passes `check_placement` gets a
+    /// foundation paid in full, until money runs out. The builders go to the first one.
+    /// Tiles of a wall drag in placement order (`do_command_build_wall` legs walked by
+    /// `place_line_of_walls`): diagonal when |dx| = |dy|, else an L whose long leg comes first.
+    pub fn wall_line_tiles(from: (i32, i32), to: (i32, i32)) -> Vec<(i32, i32)> {
+        let (x1, y1, x2, y2) = (from.0, from.1, to.0, to.1);
+        let dy = (y2 - y1).abs();
+        let dx = (x2 - x1).abs();
+        let mut legs: Vec<(i32, i32, i32, i32)> = Vec::new();
+        if dy == dx {
+            legs.push((x1, y1, x2, y2));
+        } else if dy >= dx {
+            legs.push((x1, y1, x1, y2));
+            if x1 != x2 {
+                legs.push((x1 + (x2 - x1).signum(), y2, x2, y2));
+            }
+        } else {
+            legs.push((x1, y1, x2, y1));
+            if y1 != y2 {
+                legs.push((x2, y1 + (y2 - y1).signum(), x2, y2));
+            }
+        }
+        let mut out = Vec::new();
+        for (ax, ay, bx, by) in legs {
+            let (sx, sy) = ((bx - ax).signum(), (by - ay).signum());
+            let (mut x, mut y) = (ax, ay);
+            loop {
+                out.push((x, y));
+                if x == bx && y == by {
+                    break;
+                }
+                x += sx;
+                y += sy;
+            }
+        }
+        out
+    }
+
+    fn do_command_build_wall(&mut self, player: PlayerId, builders: &[EntityId], from: (i32, i32), to: (i32, i32)) {
+        let kind = UnitKind::Wall;
+        if self.can_build(player, kind).is_err() {
+            return;
+        }
+        let mut first = None;
+        for (x, y) in Self::wall_line_tiles(from, to) {
+            if x >= 0 && y >= 0 && self.check_build_placement(player, kind, (x, y)) == 0 {
+                let cost = self.unit_cost(player, kind);
+                if !self.player_mut(player).resources.spend(cost) {
+                    break;
+                }
+                self.map.set_building_footprint((x, y), (1, 1), kind, true);
+                let c = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                let id = self.spawn_entity(player, kind, c, 0, 0.0, (x, y));
+                first.get_or_insert(id);
+            }
+        }
+        let Some(first) = first else { return };
+        self.apply_command(player, &Command::RepairOrBuild { builders: builders.to_vec(), target: first });
+    }
+
+    /// `TRIBE_Building_Object::connect` / `connect2`: neighbours are this player's objects of
+    /// the same master on the four side tiles (north = y-1, west, east, south).
+    fn wall_connect(&mut self, idx: usize) {
+        let facet_of = |w: &World, i: usize| -> (u8, [Option<usize>; 4]) {
+            let e = &w.entities[i];
+            let (x, y) = (e.pos.x as i32, e.pos.y as i32);
+            let find = |tx: i32, ty: i32| {
+                w.entities.iter().position(|o| {
+                    o.kind == e.kind && o.owner == e.owner && !o.is_dying() && o.pos.x as i32 == tx && o.pos.y as i32 == ty
+                })
+            };
+            let c = [find(x, y - 1), find(x - 1, y), find(x + 1, y), find(x, y + 1)];
+            let f = if c[0].is_some() && c[3].is_some() && c[1].is_none() && c[2].is_none() {
+                1
+            } else if c[1].is_some() && c[2].is_some() && c[0].is_none() && c[3].is_none() {
+                0
+            } else {
+                2
+            };
+            (f, c)
+        };
+        let (f, n) = facet_of(self, idx);
+        self.entities[idx].wall_facet = f;
+        for j in n.into_iter().flatten() {
+            let (fj, _) = facet_of(self, j);
+            self.entities[j].wall_facet = fj;
+        }
+    }
+
     pub fn can_build(&self, player: PlayerId, kind: UnitKind) -> Result<(), &'static str> {
         if !kind.is_building() {
             return Err("Not a building");
         }
-        if self.config.no_walls_or_towers && kind == UnitKind::WatchTower {
+        if self.config.no_walls_or_towers && (kind == UnitKind::WatchTower || kind.is_wall()) {
             return Err("Towers disabled by match rules");
         }
         let p = self.player(player);
@@ -1481,6 +1960,11 @@ impl World {
                 self.assign_pathing_group(&valid);
                 for idx in valid {
                     let kind = self.entities[idx].kind;
+                    // A priest's task for an enemy is convert (`get_target_task`).
+                    if kind == UnitKind::Priest {
+                        self.start_convert(idx, *target);
+                        continue;
+                    }
                     let eff_range = self.stats_for(player).get(kind).range.max(0.4);
                     let e = &mut self.entities[idx];
                     e.state = EntityState::AttackUnit(*target);
@@ -1769,6 +2253,35 @@ impl World {
                     started: false,
                 });
             }
+            Command::Heal { units, target } => {
+                let Some(t_idx) = self.entity_index(*target) else { return };
+                let t = &self.entities[t_idx];
+                if t.kind.is_building() || !t.is_alive_combat_target() || !self.is_ally(player, t.owner) {
+                    return;
+                }
+                for &uid in units {
+                    if let Some(idx) = self.entity_index(uid)
+                        && self.entities[idx].owner == player
+                        && self.entities[idx].kind == UnitKind::Priest
+                        && !self.entities[idx].is_dying()
+                        && uid != *target
+                    {
+                        self.start_heal(idx, *target);
+                    }
+                }
+            }
+            Command::BuildWall { builders, from, to } => {
+                self.do_command_build_wall(player, builders, *from, *to);
+            }
+            Command::Cheat { code } => {
+                if self.config.cheats && code.trim().eq_ignore_ascii_case("resource") {
+                    let r = &mut self.player_mut(player).resources;
+                    r.food += 1000.0;
+                    r.wood += 1000.0;
+                    r.gold += 1000.0;
+                    r.stone += 1000.0;
+                }
+            }
             Command::Research { building, tech } => {
                 self.start_research(player, *building, *tech as usize);
             }
@@ -1786,6 +2299,10 @@ impl World {
                         && self.entities[idx].owner == player
                         && !self.entities[idx].is_dying()
                     {
+                        if self.entities[idx].kind.is_building() {
+                            self.stop_research(idx);
+                            continue;
+                        }
                         self.stop_moving(idx);
                         self.entities[idx].state = EntityState::Idle;
                         self.entities[idx].attack_engaged = false;
@@ -2180,6 +2697,13 @@ impl World {
             return;
         }
 
+        // `TRIBE_Combat_Object::update`: priests regain faith at attribute 35 per second.
+        if kind == UnitKind::Priest {
+            let rate = self.player_attribute(owner, PRIEST_FAITH_RECHARGE);
+            let e = &mut self.entities[idx];
+            e.faith = (e.faith + rate * dt).min(100.0);
+        }
+
         let state = self.entities[idx].state.clone();
         match state {
             EntityState::Idle => {
@@ -2295,7 +2819,10 @@ impl World {
                     self.entities[idx].idle_ai_ms = 1500;
                     return;
                 };
-                if !self.entities[t_idx].is_alive_combat_target() {
+                let t_owner = self.entities[t_idx].owner;
+                if !self.entities[t_idx].is_alive_combat_target()
+                    || (!t_owner.is_gaia() && !self.is_hostile(owner, t_owner))
+                {
                     self.stop_moving(idx);
                     self.entities[idx].state = EntityState::Idle;
                     self.entities[idx].attack_engaged = false;
@@ -2811,6 +3338,8 @@ impl World {
                     }
                 }
             }
+            EntityState::Convert(target_id) => self.update_convert(idx, target_id, dt),
+            EntityState::Heal(target_id) => self.update_heal(idx, target_id, dt),
             EntityState::Build(target_id) => {
                 let Some(b_idx) = self.entity_index(target_id) else {
                     self.stop_moving(idx);
@@ -2848,6 +3377,15 @@ impl World {
                         self.entities[idx].gather_phase = GatherPhase::Working;
                         self.entities[idx].villager_role = VillagerRole::Farmer;
                         self.entities[idx].villager_action = VillagerAction::Proceeding;
+                    } else if let Some(next) = self.next_foundation(idx, bkind.is_wall()) {
+                        // `UNIT_AI_ACTION_BUILD` request-task: the closest own foundation of
+                        // the same group (wall / building) in sight, else of the other group.
+                        let npos = self.entity(next).map_or(bpos, |b| b.pos);
+                        let e = &mut self.entities[idx];
+                        e.state = EntityState::Build(next);
+                        e.build_working = false;
+                        e.villager_action = VillagerAction::Walking;
+                        self.start_move_to(idx, npos, Some(next), 0.4);
                     } else {
                         self.entities[idx].state = EntityState::Idle;
                         self.entities[idx].villager_role = VillagerRole::Idle;
@@ -2964,7 +3502,7 @@ impl World {
     /// within `area_effect_range` of (x, y) and whose `area_effect_object_level` is at least
     /// the attacker's `area_effect_level` takes the attacker's weapons, friend or foe; the
     /// elephant and chariot lines (46, 40, 339, 345) spare their own player's objects.
-    /// Hit chance (`base_hit_chance`) is not rolled (the engine never rolls it).
+    /// Each victim rolls `base_hit_chance`.
     fn area_attack(
         &mut self,
         owner: PlayerId,
@@ -3002,7 +3540,9 @@ impl World {
             .map(|e| e.id)
             .collect();
         for id in hits {
-            self.apply_damage(id, attacker, raw, master);
+            if self.hit_roll(owner, master) {
+                self.apply_damage(id, attacker, raw, master);
+            }
         }
     }
 
@@ -3018,7 +3558,9 @@ impl World {
             {
                 self.area_attack(o, Some(d.attacker), d.src_master, d.amount, tp, Some(d.target));
             }
-            self.apply_damage(d.target, Some(d.attacker), d.amount, d.src_master);
+            if owner.is_none_or(|o| self.hit_roll(o, d.src_master)) {
+                self.apply_damage(d.target, Some(d.attacker), d.amount, d.src_master);
+            }
         }
         for p in projectiles {
             let pid = self.next_proj_id;
@@ -3126,7 +3668,7 @@ impl World {
             // radius (stone thrower) only does `area_attack` at the impact point.
             if self.master_area(owner, src).0 > 0.0 {
                 self.area_attack(owner, attacker, src, dmg, at, None);
-            } else {
+            } else if self.hit_roll(owner, src) {
                 self.apply_damage(id, attacker, dmg, src);
             }
         }

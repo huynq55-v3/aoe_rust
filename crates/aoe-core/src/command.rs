@@ -17,7 +17,14 @@ pub enum Command {
     SetRally { building: EntityId, target: Vec2 },
     /// `TRIBE_Command_Research`: research DAT tech `tech` at `building`.
     Research { building: EntityId, tech: u16 },
+    /// `Stop`; on a building it cancels the research there with a refund.
     Stop { units: Vec<EntityId> },
+    /// Priests heal an own or allied unit (`TRIBE_Action_Heal`).
+    Heal { units: Vec<EntityId>, target: EntityId },
+    /// `TRIBE_Command_Build_Wall`: a line of wall foundations between two tiles.
+    BuildWall { builders: Vec<EntityId>, from: (i32, i32), to: (i32, i32) },
+    /// Chat cheat (only with `GameConfig::cheats`): "resource" gives 1000 of each resource.
+    Cheat { code: String },
     /// Delete key (`TRIBE_Command::do_command_cancel_build` → `cancel_object`): a foundation
     /// is cancelled with a partial refund, anything else just dies.
     Delete { target: EntityId },

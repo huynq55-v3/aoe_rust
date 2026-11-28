@@ -253,6 +253,9 @@ pub struct GameConfig {
     /// Simulation-loop settings: step length, speed, unit-AI schedule.
     #[serde(default)]
     pub sim: crate::sim::SimConfig,
+    /// Cheat codes typed in chat are accepted.
+    #[serde(default)]
+    pub cheats: bool,
 }
 
 impl Default for GameConfig {
@@ -283,6 +286,7 @@ impl Default for GameConfig {
             full_tech_tree: false,
             randomize_positions: false,
             sim: crate::sim::SimConfig::default(),
+            cheats: false,
         }
     }
 }
