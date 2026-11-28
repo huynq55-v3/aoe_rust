@@ -195,6 +195,10 @@ pub struct Entity {
     /// Convert / heal action `target_x/y` (position of the target when last checked).
     #[serde(default)]
     pub action_pos: Vec2,
+    /// Farm `RGE_Action_Make::timer`: food still to be produced. `resource_left` is the
+    /// food left in total (timer + the produced stock waiting for a farmer).
+    #[serde(default)]
+    pub farm_timer: f32,
 }
 
 impl Entity {
@@ -973,6 +977,10 @@ impl World {
     /// `set_object_state(ACTIVE)` of a building: `do_tech(on_build_make_tech)`.
     fn on_building_completed(&mut self, idx: usize) {
         let (owner, kind) = (self.entities[idx].owner, self.entities[idx].kind);
+        if kind == UnitKind::Farm {
+            // The default task's `RGE_Action_Make::first_in_stack`: timer = attribute 36.
+            self.entities[idx].farm_timer = self.stats_for(owner).work.farm_food;
+        }
         if kind.is_wall() {
             self.wall_connect(idx);
         }
@@ -1184,6 +1192,7 @@ impl World {
             faith: if kind == UnitKind::Priest { 100.0 } else { 0.0 },
             wall_facet: 2,
             action_pos: Vec2::ZERO,
+            farm_timer: 0.0,
         });
         self.id_to_index.insert(id, idx);
         self.add_entity_to_obstruction(idx);
@@ -1246,7 +1255,9 @@ impl World {
     /// `closestObject(group, own, UNBUILT)` within the builder's sight.
     fn next_foundation(&self, idx: usize, wall_first: bool) -> Option<EntityId> {
         let me = &self.entities[idx];
-        let los = self.stats_for(me.owner).get(me.kind).los;
+        // `UnitAIModule::search`: a builder (master 118) searches twice its LOS,
+        // `GetVisibleUnits` caps the range at 15 tiles.
+        let los = (self.stats_for(me.owner).get(me.kind).los.trunc() * 2.0).min(15.0);
         for walls in [wall_first, !wall_first] {
             let best = self
                 .entities
@@ -1294,6 +1305,44 @@ impl World {
 
     /// `TRIBE_Action_Make_Tech::stop` (Stop on a building): `cancel_research(id, refund = 1)`
     /// gives back the paid cost and the tech returns to state 1.
+    /// `TRIBE_Building_Object::stop`: the current action stops and every queued unit is
+    /// refunded (`remove_from_production_queue` → `reimburse_obj_cost`).
+    ///
+    /// A farm's action is its `RGE_Action_Make`. Stopping it deletes the action; the
+    /// next update makes a new one from the default task, and `first_in_stack` resets the
+    /// timer to attribute 36. The farm gets a full load again on top of the food already
+    /// made. This is the original "stop the farm" trick.
+    fn stop_building(&mut self, idx: usize) {
+        let owner = self.entities[idx].owner;
+        if self.entities[idx].kind == UnitKind::Farm && self.entities[idx].is_completed() {
+            let full = self.stats_for(owner).work.farm_food;
+            let e = &mut self.entities[idx];
+            let stock = (e.resource_left - e.farm_timer).max(0.0);
+            e.farm_timer = full;
+            e.resource_left = full + stock;
+            return;
+        }
+        if matches!(self.entities[idx].train_queue.front().map(|j| &j.kind), Some(TrainJobKind::Research(_))) {
+            self.stop_research(idx);
+        }
+        let jobs: Vec<TrainJobKind> = self.entities[idx].train_queue.drain(..).map(|j| j.kind).collect();
+        for j in jobs {
+            let cost = match j {
+                TrainJobKind::Unit(k) => self.unit_cost(owner, k),
+                TrainJobKind::AdvanceAge(_) => {
+                    self.player_mut(owner).researching_age = None;
+                    self.age_advance_cost(owner).map(|(c, _)| c).unwrap_or_default()
+                }
+                TrainJobKind::Research(_) => continue,
+            };
+            let r = &mut self.player_mut(owner).resources;
+            r.food += cost.food;
+            r.wood += cost.wood;
+            r.gold += cost.gold;
+            r.stone += cost.stone;
+        }
+    }
+
     fn stop_research(&mut self, idx: usize) {
         let Some(TrainJobKind::Research(t)) = self.entities[idx].train_queue.front().map(|j| j.kind.clone()) else {
             return;
@@ -2481,7 +2530,7 @@ impl World {
                         && !self.entities[idx].is_dying()
                     {
                         if self.entities[idx].kind.is_building() {
-                            self.stop_research(idx);
+                            self.stop_building(idx);
                             continue;
                         }
                         self.stop_moving(idx);
@@ -2883,6 +2932,13 @@ impl World {
             return;
         }
 
+        if kind == UnitKind::Farm && self.entities[idx].is_completed() {
+            // `RGE_Action_Make::update`: the farm makes food at `work_rate × work_val1`
+            // until its timer runs out, farmer or not.
+            let rate = self.stats_for(owner).work.farm_make_rate;
+            let e = &mut self.entities[idx];
+            e.farm_timer = (e.farm_timer - rate * dt).max(0.0);
+        }
         if !kind.is_mobile() {
             return;
         }

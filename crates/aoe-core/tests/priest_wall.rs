@@ -261,3 +261,59 @@ fn four_priests_roll_separately_and_all_lose_faith() {
         assert!(f < 5.0, "every priest on the target loses its faith (tact_cnv.cpp:226), got {f}");
     }
 }
+
+#[test]
+fn stopping_a_farm_refills_it() {
+    let Some(dat) = dat() else { return };
+    let mut w = world(&dat, false);
+    let farm = add_building(&mut w, UnitKind::Farm);
+    let full = w.entity(farm).unwrap().resource_left;
+    let vill = w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::Villager).unwrap().id;
+    w.step(&[(P1, Command::Gather { units: vec![vill], target: farm })]);
+    for _ in 0..20 * 200 {
+        w.step(&[]);
+    }
+    let left = w.entity(farm).unwrap().resource_left;
+    assert!(left < full - 20.0, "farmed some: {left} of {full}");
+    w.step(&[(P1, Command::Stop { units: vec![vill, farm] })]);
+    let after = w.entity(farm).unwrap().resource_left;
+    assert!(after >= full, "stop gives a full load again (plus made stock): {after}");
+}
+
+#[test]
+fn stop_on_a_building_refunds_its_queue() {
+    let Some(dat) = dat() else { return };
+    let mut w = world(&dat, false);
+    let tc = w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::TownCenter).unwrap().id;
+    let food = w.player(P1).resources.food;
+    w.step(&[
+        (P1, Command::Train { building: tc, kind: UnitKind::Villager }),
+        (P1, Command::Train { building: tc, kind: UnitKind::Villager }),
+    ]);
+    assert!(w.player(P1).resources.food < food);
+    w.step(&[(P1, Command::Stop { units: vec![tc] })]);
+    assert_eq!(w.player(P1).resources.food, food);
+    assert!(w.entity(tc).unwrap().train_queue.is_empty());
+}
+
+#[test]
+fn builder_moves_on_to_the_next_foundation() {
+    let Some(dat) = dat() else { return };
+    let mut w = world(&dat, false);
+    let vill = w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::Villager).unwrap().id;
+    let a = w.find_build_spot_near(P1, UnitKind::House, w.p1_spawn, 4, 12).unwrap();
+    w.step(&[(P1, Command::Build { builders: vec![vill], kind: UnitKind::House, tile: a })]);
+    let b = w.find_build_spot_near(P1, UnitKind::House, w.p1_spawn, 4, 12).unwrap();
+    w.step(&[(P1, Command::Build { builders: vec![], kind: UnitKind::House, tile: b })]);
+    let houses: Vec<EntityId> = w.entities.iter().filter(|e| e.kind == UnitKind::House && !e.is_completed()).map(|e| e.id).collect();
+    assert_eq!(houses.len(), 2);
+    // Stop, then click only the first one again.
+    w.step(&[(P1, Command::Stop { units: vec![vill] })]);
+    w.step(&[(P1, Command::RepairOrBuild { builders: vec![vill], target: houses[0] })]);
+    for _ in 0..20 * 200 {
+        w.step(&[]);
+    }
+    for h in &houses {
+        assert!(w.entity(*h).unwrap().is_completed(), "both houses built");
+    }
+}

@@ -256,6 +256,14 @@ impl AoeApp {
         self.selection.clear();
     }
 
+    fn selected_own_all(&self) -> Vec<EntityId> {
+        self.selection
+            .iter()
+            .copied()
+            .filter(|&id| self.world.entity(id).is_some_and(|e| e.owner == PlayerId::PLAYER1 && !e.is_dying()))
+            .collect()
+    }
+
     fn selected_own_building(&self) -> Option<&Entity> {
         if self.selection.len() != 1 {
             return None;
@@ -383,7 +391,9 @@ impl AoeApp {
         }
 
         if s_pressed && !in_build_menu && !self.selected_own_mobile().is_empty() {
-            let units = self.selected_own_mobile();
+            // `command_stop`: every selected own object, buildings too (a farm in the
+            // selection is reset, see `World::stop_building`).
+            let units = self.selected_own_all();
             self.pending_commands
                 .push((PlayerId::PLAYER1, Command::Stop { units }));
         }
@@ -392,7 +402,13 @@ impl AoeApp {
             self.build_mode = None;
         }
 
+        // Groups (`TRIBE_Screen_Game::key_down_action`, `RGE_Player::group_objects` /
+        // `select_group`): Ctrl+N gives the selected own objects group N (an object is in
+        // one group; group N is cleared first); N selects group N; Shift+N adds it to the
+        // selection; Alt+N selects it and centres the view. Key 0 is group 10.
+        let alt = ctx.input(|i| i.modifiers.alt);
         let num_keys = [
+            egui::Key::Num0,
             egui::Key::Num1,
             egui::Key::Num2,
             egui::Key::Num3,
@@ -403,26 +419,46 @@ impl AoeApp {
             egui::Key::Num8,
             egui::Key::Num9,
         ];
-        for (idx, k) in num_keys.into_iter().enumerate() {
-            let group_num = idx + 1;
-            if ctx.input(|i| i.key_pressed(k)) {
-                if ctrl {
-                    self.control_groups[group_num] = self.selection.clone();
-                } else {
-                    self.control_groups[group_num].retain(|&id| {
-                        self.world.entity(id).is_some_and(|e| !e.is_dying())
-                    });
-                    if !self.control_groups[group_num].is_empty() {
-                        self.selection = self.control_groups[group_num].clone();
-                        if shift
-                            && let Some(first) = self.world.entity(self.selection[0])
-                        {
-                            let elev = self.world.map.elevation_at_world(first.pos);
-                            self.camera.center_on_world(first.pos, elev);
-                            self.clamp_camera();
-                        }
+        for (n, k) in num_keys.into_iter().enumerate() {
+            if !ctx.input(|i| i.key_pressed(k)) {
+                continue;
+            }
+            if ctrl {
+                let own: Vec<EntityId> = self
+                    .selection
+                    .iter()
+                    .copied()
+                    .filter(|&id| self.world.entity(id).is_some_and(|e| e.owner == PlayerId::PLAYER1))
+                    .collect();
+                if own.is_empty() {
+                    continue;
+                }
+                for g in self.control_groups.iter_mut() {
+                    g.retain(|id| !own.contains(id));
+                }
+                self.control_groups[n] = own;
+                continue;
+            }
+            self.control_groups[n].retain(|&id| {
+                self.world.entity(id).is_some_and(|e| !e.is_dying() && e.owner == PlayerId::PLAYER1)
+            });
+            let group = self.control_groups[n].clone();
+            if group.is_empty() {
+                continue;
+            }
+            if shift {
+                for id in group {
+                    if !self.selection.contains(&id) && self.selection.len() < 25 {
+                        self.selection.push(id);
                     }
                 }
+            } else {
+                self.selection = group.into_iter().take(25).collect();
+            }
+            if alt && let Some(first) = self.selection.first().and_then(|&id| self.world.entity(id)) {
+                let (p, elev) = (first.pos, self.world.map.elevation_at_world(first.pos));
+                self.camera.center_on_world(p, elev);
+                self.clamp_camera();
             }
         }
 
@@ -1588,6 +1624,19 @@ impl AoeApp {
             }
             let selected = self.selection.contains(&e.id);
             let scr = world_to_screen_elev(pos, elev, &self.camera, viewport);
+            // `RGE_Static_Object::draw_frame`: a selected own object shows its group number.
+            if selected
+                && e.owner == PlayerId::PLAYER1
+                && let Some(g) = (1..10).find(|&g| self.control_groups[g].contains(&e.id))
+            {
+                painter.text(
+                    scr + egui::vec2(-10.0, -6.0),
+                    egui::Align2::CENTER_CENTER,
+                    g.to_string(),
+                    egui::FontId::proportional(12.0),
+                    Color32::WHITE,
+                );
+            }
 
             if selected {
                 if e.kind.is_building() {
@@ -2425,7 +2474,7 @@ impl AoeApp {
                                     self.build_menu_open = true;
                                 }
                                 if ui.button("Stop [S]").clicked() {
-                                    let units = self.selected_own_mobile();
+                                    let units = self.selected_own_all();
                                     self.pending_commands
                                         .push((PlayerId::PLAYER1, Command::Stop { units }));
                                 }
@@ -2550,7 +2599,7 @@ impl AoeApp {
                                     self.attack_move_mode = true;
                                 }
                                 if ui.button("Stop [S]").clicked() {
-                                    let units = self.selected_own_mobile();
+                                    let units = self.selected_own_all();
                                     self.pending_commands
                                         .push((PlayerId::PLAYER1, Command::Stop { units }));
                                 }

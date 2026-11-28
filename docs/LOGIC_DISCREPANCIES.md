@@ -876,3 +876,18 @@ Ported from `tech.cpp` (`TRIBE_Player_Tech`), `do_command_research`, `TRIBE_Acti
 - When one priest succeeds, the target becomes an ally for the others. Every priest still in
   state 4, 6 or 7 on it loses its faith (`tact_cnv.cpp:226`). One conversion by 4 priests
   costs all 4 their 100 faith.
+
+## Stop on buildings, farm refresh, builder search, groups (2026-11-28)
+
+- `do_command_stop` → `TRIBE_Building_Object::stop`: the action list is deleted and every
+  queued unit / age / research is refunded. Ported as `World::stop_building`.
+- Farm: its only action is `RGE_Action_Make` (timer = attribute 36). Stop deletes it; the
+  next update re-creates it from the default task and `first_in_stack` sets the timer to a
+  full load again. Food already made stays. The farm is never depleted while its timer
+  keeps being reset. This is the "group the farm with its farmer, press group then S" trick.
+  The entity field `farm_timer` tracks the timer; `resource_left` = timer + made stock.
+- Builder auto-continue: `UnitAIModule::search` doubles the LOS for master 118 (builder),
+  capped at 15 (`GetVisibleUnits`). `next_foundation` now uses that range (was LOS).
+- Groups (`key_down_action`, `RGE_Player::group_objects` / `select_group`): Ctrl+N makes
+  group N (an object is in one group only), N selects, Shift+N adds to the selection,
+  Alt+N selects and centres; 0 is group 10. Client only.
