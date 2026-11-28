@@ -1047,6 +1047,29 @@ impl AoeApp {
         vec![(reg, 0, 0)]
     }
 
+    /// Standing sprite (first frame of every layer) of a building player 1 would place now.
+    fn building_ghost_layers(&mut self, kind: UnitKind) -> Vec<(AtlasRegion, i16, i16)> {
+        let p = self.world.player(PlayerId::PLAYER1);
+        let (civ, age, pcolor) = (p.civ, p.age, p.color_idx);
+        if let Some(assets) = &self.assets {
+            let gid = self.world.stats.building_graphic(civ, kind, age);
+            let mut out = Vec::new();
+            for layer in assets.resolve_graphic(gid) {
+                if layer.is_damage_flame {
+                    continue;
+                }
+                let key = AtlasKey { slp_id: layer.slp_id, frame: 0, player_color: pcolor, flip_x: false };
+                if let Some(reg) = self.atlas.get_or_load(key, Some(assets), Some(kind), None) {
+                    out.push((reg, layer.offset_x, layer.offset_y));
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        vec![(self.atlas.get_procedural_unit(kind, pcolor), 0, 0)]
+    }
+
     fn pick_entity_graphic_id(&self, e: &Entity) -> (i16, AnimPlayback) {
         if e.is_carcass {
             let dg = self.world.stats.get(e.kind).dying_graphic;
@@ -1332,6 +1355,34 @@ impl AoeApp {
             drawn_overlays.push((idx, pos, elev, fog));
         }
 
+        // 3b. Placement ghost: the building's own sprite at the cursor (the original draws
+        // the standing frame of the building to be placed, tinted when it can't go there).
+        if let Some(bkind) = self.build_mode
+            && let Some(pointer) = ui.ctx().pointer_hover_pos()
+            && viewport.contains(pointer)
+        {
+            let wp = screen_to_world_elev(pointer, &self.camera, viewport, &self.world.map);
+            let fp = bkind.footprint();
+            let tile = (
+                (wp.x - fp.0 as f32 * 0.5).round() as i32,
+                (wp.y - fp.1 as f32 * 0.5).round() as i32,
+            );
+            let valid = self.world.map.can_place_building(tile, fp);
+            let pos = Vec2::new(tile.0 as f32 + fp.0 as f32 * 0.5, tile.1 as f32 + fp.1 as f32 * 0.5);
+            let elev = self.world.map.elevation_at_world(pos);
+            let scr = world_to_screen_elev(pos, elev, &self.camera, viewport);
+            let tint = if valid { [1.0, 1.0, 1.0, 0.7] } else { [1.0, 0.35, 0.35, 0.7] };
+            for (reg, ox, oy) in self.building_ghost_layers(bkind) {
+                let dst_x = (scr.x - viewport.min.x)
+                    + (ox as f32 - reg.hotspot_x as f32) * self.camera.zoom;
+                let dst_y = (scr.y - viewport.min.y)
+                    + (oy as f32 - reg.hotspot_y as f32) * self.camera.zoom;
+                let dst_w = reg.width as f32 * self.camera.zoom;
+                let dst_h = reg.height as f32 * self.camera.zoom;
+                push_sprite(&mut instances, &mut batches, reg, [dst_x, dst_y, dst_w, dst_h], tint);
+            }
+        }
+
         // 4. Emit projectile sprites with parabolic arc
         for pr in &self.world.projectiles {
             let pos = pr.prev_pos.lerp(pr.pos, alpha);
@@ -1541,10 +1592,11 @@ impl AoeApp {
                 (wp.y - fp.1 as f32 * 0.5).round() as i32,
             );
             let valid = self.world.map.can_place_building(tile, fp);
+            // The sprite ghost is drawn in the world pass; here only a faint footprint.
             let fill = if valid {
-                Color32::from_rgba_unmultiplied(70, 230, 100, 85)
+                Color32::from_rgba_unmultiplied(70, 230, 100, 25)
             } else {
-                Color32::from_rgba_unmultiplied(235, 65, 65, 95)
+                Color32::from_rgba_unmultiplied(235, 65, 65, 45)
             };
             let stroke = if valid {
                 Color32::from_rgb(100, 255, 120)

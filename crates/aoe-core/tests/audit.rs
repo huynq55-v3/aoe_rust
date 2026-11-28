@@ -232,8 +232,12 @@ fn idle_unit_retaliates_against_ranged_attacker() {
     );
 }
 
+/// `TRIBE_Building_Object::update_production_queue`: a unit only *starts* training while
+/// the player has house room; it then always finishes. So three barracks that start together
+/// with one free slot all deliver (the original overshoots the cap), but a unit queued with
+/// no room waits at 0%.
 #[test]
-fn pop_cap_is_never_exceeded() {
+fn training_starts_only_with_house_room_like_the_original() {
     let mut w = World::new_skirmish(96, 96, 10, None);
     w.players[1].resources.food = 1000.0;
     let mut bks = Vec::new();
@@ -241,7 +245,7 @@ fn pop_cap_is_never_exceeded() {
         let p = walkable_near(&w, w.p1_spawn + Vec2::new(6.0 + 4.0 * i as f32, -6.0));
         bks.push(spawn(&mut w, PlayerId::PLAYER1, UnitKind::Barracks, p));
     }
-    // P1 starts with 3 villagers and cap 4 (one TC).
+    // P1 starts with 3 villagers and cap 4 (one TC): one free slot.
     let cmds: Vec<_> = bks
         .iter()
         .map(|&b| (PlayerId::PLAYER1, Command::Train { building: b, kind: UnitKind::Clubman }))
@@ -249,9 +253,18 @@ fn pop_cap_is_never_exceeded() {
     w.step(&cmds);
     for _ in 0..1000 {
         w.step(&[]);
-        let p = w.player(PlayerId::PLAYER1);
-        assert!(p.pop <= p.pop_cap.max(4), "pop {} > cap {}", p.pop, p.pop_cap);
     }
+    assert_eq!(w.player(PlayerId::PLAYER1).pop, 6, "all three started with room, all finish");
+
+    // Now pop 6 > cap 4: a new job must wait at 0%.
+    w.step(&[(PlayerId::PLAYER1, Command::Train { building: bks[0], kind: UnitKind::Clubman })]);
+    for _ in 0..1000 {
+        w.step(&[]);
+    }
+    let b = w.entity(bks[0]).unwrap();
+    let job = b.train_queue.front().expect("job still queued");
+    assert!(!job.started && job.remaining_sec == job.total_sec, "must wait at 0%: {job:?}");
+    assert_eq!(w.player(PlayerId::PLAYER1).pop, 6);
 }
 
 #[test]

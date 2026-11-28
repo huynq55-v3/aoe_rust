@@ -926,6 +926,11 @@ fn apply_dat_unit(st: &mut UnitStats, u: &aoe_assets::DatUnit, kind: UnitKind) {
     if !kind.is_building() && u.train_time > 0 {
         st.train_time_sec = u.train_time as f32;
     }
+    // For buildings the same DAT field is `build_pts_required` (`tm_co_ob.cpp:64`): build
+    // points, 1 per second per villager (Builder work_rate 1 × task work_val1 1).
+    if kind.is_building() && u.train_time > 0 {
+        st.build_time_sec = u.train_time as f32;
+    }
     if (kind.is_gaia_resource() || kind.is_wildlife())
         && u.resource_storages[0].amount > 0.0
     {

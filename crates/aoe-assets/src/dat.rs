@@ -47,6 +47,22 @@ pub struct DatTerrain {
     pub elevation_graphics: [ElevationGraphic; 19],
 }
 
+/// `RGE_Tile_Set` fields used by map generation (`map.h`, 408 bytes in the DAT).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatTileSet {
+    pub loaded: u8,
+    pub slp_id: i32,
+    pub passable_terrain: u8,
+    pub impassable_terrain: u8,
+    /// `tiles[tile_type].count`: frames per slope type (0 = terrain can't take that slope).
+    pub tile_counts: [i16; 19],
+    pub terrain_to_draw: i16,
+    /// Terrain objects (`obj_types`, `obj_density` per 1000, `obj_placement_flag`).
+    pub obj_types: Vec<i16>,
+    pub obj_density: Vec<i16>,
+    pub obj_placement_flag: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct DatTask {
     pub action_type: i16,
@@ -369,6 +385,10 @@ pub struct DatFile {
     pub version: String,
     pub graphics: HashMap<u16, DatGraphic>,
     pub terrains: Vec<DatTerrain>,
+    /// All 32 `RGE_Map::terrain_types` slots, by terrain id.
+    pub tile_sets: Vec<DatTileSet>,
+    /// `RGE_Game_World::terrains`: per restriction id, a multiplier per terrain (> 0 = passable).
+    pub terrain_restrictions: Vec<Vec<f32>>,
     pub random_maps: Vec<DatRandomMap>,
     pub effects: Vec<DatEffect>,
     pub civs: Vec<DatCiv>,
@@ -399,9 +419,18 @@ impl DatFile {
             return Err(format!("Unsupported DAT version: {version:?}"));
         }
 
+        // Terrain restriction tables (`world->terrains[i][terrain]`: passability/speed).
         let num_tr = r.read_u16()? as usize;
         let num_terrains = r.read_u16()? as usize;
-        r.skip(4 * num_tr + 4 * num_tr * num_terrains)?;
+        r.skip(4 * num_tr)?;
+        let mut terrain_restrictions = Vec::with_capacity(num_tr);
+        for _ in 0..num_tr {
+            let mut row = Vec::with_capacity(num_terrains);
+            for _ in 0..num_terrains {
+                row.push(r.read_f32()?);
+            }
+            terrain_restrictions.push(row);
+        }
 
         let num_pc = r.read_u16()? as usize;
         r.skip(num_pc * 36)?;
@@ -487,8 +516,29 @@ impl DatFile {
         let terrain_block_pos = r.pos;
         r.skip(140)?;
         let mut terrains = Vec::with_capacity(32);
+        let mut tile_sets = Vec::with_capacity(32);
         for i in 0..32 {
             let slot_start = r.pos;
+            {
+                let b = &data[slot_start..slot_start + 408];
+                let i16_at = |o: usize| i16::from_le_bytes([b[o], b[o + 1]]);
+                let mut tile_counts = [0i16; 19];
+                for (k, c) in tile_counts.iter_mut().enumerate() {
+                    *c = i16_at(70 + k * 6);
+                }
+                let n = (i16_at(404).max(0) as usize).min(30);
+                tile_sets.push(DatTileSet {
+                    loaded: b[0],
+                    slp_id: i32::from_le_bytes([b[28], b[29], b[30], b[31]]),
+                    passable_terrain: b[45],
+                    impassable_terrain: b[46],
+                    tile_counts,
+                    terrain_to_draw: i16_at(184),
+                    obj_types: (0..n).map(|k| i16_at(254 + k * 2)).collect(),
+                    obj_density: (0..n).map(|k| i16_at(314 + k * 2)).collect(),
+                    obj_placement_flag: (0..n).map(|k| b[374 + k]).collect(),
+                });
+            }
             let enabled = r.read_u8()? != 0;
             let _random = r.read_u8()?;
             let name = r.read_cstr(13)?;
@@ -580,6 +630,8 @@ impl DatFile {
             version,
             graphics,
             terrains,
+            tile_sets,
+            terrain_restrictions,
             random_maps,
             effects,
             civs,

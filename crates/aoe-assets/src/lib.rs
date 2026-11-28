@@ -10,7 +10,7 @@ pub use dat::{
     DatBuildingExt, DatCiv, DatCombatExt, DatCost, DatEffect, DatEffectCommand, DatFile,
     DatGraphic, DatMissileExt, DatRandomMap, DatRmmElevation, DatRmmLand, DatRmmObject,
     DatRmmTerrain, DatTech,
-    DatMovingExt, DatStaticExt, DatTask, DatTerrain, DatUnit, ElevationGraphic, GraphicDelta,
+    DatMovingExt, DatStaticExt, DatTask, DatTerrain, DatTileSet, DatUnit, ElevationGraphic, GraphicDelta,
 };
 pub use drs::DrsArchive;
 pub use palette::{PLAYER_COLOR_BASES, Palette};

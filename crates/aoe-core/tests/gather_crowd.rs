@@ -1,4 +1,4 @@
-//! Gatherers sharing one resource must not queue behind each other.
+//! Gatherers sharing one resource jam and queue, as in the original game.
 
 use aoe_core::{Command, EntityState, PlayerId, UnitKind, VillagerAction, World};
 use glam::Vec2;
@@ -48,15 +48,23 @@ fn first_work_steps(kind: UnitKind, n: usize, steps: usize) -> Vec<Option<usize>
     first
 }
 
-#[test]
-fn six_foragers_on_one_bush_all_start_quickly() {
-    let first = first_work_steps(UnitKind::BerryBush, 6, 300);
-    // ~4 tiles at 1.1 tiles/s is ~110 steps; allow detours around the bush.
-    assert!(first.iter().all(|f| f.is_some_and(|t| t < 200)), "start steps {first:?}");
+/// Original behaviour: gatherers block each other (obstruction map, no exemption for own
+/// units), so a crowd queues. The front ones start at once; blocked ones wait for room and
+/// start later (or start where they stand once blocked within 0.5 tiles).
+fn assert_queues(first: &[Option<usize>]) {
+    let quick = first.iter().filter(|f| f.is_some_and(|t| t < 200)).count();
+    let waited = first.iter().filter(|f| f.is_none_or(|t| t >= 300)).count();
+    assert!(quick >= 3, "front gatherers should start quickly: {first:?}");
+    assert!(waited >= 1, "a crowd of 6 should jam like the original: {first:?}");
+    assert!(first.iter().all(|f| f.is_some()), "nobody may stay stuck forever: {first:?}");
 }
 
 #[test]
-fn five_lumberjacks_on_one_tree_all_start_quickly() {
-    let first = first_work_steps(UnitKind::Tree, 5, 300);
-    assert!(first.iter().all(|f| f.is_some_and(|t| t < 200)), "start steps {first:?}");
+fn six_foragers_on_one_bush_queue() {
+    assert_queues(&first_work_steps(UnitKind::BerryBush, 6, 3000));
+}
+
+#[test]
+fn six_lumberjacks_on_one_tree_queue() {
+    assert_queues(&first_work_steps(UnitKind::Tree, 6, 3000));
 }

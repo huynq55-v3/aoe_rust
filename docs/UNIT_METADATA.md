@@ -140,6 +140,47 @@ Tên trường theo decomp (`m_s_obj.cpp`, `m_mo_obj.cpp`, `m_ac_obj.cpp`, `m_co
 | 397 | Winsett's_Mom's_Z | 70 | Infantry (6) | 0 | 500 | 8 | 1 | 17 | 0.45×0.45×1.4 | 6:60 2:60 | - | 10 | 15 (0) | 1 | 100 | 373 | 1 | 1 | 1 | 15 | 0 | 0 | - | 0 | -1 | 0.05 | 7 |
 | 398 | Winsett's_baby | 70 | Infantry (6) | 0 | 500 | 3 | 1 | 17 | 0.2×0.2×1.4 | 3:50 | - | 10 | 15 (0) | 1 | 100 | -1 | 1 | 0 | 1 | 15 | 0 | 0 | - | 0 | -1 | 0.05 | 7 |
 
+## Công trình (type 80)
+
+`build_pts` = `build_pts_required`: số điểm xây cần. Mỗi villager xây cộng `work_val1 × work_rate` = 1 điểm/giây (`TRIBE_Action_Build` state 7), nhiều người cộng dồn. Foundation bắt đầu 1 HP, HP tăng theo tỉ lệ điểm xây (`TRIBE_Building_Object::build`).
+
+| id | tên | class | avail | hp | los | coll | arm | atk | range | cost | build_pts | từ | pop (attr 4) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0 | Academy | Building (3) | 0 | 350 | 6 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 200 Wood, 1 attr30 | 60 | 118 | -0 |
+| 12 | Barracks1 | Building (3) | 0 | 350 | 5 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 125 Wood, 1 attr30 | 30 | 118 | -0 |
+| 45 | Dock_1 | Building (3) | 0 | 350 | 5 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 100 Wood, 1 attr30 | 50 | 118 | -0 |
+| 49 | Siege_Workshop | Building (3) | 0 | 350 | 5 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 200 Wood, 1 attr30 | 60 | 118 | -0 |
+| 50 | Farm | Building (3) | 0 | 50 | 4 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 75 Wood, 1 attr30 | 30 | 118 | -0 |
+| 51 | Fence-Wood | Building (3) | 0 | 40 | 2 | 0×0 | - | - | 0 | - | 0 | 118 | -0 |
+| 68 | Granary | Building (3) | 0 | 350 | 5 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 120 Wood, 1 attr30 | 30 | 118 | -0 |
+| 69 | Guard_Tower | Building (3) | 0 | 200 | 10 | 1×1 | 0:0 6:-50 1:-7 3:4 10:-40 | 3:6 | 7 | 150 Stone | 80 | 118 | -0 |
+| 70 | House | Building (3) | 1 | 75 | 3 | 1×1 | 6:-140 4:0 | - | 0 | 30 Wood, 1 attr30 | 20 | 118 | 4 |
+| 71 | Town_Center2 | Building (3) | 0 | 600 | 7 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 200 Wood, 1 attr30 | 60 | 118 | 4 |
+| 72 | Wall_Small | Wall (27) | 0 | 200 | 3 | 0.5×0.5 | 0:0 6:-140 1:-7 3:3 10:-80 | - | 0 | 5 Stone | 7 | 118 | -0 |
+| 79 | Watch_Tower | Building (3) | 0 | 100 | 8 | 1×1 | 0:0 6:-50 1:-7 3:3 10:-40 | 3:3 | 5 | 150 Stone | 80 | 118 | -0 |
+| 82 | Government_Center | Building (3) | 0 | 350 | 6 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 175 Wood, 1 attr30 | 60 | 118 | -0 |
+| 84 | Market1 | Building (3) | 0 | 350 | 5 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 150 Wood, 1 attr30 | 40 | 118 | -0 |
+| 86 | Stable1 | Building (3) | 0 | 350 | 4 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 150 Wood, 1 attr30 | 40 | 118 | -0 |
+| 87 | Range1 | Building (3) | 0 | 350 | 4 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 150 Wood, 1 attr30 | 40 | 118 | -0 |
+| 101 | Stable | Building (3) | 0 | 350 | 4 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 150 Wood, 1 attr30 | 40 | 118 | -0 |
+| 103 | Storage_Pit1 | Building (3) | 0 | 350 | 4 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 120 Wood, 1 attr30 | 30 | 118 | -0 |
+| 104 | Temple1 | Building (3) | 0 | 350 | 4 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 200 Wood, 1 attr30 | 60 | 118 | -0 |
+| 105 | Storage_Pit2 | Building (3) | 0 | 350 | 4 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 120 Wood, 1 attr30 | 30 | 118 | -0 |
+| 109 | Town_Center1 | Building (3) | 0 | 600 | 7 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 200 Wood, 1 attr30 | 60 | 118 | 4 |
+| 110 | Trade_Wkshop | Building (3) | 0 | 75 | 4 | 1×1 | 6:-140 4:0 | - | 0 | 75 Wood, 1 attr30 | 30 | 118 | -0 |
+| 116 | Market2 | Building (3) | 0 | 350 | 5 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 150 Wood, 1 attr30 | 40 | 118 | -0 |
+| 117 | Wall_Med | Wall (27) | 0 | 300 | 3 | 0.5×0.5 | 0:0 6:-140 1:-7 3:4 10:-80 | - | 0 | 5 Stone | 7 | 118 | -0 |
+| 132 | Barracks2 | Building (3) | 0 | 350 | 5 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 125 Wood, 1 attr30 | 30 | 118 | -0 |
+| 133 | Dock_2 | Building (3) | 0 | 350 | 5 | 1.5×1.5 | 6:-140 4:0 | - | 0 | 100 Wood, 1 attr30 | 50 | 118 | -0 |
+| 154 | House1 | Building (3) | 0 | 75 | 3 | 1×1 | 6:-140 4:0 | - | 0 | 30 Wood, 1 attr30 | 20 | 118 | 4 |
+| 155 | Wall_Large | Wall (27) | 0 | 400 | 3 | 0.5×0.5 | 0:0 6:-140 1:-7 3:4 10:-80 | - | 0 | 5 Stone | 7 | 118 | -0 |
+| 199 | Sentry_Tower | Building (3) | 0 | 150 | 9 | 1×1 | 0:0 6:-50 1:-7 3:4 10:-40 | 3:4 | 6 | 150 Stone | 80 | 118 | -0 |
+| 276 | Wonder | Building (3) | 0 | 500 | 4 | 2.5×2.5 | 6:-140 4:0 | - | 0 | 1000 Gold, 1000 Stone, 1000 Wood | 8000 | 118 | -0 |
+| 278 | Guard_Tower2 | Building (3) | 0 | 200 | 10 | 1×1 | 0:0 6:-50 1:-7 3:4 10:-40 | 3:20 | 7 | 150 Stone | 80 | 118 | -0 |
+| 301 | Fence-Stone | Building (3) | 0 | 40 | 2 | 0×0 | - | - | 0 | - | 0 | 118 | -0 |
+| 380 | Hero_Zenobia's_Tower | Building (3) | 0 | 1000 | 11 | 1×1 | 6:-50 1:-7 3:4 10:-40 | 3:40 | 10 | 150 Stone | 80 | 118 | -0 |
+| 383 | Mirror_Tower | Building (3) | 0 | 400 | 17 | 1×1 | 0:0 6:-50 1:-7 3:-4 10:-40 | 2:100 | 17 | 150 Stone | 80 | 118 | -0 |
+
 ## Task của từng unit
 
 Cột `unit` là master **mục tiêu** cụ thể của task (vd 102 = mỏ đá), `-1` thì task áp theo class. Villager chuyển sang master tương ứng (Forager, Lumberjack...) khi nhận task. Attribute: đọc / modifier / trả về / phụ.

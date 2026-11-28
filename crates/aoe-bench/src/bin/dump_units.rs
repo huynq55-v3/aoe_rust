@@ -258,6 +258,19 @@ fn main() {
         writeln!(o).unwrap();
     }
 
+    // Buildings (type 80).
+    let mut buildings: Vec<&DatUnit> = base.units.values().filter(|u| u.unit_type == 80).collect();
+    buildings.sort_by_key(|u| u.id);
+    writeln!(o, "## Công trình (type 80)\n").unwrap();
+    writeln!(o, "`build_pts` = `build_pts_required`: số điểm xây cần. Mỗi villager xây cộng `work_val1 × work_rate` = 1 điểm/giây (`TRIBE_Action_Build` state 7), nhiều người cộng dồn. Foundation bắt đầu 1 HP, HP tăng theo tỉ lệ điểm xây (`TRIBE_Building_Object::build`).\n").unwrap();
+    writeln!(o, "| id | tên | class | avail | hp | los | coll | arm | atk | range | cost | build_pts | từ | pop (attr 4) |").unwrap();
+    writeln!(o, "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|").unwrap();
+    for u in &buildings {
+        let pop: f32 = u.resource_storages.iter().filter(|r| r.resource_type == 4).map(|r| r.amount).sum();
+        writeln!(o, "| {} | {} | {} ({}) | {} | {} | {} | {}×{} | {} | {} | {} | {} | {} | {} | {} |", u.id, u.name, class_name(u.class), u.class, u.static_ext.available, u.hp, u.los, u.collision_size.0, u.collision_size.1, pairs(&u.armors), pairs(&u.attacks), u.max_range, cost(u), u.train_time, u.train_location, pop).unwrap();
+    }
+    writeln!(o).unwrap();
+
     writeln!(o, "## Task của từng unit\n").unwrap();
     writeln!(o, "Cột `unit` là master **mục tiêu** cụ thể của task (vd 102 = mỏ đá), `-1` thì task áp theo class. Villager chuyển sang master tương ứng (Forager, Lumberjack...) khi nhận task. Attribute: đọc / modifier / trả về / phụ.\n").unwrap();
     for u in &units {

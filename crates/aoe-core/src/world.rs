@@ -52,6 +52,10 @@ pub struct TrainJob {
     pub kind: TrainJobKind,
     pub total_sec: f32,
     pub remaining_sec: f32,
+    /// A unit job only starts (its `TRIBE_Action_Make_Obj` is created) when the player has
+    /// room; until then it stays at 0%. Once started it always finishes.
+    #[serde(default)]
+    pub started: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,8 +106,6 @@ pub struct Entity {
     pub ai_accum_ms: u32,
     /// Timer for periodic AI scans (lion).
     pub ai_scan_ms: u32,
-    /// Spot on the resource's perimeter this gatherer is heading to: (resource, point).
-    pub work_slot: Option<(EntityId, Vec2)>,
     /// Set when the gatherer got blocked close to this resource; it may then work from where
     /// it stands (original arrival rule, see `BLOCKED_ARRIVE_GAP`).
     pub work_contact: Option<EntityId>,
@@ -124,12 +126,6 @@ impl Entity {
 
     pub fn is_idle(&self) -> bool {
         matches!(self.state, EntityState::Idle)
-    }
-
-    /// Standing still while gathering or building.
-    pub fn is_stationary_worker(&self) -> bool {
-        matches!(self.state, EntityState::Gather { .. } | EntityState::Build(_))
-            && self.vel.length_squared() < 0.01
     }
 
     /// Gaia static resources (trees, mines, bushes) do nothing on their own until they
@@ -265,8 +261,6 @@ const WORK_TOUCH_GAP: f32 = 0.1;
 const BLOCKED_ARRIVE_GAP: f32 = 0.5;
 /// Ticks without progress that count as "blocked" for the rule above.
 const BLOCKED_ARRIVE_TICKS: u16 = 3;
-/// Minimum spacing between work spots on a resource's perimeter (villager is 0.4 wide).
-const WORK_SLOT_SPACING: f32 = 0.55;
 
 /// `RGE_Static_Object::distance_to_object`: gap between two axis-aligned boxes with
 /// half-extents `ra` and `rb`.
@@ -588,7 +582,8 @@ impl World {
 
         let max_hp = self.stats_for(owner).get(kind).max_hp;
         let initial_hp = if kind.is_building() && build_progress < 1.0 {
-            (max_hp * 0.1).max(10.0)
+            // `TRIBE_Building_Object::setup`: a foundation starts at 1 HP.
+            (max_hp * build_progress).max(1.0)
         } else {
             max_hp
         };
@@ -646,7 +641,6 @@ impl World {
             notify: Vec::new(),
             ai_accum_ms: 0,
             ai_scan_ms: 0,
-            work_slot: None,
             work_contact: None,
         });
         self.id_to_index.insert(id, idx);
@@ -1216,6 +1210,7 @@ impl World {
                     kind: TrainJobKind::Unit(*kind),
                     total_sec,
                     remaining_sec: total_sec,
+                    started: false,
                 });
             }
             Command::AdvanceAge { town_center } => {
@@ -1242,6 +1237,7 @@ impl World {
                     kind: TrainJobKind::AdvanceAge(next_age),
                     total_sec,
                     remaining_sec: total_sec,
+                    started: false,
                 });
             }
             Command::SetRally { building, target } => {
@@ -1309,10 +1305,21 @@ impl World {
                 }
             }
             TrainJobKind::Unit(ukind) => {
+                // `TRIBE_Building_Object::update_production_queue` (`t_b_obj.cpp:976`):
+                // the make action is only created while population < limit and population
+                // headroom (house space) > 0; otherwise the queue waits at 0% ("need
+                // houses"). `TRIBE_Action_Make_Obj::update` then never checks population, so a
+                // started unit finishes and spawns even if houses were lost meanwhile.
+                if !front.started {
+                    if pop >= pop_cap {
+                        return;
+                    }
+                    front.started = true;
+                }
                 if front.remaining_sec > 0.0 {
                     front.remaining_sec = (front.remaining_sec - dt).max(0.0);
                 }
-                if front.remaining_sec <= 0.0 && pop < pop_cap {
+                if front.remaining_sec <= 0.0 {
                     b.train_queue.pop_front();
                     let (near, footprint, rally) = (b.pos, b.kind.footprint(), b.rally_point);
                     let spawn_pos = self.find_spawn_pos_around(near, footprint);
@@ -2003,11 +2010,12 @@ impl World {
                         }
                     } else {
                         self.entities[idx].villager_action = VillagerAction::Walking;
-                        let goal = if t_kind == UnitKind::Farm {
-                            t_pos
-                        } else {
-                            self.work_slot_for(idx, target, t_pos, extent, nearby_buf)
-                        };
+                        // Original: the gather action moves toward the target object itself
+                        // (`RGE_Action_Gather` → move-to-object, `work_range` 0). Gatherers
+                        // block each other on the obstruction map, so crowds jam like in the
+                        // original; a blocked villager within 0.5 tiles starts working
+                        // from where it stands (see `BLOCKED_ARRIVE_GAP`).
+                        let goal = t_pos;
                         if self.entities[idx].path.is_empty() {
                             let p = find_path(&self.map, pos, goal, 700);
                             self.entities[idx].path = VecDeque::from(p);
@@ -2053,7 +2061,6 @@ impl World {
                 from_hunt,
             } => {
                 self.entities[idx].villager_action = VillagerAction::Carrying;
-                self.entities[idx].work_slot = None;
                 self.entities[idx].work_contact = None;
                 let pos = self.entities[idx].pos;
                 let drop_idx = self.entity_index(dropoff).filter(|&di| {
@@ -2181,7 +2188,9 @@ impl World {
                     e.villager_role = VillagerRole::Builder;
                     e.villager_action = VillagerAction::Proceeding;
                     let work_mult = self.stats_for(owner).work.build;
-                    let btime = self.stats_for(owner).get(bkind).build_time_sec.max(4.0);
+                    // `TRIBE_Action_Build` state 7: work_val1 × work_rate × dt build points
+                    // per builder; done at `build_pts_required` (`TRIBE_Building_Object::build`).
+                    let btime = self.stats_for(owner).get(bkind).build_time_sec.max(0.001);
                     if self.entities[b_idx].build_progress < 1.0 {
                         let delta = (self.clock.dt * work_mult) / btime;
                         let next_p = (self.entities[b_idx].build_progress + delta).min(1.0);
@@ -2540,70 +2549,6 @@ impl World {
     }
 
     /// Another own villager gathering `target` holds or is heading to `spot`.
-    fn work_spot_taken(&self, idx: usize, target: EntityId, spot: Vec2, nearby: &[usize]) -> bool {
-        let me = &self.entities[idx];
-        nearby.iter().any(|&oi| {
-            let o = &self.entities[oi];
-            oi != idx
-                && o.owner == me.owner
-                && matches!(o.state, EntityState::Gather { target: t, .. } if t == target)
-                && (o.pos.distance(spot) < 0.45
-                    || o.work_slot.is_some_and(|(t, s)| t == target && s.distance(spot) < 0.3))
-        })
-    }
-
-    /// Picks (and remembers) a free spot on the resource's perimeter so gatherers spread
-    /// around it instead of queueing behind each other at its centre.
-    fn work_slot_for(
-        &mut self,
-        idx: usize,
-        target: EntityId,
-        t_pos: Vec2,
-        extent: f32,
-        nearby_buf: &mut Vec<usize>,
-    ) -> Vec2 {
-        let tile_r = self.stats.get(self.entities[idx].kind).radius.clamp(0.22, 0.36);
-        let half = extent + tile_r + 0.03;
-        // Gatherers heading here from afar are not in this query, so a spot can be picked
-        // twice; the loser re-picks once it gets close and sees the spot taken.
-        self.spatial.query_radius(t_pos, half + 1.0, nearby_buf);
-        if let Some((t, s)) = self.entities[idx].work_slot
-            && t == target
-            && !self.work_spot_taken(idx, target, s, nearby_buf)
-        {
-            return s;
-        }
-        let pos = self.entities[idx].pos;
-        let per_side = ((2.0 * half / WORK_SLOT_SPACING).ceil() as usize).max(2);
-        let step = 2.0 * half / per_side as f32;
-        let mut best: Option<(f32, Vec2)> = None;
-        for side in 0..4 {
-            for i in 0..per_side {
-                let along = -half + i as f32 * step;
-                let off = match side {
-                    0 => Vec2::new(along, -half),
-                    1 => Vec2::new(half, along),
-                    2 => Vec2::new(-along, half),
-                    _ => Vec2::new(-half, -along),
-                };
-                let spot = t_pos + off;
-                if !self.map.is_walkable(spot.x.floor() as i32, spot.y.floor() as i32) {
-                    continue;
-                }
-                let taken = self.work_spot_taken(idx, target, spot, nearby_buf);
-                let score = pos.distance(spot) + if taken { 4.0 } else { 0.0 };
-                if best.is_none_or(|(b, _)| score < b) {
-                    best = Some((score, spot));
-                }
-            }
-        }
-        let spot = best.map_or(t_pos, |(_, s)| s);
-        if self.entities[idx].work_slot.is_none_or(|(t, s)| t != target || s != spot) {
-            self.entities[idx].work_slot = Some((target, spot));
-            self.entities[idx].path.clear();
-        }
-        spot
-    }
 
     #[inline]
     fn effective_move_speed(&self, idx: usize) -> f32 {
@@ -2792,11 +2737,6 @@ impl World {
             }
             let o = &self.entities[oi];
             if !o.kind.is_mobile() || o.is_dying() || o.is_carcass {
-                continue;
-            }
-            // Own units standing at work (gathering, building) do not block (engine choice;
-            // the original hard-blocks them via the obstruction map).
-            if o.owner == owner && o.is_stationary_worker() {
                 continue;
             }
             let o_pos = o.pos;
