@@ -71,9 +71,6 @@ pub struct AoeApp {
     build_menu_open: bool,
     /// Wall placement: tile where the drag started.
     wall_drag_start: Option<(i32, i32)>,
-    /// Chat line (Enter): cheat codes when the game allows them.
-    chat_open: bool,
-    chat_text: String,
     attack_move_mode: bool,
     drag_start: Option<Pos2>,
     suppress_next_primary_click: bool,
@@ -152,8 +149,6 @@ impl AoeApp {
             build_mode: None,
             build_menu_open: false,
             wall_drag_start: None,
-            chat_open: false,
-            chat_text: String::new(),
             attack_move_mode: false,
             drag_start: None,
             suppress_next_primary_click: false,
@@ -271,12 +266,7 @@ impl AoeApp {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context, frame_dt: f32) {
-        if ctx.wants_keyboard_input() || self.chat_open {
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-            self.chat_open = true;
-            self.chat_text.clear();
+        if ctx.wants_keyboard_input() {
             return;
         }
         let pan_speed = 760.0 / self.camera.zoom;
@@ -2060,7 +2050,7 @@ impl AoeApp {
                     );
                     ui.add_space(8.0);
                     ui.checkbox(&mut self.lobby_config.cheats, "Cheat mode")
-                        .on_hover_text("In game press Enter and type \"resource\": +1000 of each resource");
+                        .on_hover_text("Adds a +1000 resources button to the top bar");
                 });
 
                 // Right column: Players & Civilizations
@@ -2197,6 +2187,10 @@ impl AoeApp {
                     ui.separator();
                     ui.label(format!("Pop: {}/{}", p1.pop, p1.pop_cap));
                     ui.separator();
+                    if self.world.config.cheats && ui.button("+1000 all").clicked() {
+                        self.pending_commands
+                            .push((PlayerId::PLAYER1, Command::Cheat { code: "resource".into() }));
+                    }
 
                     let age_text = if let Some(next_age) = p1.researching_age {
                         format!("{} -> {}", p1.age.display_name(), next_age.display_name())
@@ -2626,33 +2620,6 @@ impl eframe::App for AoeApp {
                 let alpha = (self.sim_accumulator / self.world.step_seconds()).clamp(0.0, 1.0);
                 self.render_world(ui, viewport, alpha);
             });
-
-        if self.chat_open {
-            egui::Area::new(egui::Id::new("chat_line"))
-                .anchor(egui::Align2::LEFT_BOTTOM, [12.0, -190.0])
-                .show(ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("Chat:");
-                            let r = ui.add(egui::TextEdit::singleline(&mut self.chat_text).desired_width(320.0));
-                            r.request_focus();
-                            let (enter, esc) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-                            if enter {
-                                let text = self.chat_text.trim().to_string();
-                                if !text.is_empty() {
-                                    if self.world.config.cheats && text.eq_ignore_ascii_case("resource") {
-                                        self.set_notice("Cheat: +1000 food, wood, gold, stone");
-                                    }
-                                    self.pending_commands.push((PlayerId::PLAYER1, Command::Cheat { code: text }));
-                                }
-                                self.chat_open = false;
-                            } else if esc {
-                                self.chat_open = false;
-                            }
-                        });
-                    });
-                });
-        }
 
         if let Some(winner) = self.world.winner {
             egui::Window::new("Match Finished")

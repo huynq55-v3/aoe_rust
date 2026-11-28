@@ -23,7 +23,7 @@ pub enum Command {
     Heal { units: Vec<EntityId>, target: EntityId },
     /// `TRIBE_Command_Build_Wall`: a line of wall foundations between two tiles.
     BuildWall { builders: Vec<EntityId>, from: (i32, i32), to: (i32, i32) },
-    /// Chat cheat (only with `GameConfig::cheats`): "resource" gives 1000 of each resource.
+    /// Cheat (only with `GameConfig::cheats`): "resource" gives 1000 of each resource.
     Cheat { code: String },
     /// Delete key (`TRIBE_Command::do_command_cancel_build` → `cancel_object`): a foundation
     /// is cancelled with a partial refund, anything else just dies.

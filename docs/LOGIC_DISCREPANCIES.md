@@ -824,5 +824,5 @@ Ported from `tech.cpp` (`TRIBE_Player_Tech`), `do_command_research`, `TRIBE_Acti
   consume a random number); the Hunter (122) has 80. Without a DAT there is no roll.
 - **Stop on a building:** `TRIBE_Action_Make_Tech::stop` cancels the research with a full
   refund (`cancel_research(id, 1)`).
-- **Cheat mode** (lobby checkbox, `GameConfig::cheats`): press Enter and type `resource` for
-  +1000 of each resource. This is the user's own code, not the original cheats.
+- **Cheat mode** (lobby checkbox, `GameConfig::cheats`): a "+1000 all" button in the top bar
+  adds 1000 of each resource. This is a project feature, not one of the original cheats.
