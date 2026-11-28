@@ -12,6 +12,8 @@ pub enum TerrainKind {
     Desert,
     Water,
     DeepWater,
+    /// DAT terrain 4: walkable ford, drawn with the water tiles (`terrain_to_draw` 1).
+    Shallows,
 }
 
 impl TerrainKind {
@@ -21,6 +23,7 @@ impl TerrainKind {
             TerrainKind::Water => 1,
             TerrainKind::Desert => 6,
             TerrainKind::DeepWater => 22,
+            TerrainKind::Shallows => 1,
         }
     }
 
@@ -30,6 +33,7 @@ impl TerrainKind {
             TerrainKind::Desert => 15000,
             TerrainKind::Water => 15002,
             TerrainKind::DeepWater => 15003,
+            TerrainKind::Shallows => 15002,
         }
     }
 
@@ -43,6 +47,7 @@ impl TerrainKind {
             TerrainKind::Desert => [186, 152, 92],
             TerrainKind::Water => [38, 92, 168],
             TerrainKind::DeepWater => [22, 60, 128],
+            TerrainKind::Shallows => [88, 138, 190],
         }
     }
 }
@@ -53,7 +58,7 @@ pub struct TileMap {
     pub height: usize,
     pub terrain: Vec<TerrainKind>,
     pub tile_variant: Vec<u8>,
-    /// Per-vertex elevation `(width + 1) * (height + 1)` in `0..=3`.
+    /// Per-vertex elevation `(width + 1) * (height + 1)` (RMM tile heights reach 4+).
     pub vertex_elev: Vec<u8>,
     /// Tiles impassable to mobile units (water, trees, mines, non-farm buildings).
     pub blocked: Vec<bool>,
@@ -67,6 +72,20 @@ pub struct SpawnSpec {
     pub kind: UnitKind,
     pub pos: Vec2,
     pub variant: u8,
+}
+
+impl TerrainKind {
+    /// Simulation/drawing class of a DAT terrain id (`terrain_to_draw` for the ones without
+    /// their own tiles: forests draw as grass or desert, beach as desert, shallows as water).
+    pub fn from_dat_terrain(id: u8) -> Self {
+        match id {
+            2 | 6 | 13 | 14 => TerrainKind::Desert,
+            1 | 3 | 15 => TerrainKind::Water,
+            22 => TerrainKind::DeepWater,
+            4 => TerrainKind::Shallows,
+            _ => TerrainKind::Grass,
+        }
+    }
 }
 
 impl TileMap {
@@ -320,6 +339,90 @@ impl TileMap {
                 break;
             }
         }
+    }
+
+    /// Builds the map and start objects from the original random map generator
+    /// (`crate::rmm`). Objects the simulation has no kind for (fish, birds, decorations,
+    /// alligators) are dropped; destroyed objects are skipped.
+    pub fn from_rmm(rmm: &crate::rmm::RmmMap, stats: &crate::types::UnitStatsTable, seed: u64) -> (Self, Vec<SpawnSpec>, Vec<Vec2>) {
+        let (w, h) = (rmm.width, rmm.height);
+        let mut map = Self::new(w, h);
+        for i in 0..w * h {
+            let kind = TerrainKind::from_dat_terrain(rmm.terrain[i]);
+            map.terrain[i] = kind;
+            map.blocked[i] = kind.is_water();
+            let mut v = (i as u64 ^ seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            v ^= v >> 29;
+            map.tile_variant[i] = v as u8;
+        }
+        // A vertex takes the highest of its (up to four) tiles, so the lower tile next to a
+        // higher one is drawn as the slope (`RGE_Map::get_tile_type`).
+        let vw = w + 1;
+        for vy in 0..=h {
+            for vx in 0..=w {
+                let mut hv = 0u8;
+                for ty in vy.saturating_sub(1)..=vy.min(h - 1) {
+                    for tx in vx.saturating_sub(1)..=vx.min(w - 1) {
+                        hv = hv.max(rmm.heights[ty * w + tx]);
+                    }
+                }
+                map.vertex_elev[vy * vw + vx] = hv;
+            }
+        }
+        map.smooth_elevations();
+
+        let mut spawns = Vec::new();
+        let n = rmm.land_origins.len();
+        let mut player_spawns: Vec<Option<Vec2>> = vec![None; n];
+        for o in rmm.objects.iter().filter(|o| o.alive) {
+            let pos = Vec2::new(o.x, o.y);
+            let tile = (o.x.floor() as i32, o.y.floor() as i32);
+            let (kind, variant) = if o.owner > 0 {
+                match o.master_id {
+                    109 => (UnitKind::TownCenter, 0),
+                    83 => (UnitKind::Villager, 0),
+                    _ => continue,
+                }
+            } else {
+                match o.master_id {
+                    59 => (UnitKind::BerryBush, 0),
+                    66 => (UnitKind::GoldMine, 0),
+                    102 => (UnitKind::StoneMine, 0),
+                    65 => (UnitKind::Gazelle, 0),
+                    48 => (UnitKind::Elephant, 0),
+                    126 => (UnitKind::Lion, 0),
+                    id => match stats.tree_variant_ids.iter().position(|&t| t == id) {
+                        Some(v) => (UnitKind::Tree, v as u8),
+                        None => continue,
+                    },
+                }
+            };
+            let owner = PlayerId(o.owner);
+            if kind.is_building() {
+                let fp = kind.footprint();
+                let tl = ((o.x - fp.0 as f32 * 0.5).round() as i32, (o.y - fp.1 as f32 * 0.5).round() as i32);
+                map.set_building_footprint(tl, fp, kind, true);
+                if kind == UnitKind::TownCenter
+                    && let Some(slot) = player_spawns.get_mut(o.owner as usize - 1)
+                    && slot.is_none()
+                {
+                    *slot = Some(pos);
+                }
+            } else if matches!(kind, UnitKind::Tree | UnitKind::BerryBush | UnitKind::GoldMine | UnitKind::StoneMine) {
+                let Some(i) = map.idx(tile.0, tile.1) else { continue };
+                if map.blocked[i] {
+                    continue;
+                }
+                map.blocked[i] = true;
+            }
+            spawns.push(SpawnSpec { owner, kind, pos, variant });
+        }
+        let player_spawns = player_spawns
+            .into_iter()
+            .zip(&rmm.land_origins)
+            .map(|(p, &(x, y))| p.unwrap_or(Vec2::new(x as f32 + 0.5, y as f32 + 0.5)))
+            .collect();
+        (map, spawns, player_spawns)
     }
 
     /// Generates an authentic Rise of Rome map (`HillCountry` zero-water default, `1..=8` players).

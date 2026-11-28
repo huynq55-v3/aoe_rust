@@ -591,14 +591,26 @@ mặc định, không dùng cho game thường. Ánh xạ: `maps[map_type]` theo
 | Civ random | `rand()*16/0x7FFF + 1` từ RNG của game (`tribegam.cpp:2865`) | ChaCha8 theo seed, seed cố định nên luôn ra Sumerian | **Đã sửa:** dùng đúng công thức với `MsvcRand`. Seed người dùng được trộn SplitMix trước `srand`, vì `rand()` MSVC với seed nhỏ luôn ra Egyptian |
 | Vị trí người chơi | `calc_land_start` placement 2: random trong `[edge, size-edge)`, loại ô vuông giữa map `size/2 ± 0.9·r`, cách nhau ≥ `r = (size-2·edge)/√n` (×0.9 / ×0.8 khi nhiều người) | 2 người gán cứng: P1 `(18, size-21)` (góc 9 giờ), P2 góc đối diện. Từ 3 người: vòng tròn | **Đã sửa:** port `calc_land_start`, giữ bug quét lại từ land đầu và ghi đè land trước |
 | Kích thước | Huge 200 | 180 | **Đã sửa** |
-| Mọc đất (land) | `rmm_land`: mỗi player một land mọc từ gốc (`base_square_radius` 7, `land_avoidance_tiles` 8–10, % đất `grown_land_percent`), zone, mép map `map_edge_buffer` / fade | Không có | Chưa |
-| Terrain | `rmm_terr`: các cụm terrain theo % / clumps / spacing / base terrain (rừng 20%, sa mạc 3%...) | Value noise theo ngưỡng | Chưa |
-| Elevation | `rmm_elev` + cliff (`rmm_clif`), shallow (`rmm_shal`) | Value noise 0..3 | Chưa |
-| Object | `rmm_obj`: theo bảng DAT, mỗi entry đặt `number_of_groups` nhóm × `per_group ± variance` trong vành `[inner, outer]` quanh gốc land của từng player (`land_id` 1), hoặc toàn map (`land_id -1`), hoặc cách mọi player ≥ inner (`-2`). Ví dụ: TC 1, villager 3 tại 2–4, đá 2×7 tại 10–35, vàng 9 tại 14–18 và 9 tại 20–40, quả 7±1 tại 7–16 và 6±1 tại 18–40, hươu 6±2 tại 12–40, voi 2±1 tại 10–40, 5 loại cây × 2 tại 8–22, sư tử 6 nhóm cách người chơi ≥ 18 | Đặt theo góc lệch cố định quanh TC, khoảng cách tự chọn (quả 7.8–10.5, vàng 11.5–15.5...). Thêm mỏ tranh chấp giữa map và nhiều cụm tài nguyên trung lập **không có trong gốc** | Chưa |
-| Loại map | 9 loại (có đảo, ven biển, Địa Trung Hải, Narrows) | 4 loại tự định nghĩa | Chưa |
+| Mọc đất (land) | `rmm_land`: mỗi player một land mọc từ gốc (`base_square_radius` 7, `land_avoidance_tiles` 8–10, % đất `grown_land_percent`), zone, mép map `map_edge_buffer` / fade | `rmm.rs` `land_generate` | **Đã port** (kể cả đổi chỗ đồng minh khi không random vị trí, tường/zone ngẫu nhiên của TRIBE, đảo phụ, hồ Mediterranean) |
+| Terrain | `rmm_terr`: các cụm terrain theo % / clumps / spacing / base terrain (rừng 20%, sa mạc 3%...) | `rmm.rs` `terrain_generate` + `clean_terrain`, `check_borders` (bãi biển) | **Đã port**, có hệ số clumps theo diện tích và biến thể rừng/palm ngẫu nhiên của TRIBE |
+| Elevation | `rmm_elev` + cliff (`rmm_clif`), shallow (`rmm_shal`) | `rmm.rs`: elevation 4 tầng cứng trong `add_elevation_module` + `clean_elevation`; cliff (`rand() > 0x1fff`); shallow nối các player qua nước | **Đã port**. Cliff hiện chỉ là terrain 16 rồi đổi lại thành cỏ như TRIBE `generate`; object cliff chưa có (sim chưa có loại object này) |
+| Object | `rmm_obj`: theo bảng DAT, mỗi entry đặt `number_of_groups` nhóm × `per_group ± variance` trong vành `[inner, outer]` quanh gốc land của từng player (`land_id` 1), hoặc toàn map (`land_id -1`), hoặc cách mọi player ≥ inner (`-2`). Ví dụ: TC 1, villager 3 tại 2–4, đá 2×7 tại 10–35, vàng 9 tại 14–18 và 9 tại 20–40, quả 7±1 tại 7–16 và 6±1 tại 18–40, hươu 6±2 tại 12–40, voi 2±1 tại 10–40, 5 loại cây × 2 tại 8–22, sư tử 6 nhóm cách người chơi ≥ 18 | `rmm.rs` `objects_generate`: đúng `place_land_objects` / `place_objects` / `place_avoid_objects`, nhóm và cluster, `check_placement`, zone map theo terrain restriction, cây/trang trí theo terrain (`create_terrain_object`) | **Đã port**. Cá, chim, cá sấu, trang trí vẫn được sinh (để RNG khớp) nhưng bị bỏ khi chuyển sang `World` vì sim chưa có loại đó |
+| Loại map | 9 loại (có đảo, ven biển, Địa Trung Hải, Narrows) | `rmm::generate` nhận cả 9 chỉ số; `MapType` của config mới có 4 | Generator **đã đủ**; config/client chưa mở 5 loại còn lại |
 
-Đề xuất: port nguyên RMM (`rmm_base/land/terr/elev/clif/shal/obj`, khoảng 4.700 dòng C) chạy trên
-dữ liệu `DatFile::random_maps` và `MsvcRand`. Như vậy map sinh ra khớp với game gốc theo seed.
+**Đã port (2026-11-28):** `crates/aoe-core/src/rmm.rs` chạy `map_generate2` trên
+`DatFile::random_maps`, `tile_sets`, `terrain_restrictions` và một luồng `MsvcRand` theo đúng thứ tự
+gọi gốc: `srand(seed)` trước init và trước generate, `rand()` sau mỗi module, `rand()+srand()` trong
+`RGE_Static_Object::setup` của mọi object, `rand()` hướng mặt của unit động, `build(10000)` và
+`check_destructables` của building. Các bug gốc được giữ và đánh dấu trong code (ví dụ
+`link_stack_randomly` của elevation, `remove_area` của elevation, `land_size` lưu theo zone).
+`World::new` dùng RMM khi có DAT; không có DAT thì vẫn dùng bộ sinh value noise cũ.
+
+Còn lệch:
+- Chưa đối chiếu được từng byte với game gốc vì chưa có dump map từ bản gốc. Cần một trace
+  (terrain + object theo seed) để xác nhận.
+- Vertex elevation của client lấy max 4 ô kề, rồi qua `smooth_elevations`, nên dáng dốc có thể
+  khác `get_tile_type` ở chỗ yên ngựa.
+- Mỗi ô chỉ giữ một tài nguyên tĩnh; object thứ hai trên cùng ô bị bỏ.
 
 ### 10.2 [P2] Thiếu nội dung
 Chưa có: nước và tàu, cá, vách đá (cliff), tường, priest và convert, siege, ruins/artifact, trade,

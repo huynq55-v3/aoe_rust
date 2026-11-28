@@ -26,6 +26,9 @@ pub struct DatGraphic {
     pub frame_duration: f32,
     pub replay_delay: f32,
     pub mirroring_mode: i8,
+    /// `RGE_Sprite::flags` (bit 1 = random facing on creation, `move_obj.cpp:153`).
+    #[serde(default)]
+    pub flags: u8,
     pub deltas: Vec<GraphicDelta>,
 }
 
@@ -57,10 +60,12 @@ pub struct DatTileSet {
     /// `tiles[tile_type].count`: frames per slope type (0 = terrain can't take that slope).
     pub tile_counts: [i16; 19],
     pub terrain_to_draw: i16,
-    /// Terrain objects (`obj_types`, `obj_density` per 1000, `obj_placement_flag`).
+    /// Terrain objects (`obj_types`, `obj_density` per 1000, `obj_placement_flag`): all 30
+    /// slots; the first `num_obj_type` are in use.
     pub obj_types: Vec<i16>,
     pub obj_density: Vec<i16>,
     pub obj_placement_flag: Vec<u8>,
+    pub num_obj_type: i16,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -470,7 +475,7 @@ impl DatFile {
             let speed_mult = r.read_f32()?;
             let frame_duration = r.read_f32()?;
             let replay_delay = r.read_f32()?;
-            let _seq_type = r.read_u8()?;
+            let flags = r.read_u8()?;
             let id = r.read_u16()?;
             let mirroring_mode = r.read_i8()?;
 
@@ -507,6 +512,7 @@ impl DatFile {
                     frame_duration,
                     replay_delay,
                     mirroring_mode,
+                    flags,
                     deltas,
                 },
             );
@@ -526,7 +532,7 @@ impl DatFile {
                 for (k, c) in tile_counts.iter_mut().enumerate() {
                     *c = i16_at(70 + k * 6);
                 }
-                let n = (i16_at(404).max(0) as usize).min(30);
+                let n = i16_at(404);
                 tile_sets.push(DatTileSet {
                     loaded: b[0],
                     slp_id: i32::from_le_bytes([b[28], b[29], b[30], b[31]]),
@@ -534,9 +540,10 @@ impl DatFile {
                     impassable_terrain: b[46],
                     tile_counts,
                     terrain_to_draw: i16_at(184),
-                    obj_types: (0..n).map(|k| i16_at(254 + k * 2)).collect(),
-                    obj_density: (0..n).map(|k| i16_at(314 + k * 2)).collect(),
-                    obj_placement_flag: (0..n).map(|k| b[374 + k]).collect(),
+                    obj_types: (0..30).map(|k| i16_at(254 + k * 2)).collect(),
+                    obj_density: (0..30).map(|k| i16_at(314 + k * 2)).collect(),
+                    obj_placement_flag: (0..30).map(|k| b[374 + k]).collect(),
+                    num_obj_type: n,
                 });
             }
             let enabled = r.read_u8()? != 0;

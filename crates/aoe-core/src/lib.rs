@@ -5,6 +5,7 @@ pub mod fog;
 pub mod map;
 pub mod pathfinding;
 pub mod prof;
+pub mod rmm;
 pub mod sim;
 pub mod tech;
 pub mod types;

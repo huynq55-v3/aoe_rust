@@ -318,12 +318,34 @@ impl World {
         let placement_edge = dat
             .and_then(|d| d.random_maps.get(config.map_type.dat_index()))
             .map_or(10, |m| m.land_placement_edge);
-        let (map, spawns, player_spawns) = TileMap::generate(
-            &config,
-            stats.tree_variant_graphics.len(),
-            map_seed,
-            placement_edge,
-        );
+        // With the DAT the original random map generator runs (`RGE_Map::map_generate2`);
+        // without it the approximate procedural generator stands in.
+        let rmm = dat.and_then(|d| {
+            let players: Vec<crate::rmm::RmmPlayer> = config
+                .players
+                .iter()
+                .take(num_players)
+                .zip(&civs)
+                .map(|(slot, civ)| crate::rmm::RmmPlayer { civ_index: civ.dat_civ_index(), team: slot.team })
+                .collect();
+            crate::rmm::generate(&crate::rmm::RmmParams {
+                dat: d,
+                size: config.map_size.tiles() as i32,
+                map_type: config.map_type.dat_index() as u8,
+                players: &players,
+                seed: map_seed,
+                fixed_positions: !config.randomize_positions,
+            })
+        });
+        let (map, spawns, player_spawns) = match &rmm {
+            Some(r) => TileMap::from_rmm(r, &stats, config.seed),
+            None => TileMap::generate(
+                &config,
+                stats.tree_variant_graphics.len(),
+                map_seed,
+                placement_edge,
+            ),
+        };
         let fog = FogOfWar::new(map.width, map.height, num_players, config.reveal_mode);
         let spatial = SpatialGrid::new(map.width, map.height);
 
@@ -591,9 +613,13 @@ impl World {
         if kind == UnitKind::Farm && !owner.is_gaia() {
             // Player attribute 36 (250, +civ effects), `RGE_Action_Make`.
             initial_res = self.stats_for(owner).work.farm_food;
-        } else if kind == UnitKind::Tree && variant < 5 {
-            // Forest trees hold 40 wood, open/straggler trees hold 75 wood
-            initial_res = 40.0;
+        } else if kind == UnitKind::Tree {
+            if let Some(&wood) = self.stats.tree_variant_wood.get(variant as usize) {
+                initial_res = wood;
+            } else if variant < 5 {
+                // Forest trees hold 40 wood, open/straggler trees hold 75 wood
+                initial_res = 40.0;
+            }
         }
 
         let rally_point = pos + Vec2::new(0.0, 2.5);

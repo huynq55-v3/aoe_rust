@@ -246,6 +246,10 @@ pub struct GameConfig {
     /// original then also skips the civ bonus.
     #[serde(default)]
     pub full_tech_tree: bool,
+    /// Lobby "randomize positions": off keeps allies' lands next to each other
+    /// (`add_land_module` team swap, `fixed_position = !randomizePositions()`).
+    #[serde(default)]
+    pub randomize_positions: bool,
     /// Simulation-loop settings: step length, speed, unit-AI schedule.
     #[serde(default)]
     pub sim: crate::sim::SimConfig,
@@ -277,6 +281,7 @@ impl Default for GameConfig {
             no_walls_or_towers: false,
             bronze_age_combat_only: false,
             full_tech_tree: false,
+            randomize_positions: false,
             sim: crate::sim::SimConfig::default(),
         }
     }

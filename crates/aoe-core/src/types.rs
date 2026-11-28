@@ -528,6 +528,10 @@ pub struct UnitStatsTable {
     entries: Vec<UnitStats>,
     pub villager_roles: [VillagerTaskGraphics; 7],
     pub tree_variant_graphics: Vec<i16>,
+    /// DAT unit id of each tree variant (empty without a DAT).
+    pub tree_variant_ids: Vec<i16>,
+    /// Wood held by each tree variant (`resource_storages[0]`).
+    pub tree_variant_wood: Vec<f32>,
     pub felled_tree_graphic: i16,
     civ_buildings: HashMap<(u8, UnitKind, bool), i16>, // (civ_id, kind, is_tool_or_higher) -> graphic_id
     /// Villager work rates from the task masters (after effects for a player's table).
@@ -698,15 +702,28 @@ impl UnitStatsTable {
         // Lush forest trees (0..5 = 40W dense forest) + open/pine trees (5..11 = 75W)
         let tree_ids = [113i16, 114, 121, 129, 161, 134, 135, 136, 141, 391, 392];
         let mut tree_variant_graphics = Vec::new();
+        let mut tree_variant_ids = Vec::new();
+        let mut tree_variant_wood = Vec::new();
         let mut felled_tree_graphic = 538i16;
         if let Some(dat) = dat
             && let Some(gaia) = dat.civs.first()
         {
-            for id in tree_ids {
+            // The fixed list first (old generator variant ranges), then every other DAT tree
+            // (class 15) so RMM trees keep their own sprite and wood amount.
+            let mut extra: Vec<i16> = gaia
+                .units
+                .values()
+                .filter(|u| u.class == 15 && !tree_ids.contains(&u.id))
+                .map(|u| u.id)
+                .collect();
+            extra.sort_unstable();
+            for id in tree_ids.into_iter().chain(extra) {
                 if let Some(u) = gaia.units.get(&id)
                     && u.standing_graphic >= 0
                 {
                     tree_variant_graphics.push(u.standing_graphic);
+                    tree_variant_ids.push(id);
+                    tree_variant_wood.push(u.resource_storages[0].amount);
                 }
             }
             if let Some(dead_tree) = gaia.units.get(&343)
@@ -761,6 +778,8 @@ impl UnitStatsTable {
             entries,
             villager_roles,
             tree_variant_graphics,
+            tree_variant_ids,
+            tree_variant_wood,
             felled_tree_graphic,
             civ_buildings,
             work,
