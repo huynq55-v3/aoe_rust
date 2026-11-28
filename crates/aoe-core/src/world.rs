@@ -763,32 +763,211 @@ impl World {
         location == Some(building.dat_id()) && self.is_unlocked(owner, unit)
     }
 
-    /// A short "needs X" text for a locked building or unit: the tech that enables it and
-    /// its missing prerequisites.
-    pub fn unlock_hint(&self, owner: PlayerId, kind: UnitKind) -> String {
+    /// Why `kind` cannot be built / trained yet: the unmet conditions of the tech that
+    /// enables its master (effect command 2). Empty when it is unlocked.
+    pub fn unlock_reasons(&self, owner: PlayerId, kind: UnitKind) -> Vec<String> {
+        if self.is_unlocked(owner, kind) {
+            return Vec::new();
+        }
         if !self.has_tech_tree() {
-            return format!("Requires {}", kind.required_age().display_name());
+            return vec![format!("reach the {}", kind.required_age().display_name())];
         }
         let id = kind.dat_id();
-        let enabling = (0..self.techs.len()).find(|&i| {
-            let e = self.techs[i].effect;
-            e >= 0
-                && self.effects.get(e as usize).is_some_and(|ef| {
-                    ef.commands.iter().any(|c| c.command == 2 && c.a == id && c.b == 1)
-                })
-        });
-        let Some(t) = enabling else { return "Not available".into() };
-        let tech = &self.techs[t];
-        if tech.location >= 0 {
-            return format!("Research {}", tech.name);
+        let enabling: Vec<usize> = (0..self.techs.len())
+            .filter(|&i| {
+                let e = self.techs[i].effect;
+                e >= 0
+                    && self.effects.get(e as usize).is_some_and(|ef| {
+                        ef.commands.iter().any(|c| c.command == 2 && c.a == id && c.b == 1)
+                    })
+            })
+            .filter(|&i| self.tech_state(owner, i) != crate::tech::tech_state::DISABLED)
+            .collect();
+        let Some(&t) = enabling.first() else {
+            return vec!["not available to your civilization".into()];
+        };
+        let missing = self.missing_reqs(owner, t, 0);
+        if self.techs[t].location >= 0 {
+            // Enabled by a research: name it, then what that research still needs.
+            let first = self.describe_tech_req(owner, t, 0);
+            return if missing.is_empty() {
+                vec![first]
+            } else {
+                vec![format!("{first}, which needs: {}", missing.join(", "))]
+            };
         }
-        let missing: Vec<String> = tech
+        if missing.is_empty() {
+            // A building's own tech: build it.
+            return vec![self.describe_tech_req(owner, t, 0)];
+        }
+        missing
+    }
+
+    /// Why `player` cannot place `kind` now; empty when it can.
+    pub fn build_reasons(&self, player: PlayerId, kind: UnitKind) -> Vec<String> {
+        let mut out = self.unlock_reasons(player, kind);
+        if !out.is_empty() {
+            return out;
+        }
+        if let Err(e) = self.can_build(player, kind) {
+            if e != "Not enough resources" && e != "Not available yet" {
+                out.push(e.to_string());
+            }
+        }
+        out.extend(self.shortfall(player, self.unit_cost(player, kind)));
+        out
+    }
+
+    /// Why `player` cannot train `kind` at `building` now; empty when it can.
+    pub fn train_reasons(&self, player: PlayerId, building: EntityId, kind: UnitKind) -> Vec<String> {
+        let mut out = self.unlock_reasons(player, kind);
+        if !out.is_empty() {
+            return out;
+        }
+        if let Some(b) = self.entity(building) {
+            if b.train_queue.iter().any(|j| matches!(j.kind, TrainJobKind::Research(_))) {
+                out.push("the building is researching".into());
+            } else if b.train_queue.len() >= 8 {
+                out.push("the queue is full".into());
+            }
+        }
+        out.extend(self.shortfall(player, self.unit_cost(player, kind)));
+        out
+    }
+
+    /// Short form of [`Self::unlock_reasons`] (first reason, or empty).
+    pub fn unlock_hint(&self, owner: PlayerId, kind: UnitKind) -> String {
+        let r = self.unlock_reasons(owner, kind);
+        if r.is_empty() { String::new() } else { format!("Needs: {}", r.join("; ")) }
+    }
+
+    /// Why `player` cannot research `tech` at `building` now; empty when it can.
+    pub fn research_reasons(&self, player: PlayerId, building: EntityId, tech: usize) -> Vec<String> {
+        use crate::tech::tech_state as ts;
+        let mut out = Vec::new();
+        match self.tech_state(player, tech) {
+            ts::DONE => return vec!["already researched".into()],
+            ts::RESEARCHING => return vec!["being researched".into()],
+            ts::DISABLED => return vec!["not available to your civilization".into()],
+            ts::UNAVAILABLE => out.extend(self.missing_reqs(player, tech, 0)),
+            _ => {}
+        }
+        if let Some(b) = self.entity(building) {
+            if !b.is_completed() {
+                out.push("the building is not finished".into());
+            } else if !b.train_queue.is_empty() {
+                out.push("the building is busy".into());
+            }
+        }
+        if let Some(s) = self.shortfall(player, self.tech_cost(tech)) {
+            out.push(s);
+        }
+        out
+    }
+
+    /// Why `player` cannot advance to the next age now; empty when it can.
+    pub fn advance_age_reasons(&self, player: PlayerId) -> Vec<String> {
+        let p = self.player(player);
+        let Some(next) = p.age.next() else { return vec!["already at the last age".into()] };
+        if p.researching_age.is_some() {
+            return vec!["already advancing".into()];
+        }
+        match self.age_tech_id(player, next).filter(|_| self.has_tech_tree()) {
+            Some(t) => {
+                let tc = self
+                    .entities
+                    .iter()
+                    .find(|e| e.owner == player && e.kind == UnitKind::TownCenter && e.is_completed())
+                    .map(|e| e.id);
+                match tc {
+                    Some(tc) => self.research_reasons(player, tc, t),
+                    None => vec!["needs a Town Center".into()],
+                }
+            }
+            None => self.can_advance_age(player).err().map(|e| vec![e.to_string()]).unwrap_or_default(),
+        }
+    }
+
+    /// "need 30 more wood, 20 more gold" when `cost` is not affordable.
+    pub fn shortfall(&self, player: PlayerId, cost: Resources) -> Option<String> {
+        let r = self.player(player).resources;
+        let parts: Vec<String> = [
+            (cost.food - r.food, "food"),
+            (cost.wood - r.wood, "wood"),
+            (cost.gold - r.gold, "gold"),
+            (cost.stone - r.stone, "stone"),
+        ]
+        .into_iter()
+        .filter(|(m, _)| *m > 0.0)
+        .map(|(m, n)| format!("{} more {n}", m.ceil() as i32))
+        .collect();
+        (!parts.is_empty()).then(|| format!("need {}", parts.join(", ")))
+    }
+
+    /// Unmet prerequisites of `tech` (`check_for_new_tech`: `required_count` of the
+    /// `required_techs` must be done).
+    fn missing_reqs(&self, owner: PlayerId, tech: usize, depth: u8) -> Vec<String> {
+        let t = &self.techs[tech];
+        let reqs: Vec<usize> = t
             .required_techs
             .iter()
-            .filter(|&&r| r >= 0 && self.tech_state(owner, r as usize) != crate::tech::tech_state::DONE)
-            .map(|&r| self.techs[r as usize].name.clone())
+            .filter(|&&r| r >= 0 && (r as usize) < self.techs.len())
+            .map(|&r| r as usize)
             .collect();
-        if missing.is_empty() { "Not available".into() } else { format!("Needs: {}", missing.join(", ")) }
+        let done = reqs.iter().filter(|&&r| self.tech_state(owner, r) == crate::tech::tech_state::DONE).count() as i16;
+        let need = t.required_count - done;
+        if need <= 0 {
+            return Vec::new();
+        }
+        let missing: Vec<String> = reqs
+            .iter()
+            .filter(|&&r| self.tech_state(owner, r) != crate::tech::tech_state::DONE)
+            .filter(|&&r| self.tech_state(owner, r) != crate::tech::tech_state::DISABLED)
+            .map(|&r| self.describe_tech_req(owner, r, depth + 1))
+            .collect();
+        if missing.len() as i16 <= need {
+            missing
+        } else {
+            vec![format!("{need} more of: {}", missing.join(" / "))]
+        }
+    }
+
+    /// One prerequisite in words: build a building, reach an age, research a tech, or the
+    /// conditions of a hidden (shadow) tech.
+    fn describe_tech_req(&self, owner: PlayerId, tech: usize, depth: u8) -> String {
+        let t = &self.techs[tech];
+        if self.age_tech_ids(owner).contains(&tech) {
+            return format!("reach the {}", t.name);
+        }
+        if t.location >= 0 {
+            let at = UnitKind::ALL
+                .iter()
+                .find(|k| k.dat_id() == t.location)
+                .map_or_else(|| "?".to_string(), |k| k.display_name().to_string());
+            return format!("research {} at the {at}", t.name);
+        }
+        // A building's own tech (`on_build_make_tech`): no prerequisites, set when built.
+        if t.required_count <= 0 {
+            let building = UnitKind::ALL.iter().find(|k| {
+                k.is_building()
+                    && self
+                        .master_of(owner, **k)
+                        .and_then(|m| m.building_ext.as_ref())
+                        .is_some_and(|b| b.on_build_make_tech as i32 == tech as i32)
+            });
+            return match building {
+                Some(k) => format!("build a {}", k.display_name()),
+                None => format!("build a {}", t.name),
+            };
+        }
+        if depth > 3 {
+            return t.name.clone();
+        }
+        self.missing_reqs(owner, tech, depth).join(" and ")
+    }
+
+    fn age_tech_ids(&self, owner: PlayerId) -> Vec<usize> {
+        [Age::Tool, Age::Bronze, Age::Iron].into_iter().filter_map(|a| self.age_tech_id(owner, a)).collect()
     }
 
     /// `set_object_state(ACTIVE)` of a building: `do_tech(on_build_make_tech)`.
@@ -930,7 +1109,9 @@ impl World {
             }
         }
 
-        let rally_point = pos + Vec2::new(0.0, 2.5);
+        // AoE1 has no gather point: a trained unit stays where `place_obj` put it unless
+        // the player set one (`SetRally`, an engine extra).
+        let rally_point = pos;
         let seq = self.alloc_seq();
         let idx = self.entities.len();
         self.entities.push(Entity {
@@ -2400,8 +2581,17 @@ impl World {
                 }
                 if front.remaining_sec <= 0.0 {
                     b.train_queue.pop_front();
-                    let (near, footprint, rally) = (b.pos, b.kind.footprint(), b.rally_point);
-                    let spawn_pos = self.find_spawn_pos_around(near, footprint, ukind);
+                    let (near, bkind, rally) = (b.pos, b.kind, b.rally_point);
+                    // `TRIBE_Action_Make_Obj::place_obj`: no room → refund, no unit.
+                    let Some(spawn_pos) = self.place_obj(owner, near, bkind, ukind) else {
+                        let c = self.unit_cost(owner, ukind);
+                        let r = &mut self.players[pidx].resources;
+                        r.food += c.food;
+                        r.wood += c.wood;
+                        r.gold += c.gold;
+                        r.stone += c.stone;
+                        return;
+                    };
                     let uid = self.spawn_entity(
                         owner,
                         ukind,
@@ -4760,6 +4950,45 @@ impl World {
         best.map(|(id, _)| id)
     }
 
+    /// `TRIBE_Action_Make_Obj::place_obj` (`tact_mob.cpp:161`): a random point on one side of
+    /// the building, `building radius + unit radius + 0.01` out. The first 40 tries pick the
+    /// south (+y) or west (-x) side, then east or north; each point must pass the unit's
+    /// `check_placement`. After 60 tries the ring grows by the unit's diameter (3 rings).
+    fn place_obj(&mut self, owner: PlayerId, center: Vec2, bkind: UnitKind, ukind: UnitKind) -> Option<Vec2> {
+        let (bx, by) = self.stats_for(owner).placement(bkind, 0).radius;
+        let (ux, uy) = self.stats_for(owner).placement(ukind, 0).radius;
+        let mut rx = bx + ux + 0.01;
+        let mut ry = by + uy + 0.01;
+        let mut r2x = rx + rx;
+        let mut r2y = ry + ry;
+        const SCALE: f32 = 3.051851e-05;
+        for _ in 0..3 {
+            for tries in 0..60 {
+                let dir = if tries < 40 {
+                    self.rand.rand() * 2 / 0x7fff
+                } else {
+                    self.rand.rand() * 2 / 0x7fff + 2
+                };
+                let (x, y) = match dir {
+                    0 => (center.x + (self.rand.rand() as f32 * r2x * SCALE - rx), center.y + ry),
+                    1 => (center.x - rx, center.y + (self.rand.rand() as f32 * r2y * SCALE - ry)),
+                    2 => (center.x + rx, center.y + (self.rand.rand() as f32 * r2y * SCALE - ry)),
+                    _ => (center.x + (self.rand.rand() as f32 * r2x * SCALE - rx), center.y - ry),
+                };
+                // Original order: case 0 sets target_y first, then draws for x (same values).
+                if self.check_placement_at(owner, ukind, x, y, false) == 0 {
+                    return Some(Vec2::new(x, y));
+                }
+            }
+            rx += ux + ux;
+            ry += uy + uy;
+            r2x += ux * 4.0;
+            r2y += uy * 4.0;
+        }
+        None
+    }
+
+    #[allow(dead_code)]
     fn find_spawn_pos_around(&self, center: Vec2, footprint: (i32, i32), ukind: UnitKind) -> Vec2 {
         let r_start = (footprint.0.max(footprint.1) as f32) * 0.5 + 0.6;
         let urad = self.stats.get(ukind).radius;
@@ -4795,9 +5024,17 @@ impl World {
         let fp = kind.footprint();
         let col = top_left.0 as f32 + fp.0 as f32 * 0.5;
         let row = top_left.1 as f32 + fp.1 as f32 * 0.5;
+        self.check_placement_at(player, kind, col, row, true)
+    }
+
+    /// `check_placement(player, col, row, 0, 1, flat, 0, construction_radius, 1, 1)` at a
+    /// centre point; units use their own radius (`construction_radius_flag = 0`).
+    fn check_placement_at(&self, player: PlayerId, kind: UnitKind, col: f32, row: f32, construction: bool) -> u8 {
         let st = self.stats_for(player);
         let me = st.placement(kind, 0);
-        let (rx, ry) = me.construction_radius;
+        let (rx, ry) = if construction { me.construction_radius } else { me.radius };
+        // `check_flat`: the master's `elevation_flag` for a building, 1 for a trained unit.
+        let flat = if construction { me.elevation_flag } else { 1 };
         let (w, h) = (self.map.width as i32, self.map.height as i32);
         let (min_x, max_x) = (col - rx, col + rx - 0.001);
         let (min_y, max_y) = (row - ry, row + ry - 0.001);
@@ -4822,7 +5059,7 @@ impl World {
                     part_vis = true;
                 }
                 let slope = self.map.tile_slope_info(x, y).1;
-                match me.elevation_flag {
+                match flat {
                     1 if !matches!(slope, 0 | 5 | 6 | 7 | 8) => return 3,
                     2 if slope != 0 => return 3,
                     _ => {}

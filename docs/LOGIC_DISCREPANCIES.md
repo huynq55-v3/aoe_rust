@@ -826,3 +826,30 @@ Ported from `tech.cpp` (`TRIBE_Player_Tech`), `do_command_research`, `TRIBE_Acti
   refund (`cancel_research(id, 1)`).
 - **Cheat mode** (lobby checkbox, `GameConfig::cheats`): a "+1000 all" button in the top bar
   adds 1000 of each resource. This is a project feature, not one of the original cheats.
+
+## Spawn position, multi-placement, lock reasons (2026-11-28)
+
+- **Trained units:** `TRIBE_Action_Make_Obj::place_obj` (`tact_mob.cpp:161`).
+  - A random point just outside one side of the building, at `building radius + unit radius + 0.01`.
+  - The first 40 tries use the south or west side, the rest east or north.
+  - Each point must pass the unit's `check_placement`.
+  - After 60 tries the ring grows by the unit's diameter; there are 3 rings at most.
+  - If no room is found the cost is refunded and no unit appears.
+  - This replaces the engine's old fixed ring, which started east.
+- **No gather point:** AoE1 has none, so a new unit stands where it was placed.
+  - The default `rally_point` is now the building itself.
+  - Before, it was 2.5 tiles south, so every unit walked there.
+  - `SetRally` (right-click with a building selected) is an engine extra and still works.
+- **Multi-placement:** holding Ctrl or Shift keeps build mode, for walls too
+  (`reset_mode = !ctrl && !shift`, `vw_main.cpp:632, 442`). A Town Center always ends
+  placement.
+- **UI lock reasons:**
+  - `unlock_reasons`, `build_reasons`, `train_reasons`, `research_reasons` and
+    `advance_age_reasons` describe each unmet condition by walking the tech's prerequisites:
+    - "build a X" for a building's own tech;
+    - "reach the Y Age";
+    - "research Z at the W";
+    - "N more of: …" when only some of the prerequisites are needed;
+    - "need 30 more wood" for missing resources.
+  - Locked buildings, units and researches are shown greyed with these lines.
+  - This is a UI aid only: the original hides them.

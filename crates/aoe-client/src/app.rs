@@ -462,7 +462,9 @@ impl AoeApp {
                 self.attack_move_mode = false;
             }
             Err(reason) => {
-                self.set_notice(format!("{}: {reason}", kind.display_name()));
+                let r = self.world.build_reasons(PlayerId::PLAYER1, kind);
+                let why = if r.is_empty() { reason.to_string() } else { r.join("; ") };
+                self.set_notice(format!("{}: {why}", kind.display_name()));
             }
         }
     }
@@ -485,7 +487,8 @@ impl AoeApp {
         }
         let cost = self.world.unit_cost(p.id, kind);
         if !p.resources.can_afford(cost) {
-            self.set_notice(format!("Not enough resources for {}", kind.display_name()));
+            let why = self.world.shortfall(PlayerId::PLAYER1, cost).unwrap_or_default();
+            self.set_notice(format!("{}: {why}", kind.display_name()));
             return;
         }
         self.pending_commands
@@ -500,7 +503,11 @@ impl AoeApp {
                     Command::AdvanceAge { town_center: tc_id },
                 ));
             }
-            Err(reason) => self.set_notice(reason),
+            Err(reason) => {
+                let r = self.world.advance_age_reasons(PlayerId::PLAYER1);
+                let why = if r.is_empty() { reason.to_string() } else { r.join("; ") };
+                self.set_notice(format!("Cannot advance: {why}"));
+            }
         }
     }
 
@@ -638,6 +645,8 @@ impl AoeApp {
         }
 
         let shift = ctx.input(|i| i.modifiers.shift);
+        // `mouse_left_up_action`: Ctrl or Shift keeps placing (`reset_mode = !ctrl && !shift`).
+        let keep_placing = shift || ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
         let pointer_pos = response.hover_pos().or_else(|| ctx.pointer_interact_pos());
 
         if let Some(start) = self.wall_drag_start
@@ -654,7 +663,7 @@ impl AoeApp {
                         Command::BuildWall { builders, from: start, to: end },
                     ));
                 }
-                if !shift {
+                if !keep_placing {
                     self.build_mode = None;
                     self.build_menu_open = false;
                 }
@@ -701,7 +710,8 @@ impl AoeApp {
                             ttl: 0.45,
                         });
                     }
-                    if !shift {
+                    // A Town Center always ends placement (`command_place_object`).
+                    if !keep_placing || bkind == UnitKind::TownCenter {
                         self.build_mode = None;
                         self.build_menu_open = false;
                     }
@@ -2348,7 +2358,7 @@ impl AoeApp {
                             ui.colored_label(
                                 Color32::from_rgb(115, 240, 130),
                                 format!(
-                                    "Placing {} — Left-click flat ground (Shift for multi, Esc cancel)",
+                                    "Placing {} — Left-click flat ground (hold Shift or Ctrl to place several, Esc cancel)",
                                     bk.display_name()
                                 ),
                             );
@@ -2411,33 +2421,27 @@ impl AoeApp {
                                 self.build_mode = None;
                             }
                             egui::Grid::new("build_grid").spacing([6.0, 6.0]).show(ui, |ui| {
-                                // Only enabled masters get a button (`setup_buttons` reads the tech tree).
-                                let unlocked: Vec<UnitKind> = UnitKind::buildable_list()
+                                // Locked buildings are shown greyed with what they still need
+                                // (the original hides them; this is a UI aid only).
+                                let shown: Vec<UnitKind> = UnitKind::buildable_list()
                                     .iter()
                                     .copied()
-                                    .filter(|&k| self.world.is_unlocked(PlayerId::PLAYER1, k))
+                                    .filter(|&k| !never_available(&self.world.unlock_reasons(PlayerId::PLAYER1, k)))
                                     .collect();
-                                for (i, &bkind) in unlocked.iter().enumerate() {
+                                for (i, &bkind) in shown.iter().enumerate() {
                                     let c = self.world.unit_cost(p1.id, bkind);
                                     let hk = build_hotkey_label(bkind);
-                                    let check = self.world.can_build(PlayerId::PLAYER1, bkind);
-                                    let label = format!(
-                                        "{} [{}]\n{}",
-                                        self.kind_label(PlayerId::PLAYER1, bkind),
-                                        hk,
-                                        format_cost(c)
+                                    let reasons = self.world.build_reasons(PlayerId::PLAYER1, bkind);
+                                    let label = button_text(
+                                        &format!("{} [{}]", self.kind_label(PlayerId::PLAYER1, bkind), hk),
+                                        &format_cost(c),
+                                        &reasons,
                                     );
                                     let active = self.build_mode == Some(bkind);
-                                    let enabled = check.err() != Some("Towers disabled by match rules");
                                     let btn = ui.add_enabled(
-                                        enabled,
+                                        reasons.is_empty(),
                                         egui::Button::new(label).selected(active),
                                     );
-                                    if let Err(reason) = check {
-                                        if btn.hovered() {
-                                            btn.clone().on_disabled_hover_text(reason);
-                                        }
-                                    }
                                     if btn.clicked() {
                                         self.try_enter_build_mode(bkind);
                                     }
@@ -2449,16 +2453,24 @@ impl AoeApp {
                         } else if let Some(bld) = selected_bld {
                             if bld.is_completed() {
                                 ui.horizontal_wrapped(|ui| {
-                                    for ukind in self.world.trainable_at(PlayerId::PLAYER1, bld.kind) {
+                                    let mut units = self.world.trainable_at(PlayerId::PLAYER1, bld.kind);
+                                    for &k in UnitKind::trainable_at(bld.kind) {
+                                        if !units.contains(&k)
+                                            && !never_available(&self.world.unlock_reasons(PlayerId::PLAYER1, k))
+                                        {
+                                            units.push(k);
+                                        }
+                                    }
+                                    for ukind in units {
                                         let c = self.world.unit_cost(p1.id, ukind);
                                         let hk = if ukind == UnitKind::Villager { " [C]" } else { "" };
-                                        let label = format!(
-                                            "{}{}\n{}",
-                                            self.kind_label(PlayerId::PLAYER1, ukind),
-                                            hk,
-                                            format_cost(c)
+                                        let reasons = self.world.train_reasons(PlayerId::PLAYER1, bld.id, ukind);
+                                        let label = button_text(
+                                            &format!("{}{}", self.kind_label(PlayerId::PLAYER1, ukind), hk),
+                                            &format_cost(c),
+                                            &reasons,
                                         );
-                                        if ui.button(label).clicked() {
+                                        if ui.add_enabled(reasons.is_empty(), egui::Button::new(label)).clicked() {
                                             self.try_queue_train(bld.id, ukind);
                                         }
                                     }
@@ -2466,11 +2478,11 @@ impl AoeApp {
                                 // `setup_buttons`: the techs this building can research now
                                 // (state 1); the age techs have their own Advance button.
                                 let age_techs = [101usize, 102, 103];
-                                let techs: Vec<usize> = self
-                                    .world
-                                    .researchable_at(PlayerId::PLAYER1, bld.kind)
-                                    .into_iter()
-                                    .filter(|t| !age_techs.contains(t))
+                                // Also the ones still locked (state 0), greyed with their needs.
+                                let loc = bld.kind.dat_id();
+                                let techs: Vec<usize> = (0..self.world.techs().len())
+                                    .filter(|&t| self.world.techs()[t].location == loc && !age_techs.contains(&t))
+                                    .filter(|&t| matches!(self.world.tech_state(PlayerId::PLAYER1, t), 0 | 1))
                                     .collect();
                                 if !techs.is_empty() {
                                     ui.separator();
@@ -2480,12 +2492,10 @@ impl AoeApp {
                                         let name = self.world.techs()[t].name.clone();
                                         let c = self.world.tech_cost(t);
                                         let secs = self.world.techs()[t].research_time;
-                                        let label = format!("{name}\n{} ({secs}s)", format_cost(c));
-                                        let blocker = self.world.research_blocker(PlayerId::PLAYER1, bld.id, t);
-                                        let btn = ui.add_enabled(blocker.is_none(), egui::Button::new(label));
-                                        if let Some(reason) = blocker {
-                                            btn.on_disabled_hover_text(reason);
-                                        } else if btn.clicked() {
+                                        let reasons = self.world.research_reasons(PlayerId::PLAYER1, bld.id, t);
+                                        let label = button_text(&name, &format!("{} ({secs}s)", format_cost(c)), &reasons);
+                                        let btn = ui.add_enabled(reasons.is_empty(), egui::Button::new(label));
+                                        if btn.clicked() {
                                             self.pending_commands.push((
                                                 PlayerId::PLAYER1,
                                                 Command::Research { building: bld.id, tech: t as u16 },
@@ -2496,17 +2506,21 @@ impl AoeApp {
                                         && let Some(next_age) = p1.age.next()
                                     {
                                         let can = self.world.can_advance_age(PlayerId::PLAYER1);
-                                        let lbl = format!(
-                                            "Advance: {} [U]\n{}",
-                                            next_age.display_name(),
-                                            self.world
+                                        let reasons = if can.is_ok() {
+                                            Vec::new()
+                                        } else {
+                                            self.world.advance_age_reasons(PlayerId::PLAYER1)
+                                        };
+                                        let lbl = button_text(
+                                            &format!("Advance: {} [U]", next_age.display_name()),
+                                            &self
+                                                .world
                                                 .age_advance_cost(PlayerId::PLAYER1)
-                                                .map_or_else(String::new, |(c, _)| format_cost(c))
+                                                .map_or_else(String::new, |(c, _)| format_cost(c)),
+                                            &reasons,
                                         );
                                         let btn = ui.add_enabled(can.is_ok(), egui::Button::new(lbl));
-                                        if let Err(reason) = can {
-                                            btn.on_disabled_hover_text(reason);
-                                        } else if btn.clicked() {
+                                        if btn.clicked() {
                                             self.try_advance_age(bld.id);
                                         }
                                     }
@@ -2814,6 +2828,31 @@ fn master_display_name(dat_name: &str) -> Option<&'static str> {
 
 fn build_hotkey_label(kind: UnitKind) -> &'static str {
     build_hotkey(kind).map_or("", |k| k.name())
+}
+
+/// Item that no tech will ever enable for this player (hidden from the panels).
+fn never_available(reasons: &[String]) -> bool {
+    reasons.iter().any(|r| r.starts_with("not available"))
+}
+
+/// Button text: name, cost, then each unmet condition on its own wrapped line.
+fn button_text(name: &str, cost: &str, reasons: &[String]) -> String {
+    let mut out = format!("{name}\n{cost}");
+    for r in reasons {
+        let mut line = String::from("✗ ");
+        for word in r.split(' ') {
+            if line.chars().count() + word.len() > 30 && line.len() > 3 {
+                out.push('\n');
+                out.push_str(&line);
+                line = String::from("   ");
+            }
+            line.push_str(word);
+            line.push(' ');
+        }
+        out.push('\n');
+        out.push_str(line.trim_end());
+    }
+    out
 }
 
 fn format_cost(c: aoe_core::Resources) -> String {

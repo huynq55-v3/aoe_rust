@@ -192,3 +192,48 @@ fn siege_does_not_fire_inside_minimum_range() {
     let e = w.entity(enemy).unwrap();
     assert_eq!(e.hp, e.max_hp, "min range 2");
 }
+
+#[test]
+fn locked_items_explain_what_is_missing() {
+    let Some(dat) = dat() else { return };
+    let mut w = world(&dat);
+    let r = w.advance_age_reasons(P1);
+    eprintln!("tool age: {r:?}");
+    assert!(r.iter().any(|s| s.contains("2 more of") && s.contains("Granary")), "{r:?}");
+    eprintln!("market: {:?}", w.unlock_reasons(P1, UnitKind::Market));
+    eprintln!("tower: {:?}", w.unlock_reasons(P1, UnitKind::WatchTower));
+    eprintln!("town center: {:?}", w.unlock_reasons(P1, UnitKind::TownCenter));
+    assert_eq!(w.unlock_reasons(P1, UnitKind::Clubman), vec!["build a Barracks".to_string()]);
+    assert_eq!(w.unlock_reasons(P1, UnitKind::TownCenter), vec!["build a Government Center".to_string()]);
+    add_building(&mut w, UnitKind::Granary);
+    let r = w.advance_age_reasons(P1);
+    eprintln!("tool age after granary: {r:?}");
+    assert!(r.iter().any(|s| s.contains("1 more of")), "{r:?}");
+    w.player_mut(P1).resources.food = 100.0;
+    add_building(&mut w, UnitKind::Barracks);
+    let r = w.advance_age_reasons(P1);
+    eprintln!("tool age, 100 food: {r:?}");
+    assert_eq!(r, vec!["need 400 more food".to_string()]);
+}
+
+#[test]
+fn trained_units_appear_beside_the_building_and_stay() {
+    let Some(dat) = dat() else { return };
+    let mut w = world(&dat);
+    let tc = w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::TownCenter).unwrap().clone();
+    let before: Vec<_> = w.entities.iter().map(|e| e.id).collect();
+    for _ in 0..3 {
+        w.step(&[(P1, Command::Train { building: tc.id, kind: UnitKind::Villager })]);
+    }
+    for _ in 0..20 * 100 {
+        w.step(&[]);
+    }
+    let new: Vec<_> = w.entities.iter().filter(|e| e.kind == UnitKind::Villager && !before.contains(&e.id)).cloned().collect();
+    assert!(!new.is_empty(), "pop cap 4 lets one more villager in");
+    for v in &new {
+        let (dx, dy) = ((v.pos.x - tc.pos.x).abs(), (v.pos.y - tc.pos.y).abs());
+        eprintln!("villager at {:?} (tc {:?}) state {:?}", v.pos, tc.pos, v.state);
+        assert!(dx <= 2.0 && dy <= 2.0, "on the first ring around the 3x3 TC");
+        assert!(v.is_idle(), "no gather point in AoE1");
+    }
+}
