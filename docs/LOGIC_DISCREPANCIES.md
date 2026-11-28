@@ -754,3 +754,33 @@ bắn unit đang chạy, villager thu gỗ) rồi so từng bước với engine
 - **Tầm sửa** (`tact_rep.cpp:229`): dân đi sát nhà (Repairman tầm 0). Nếu bị chặn, vẫn sửa được khi
   `distance_to_object − 2.0 ≤ 0.4`, tức cách mép tối đa 2.4 ô.
 - **Chưa làm:** nút Repair (R) để bấm chọn rồi click nhà (gốc có); hiện chỉ sửa bằng chuột phải.
+
+## Tech tree, research, upgrades (2026-11-28)
+
+Ported from `tech.cpp` (`TRIBE_Player_Tech`), `do_command_research`, `TRIBE_Action_Make_Tech`:
+
+- Tech states -1/0/1/2/3. `check_for_new_tech` runs once when the player is built, before the civ
+  effect, and after every `do_tech`. It keeps the original bug where a prerequisite slot of 0
+  counts as "needs tech 0".
+- On completion, a building runs `do_tech(on_build_make_tech)` (Barracks 62, Granary 10, Market 26,
+  Government Center 33, Siege Workshop 53, ...). Buildings that exist at game start do this too.
+- Whether a building or unit is available comes only from the master's `available` field (effect
+  command 2). The old age and Market checks are used only when there is no DAT.
+- Research pays the full cost at the start and sets state 2. Work per step is dt × the building's
+  `work_rate`. A building that is training or researching rejects both commands.
+- If the building dies during research, `cancel_research` runs with no refund. A cancel command
+  with a refund is not implemented yet.
+- Age advance = research of the age tech (attributes 25/23/24: 101/102/103). Iron Age is now in.
+- A unit upgrade is `copy_obj`: the master of the line is replaced, its id stays the same. The
+  client shows the name of the current master (e.g. Soldier-Inf4 → Broad Swordsman) and its
+  graphics.
+- `area_attack`:
+  - melee with area > 0 (War Elephant, Scythe Chariot) hits the target plus everything around it;
+  - a missile from a launcher with area > 0 (Stone Thrower) only does an area attack at the
+    impact point;
+  - victims need `area_effect_object_level >= area_effect_level`;
+  - it uses box distance and hits own units too, except for masters 46/40/339/345.
+- Not modelled: `base_hit_chance`.
+- Units hit by friendly splash do not counter-attack.
+- `minimum_weapon_range`: a unit closer than this is not shot at.
+- Not done yet: Temple/Priest (conversion), Dock/ships, walls, Wonder.

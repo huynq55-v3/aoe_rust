@@ -5,7 +5,7 @@
 //! techs) edit that copy, so all stats the simulation reads come from DAT data instead of
 //! hard-coded bonuses.
 
-use aoe_assets::{DatEffect, DatFile, DatUnit};
+use aoe_assets::{DatEffect, DatFile, DatTech, DatUnit};
 use std::collections::{HashMap, HashSet};
 
 /// `PLAYER_ATTRIBUTE_*` indices used by the engine.
@@ -15,6 +15,7 @@ pub mod attr {
     pub const STONE: usize = 2;
     pub const GOLD: usize = 3;
     pub const TOOL_AGE_TECH: usize = 25;
+    pub const CURRENT_AGE: usize = 6;
     pub const BRONZE_AGE_TECH: usize = 23;
     pub const IRON_AGE_TECH: usize = 24;
     pub const FAITH_RECHARGE_RATE: usize = 35;
@@ -52,6 +53,19 @@ pub struct PlayerTech {
     pub disabled_techs: HashSet<i16>,
     /// Effects applied so far, in order (for debugging and observation).
     pub applied_effects: Vec<i16>,
+    /// `Tech_Player_Tree::state` per DAT tech: -1 disabled, 0 not available, 1 available,
+    /// 2 researching, 3 done.
+    pub tech_state: Vec<i8>,
+    /// `Tech_Player_Tree::research_done` (seconds of research so far).
+    pub tech_done: Vec<f32>,
+}
+
+pub mod tech_state {
+    pub const DISABLED: i8 = -1;
+    pub const UNAVAILABLE: i8 = 0;
+    pub const AVAILABLE: i8 = 1;
+    pub const RESEARCHING: i8 = 2;
+    pub const DONE: i8 = 3;
 }
 
 impl PlayerTech {
@@ -63,7 +77,104 @@ impl PlayerTech {
             attributes: civ.attributes.clone(),
             disabled_techs: HashSet::new(),
             applied_effects: Vec::new(),
+            tech_state: vec![0; dat.techs.len()],
+            tech_done: vec![0.0; dat.techs.len()],
         }
+    }
+
+    pub fn state(&self, tech: usize) -> i8 {
+        self.tech_state.get(tech).copied().unwrap_or(tech_state::DISABLED)
+    }
+
+    /// `TRIBE_Player_Tech::do_tech` + `TRIBE_Tech::do_tech`: mark done, run the effect, then
+    /// `check_for_new_tech` (which may chain into more `do_tech`).
+    pub fn do_tech(&mut self, effects: &[DatEffect], techs: &[DatTech], id: usize) -> bool {
+        let st = self.state(id);
+        if !(st < tech_state::DONE && st > tech_state::DISABLED) {
+            return false;
+        }
+        self.tech_state[id] = tech_state::DONE;
+        // A zeroed row still runs (effect 0 when its effect field is 0).
+        let effect = techs[id].effect;
+        if effect >= 0 {
+            self.do_effect(effects, effect);
+        }
+        self.check_for_new_tech(effects, techs);
+        true
+    }
+
+    /// `TRIBE_Player_Tech::check_for_new_tech` (`tech.cpp:476`), including the original's
+    /// quirk: a `pre_reqs` slot of 0 counts as "needs tech 0" (only -1 means none).
+    pub fn check_for_new_tech(&mut self, effects: &[DatEffect], techs: &[DatTech]) {
+        for i in 0..self.tech_state.len().min(techs.len()) {
+            let st = self.tech_state[i];
+            if st < tech_state::RESEARCHING && st > tech_state::DISABLED {
+                let t = &techs[i];
+                let done = t
+                    .required_techs
+                    .iter()
+                    .filter(|&&r| r >= 0 && self.state(r as usize) == tech_state::DONE)
+                    .count() as i16;
+                if done >= t.required_count {
+                    if t.research_time as f32 <= self.tech_done[i] {
+                        self.do_tech(effects, techs, i);
+                    } else if self.tech_state[i] < tech_state::AVAILABLE {
+                        self.tech_state[i] = tech_state::AVAILABLE;
+                    }
+                } else if self.tech_state[i] > tech_state::UNAVAILABLE {
+                    self.tech_state[i] = tech_state::UNAVAILABLE;
+                }
+            }
+        }
+    }
+
+    /// `TRIBE_Player_Tech::disable`: not for done techs; `id < 0` disables all.
+    pub fn disable(&mut self, id: i16) {
+        if id < 0 {
+            for st in &mut self.tech_state {
+                if *st != tech_state::DONE {
+                    *st = tech_state::DISABLED;
+                }
+            }
+        } else if let Some(st) = self.tech_state.get_mut(id as usize)
+            && *st != tech_state::DONE
+        {
+            *st = tech_state::DISABLED;
+        }
+    }
+
+    /// Paid cost of a tech as (food, wood, stone, gold).
+    pub fn tech_cost(techs: &[DatTech], id: usize) -> [f32; 4] {
+        let mut c = [0.0; 4];
+        for &(res, amount, used) in &techs[id].costs {
+            if res >= 0 && (res as usize) < 4 && used != 0 {
+                c[res as usize] += amount as f32;
+            }
+        }
+        c
+    }
+
+    /// `TRIBE_Player_Tech::research`: add work; returns true when the tech just finished.
+    pub fn research(&mut self, effects: &[DatEffect], techs: &[DatTech], id: usize, amount: f32) -> bool {
+        if self.state(id) != tech_state::RESEARCHING {
+            return false;
+        }
+        self.tech_done[id] += amount;
+        if !(self.tech_done[id] < techs[id].research_time as f32) {
+            self.do_tech(effects, techs, id);
+            return true;
+        }
+        false
+    }
+
+    /// `TRIBE_Player_Tech::cancel_research` without the refund (the caller refunds).
+    pub fn cancel_research(&mut self, id: usize) -> bool {
+        if self.state(id) == tech_state::RESEARCHING {
+            self.tech_state[id] = tech_state::AVAILABLE;
+            self.tech_done[id] = 0.0;
+            return true;
+        }
+        false
     }
 
     pub fn attribute(&self, index: usize) -> f32 {
@@ -88,6 +199,8 @@ impl PlayerTech {
         for c in &effect.commands {
             if c.command == 102 {
                 self.disabled_techs.insert(c.amount as i16);
+                // `TRIBE_Player::tech_abling(id, 0)`.
+                self.disable(c.amount as i16);
             }
         }
         for c in &effect.commands {

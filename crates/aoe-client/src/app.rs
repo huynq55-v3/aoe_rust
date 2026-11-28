@@ -426,6 +426,7 @@ impl AoeApp {
             if in_build_menu {
                 for &bkind in UnitKind::buildable_list() {
                     if let Some(k) = build_hotkey(bkind)
+                        && self.world.is_unlocked(PlayerId::PLAYER1, bkind)
                         && ctx.input(|i| i.key_pressed(k))
                     {
                         self.try_enter_build_mode(bkind);
@@ -462,14 +463,20 @@ impl AoeApp {
         }
     }
 
+    /// Name of `owner`'s current master of `kind` (an upgraded line shows the new unit).
+    fn kind_label(&self, owner: PlayerId, kind: UnitKind) -> String {
+        self.world
+            .master_of(owner, kind)
+            .and_then(|m| master_display_name(&m.name))
+            .unwrap_or(kind.display_name())
+            .to_string()
+    }
+
     fn try_queue_train(&mut self, building: EntityId, kind: UnitKind) {
         let p = self.world.player(PlayerId::PLAYER1);
-        if p.age < kind.required_age() {
-            self.set_notice(format!(
-                "{} requires {}",
-                kind.display_name(),
-                kind.required_age().display_name()
-            ));
+        if !self.world.is_unlocked(PlayerId::PLAYER1, kind) {
+            let hint = self.world.unlock_hint(PlayerId::PLAYER1, kind);
+            self.set_notice(format!("{}: {hint}", kind.display_name()));
             return;
         }
         let cost = self.world.unit_cost(p.id, kind);
@@ -974,7 +981,7 @@ impl AoeApp {
         if let Some(assets) = &self.assets {
             // 1. Buildings under construction render scaffolding SLP with 4 progress frames
             if e.kind.is_building() && !e.is_completed() {
-                let st = self.world.stats.get(e.kind);
+                let st = self.world.stats_for(e.owner).get(e.kind);
                 if st.construction_graphic >= 0 {
                     let layers = assets.resolve_graphic(st.construction_graphic);
                     if let Some(layer) = layers.first() {
@@ -1061,7 +1068,8 @@ impl AoeApp {
         let p = self.world.player(PlayerId::PLAYER1);
         let (civ, age, pcolor) = (p.civ, p.age, p.color_idx);
         if let Some(assets) = &self.assets {
-            let gid = self.world.stats.building_graphic(civ, kind, age);
+            let _ = (civ, age);
+            let gid = self.building_gid(PlayerId::PLAYER1, kind);
             let mut out = Vec::new();
             for layer in assets.resolve_graphic(gid) {
                 if layer.is_damage_flame {
@@ -1079,36 +1087,46 @@ impl AoeApp {
         vec![(self.atlas.get_procedural_unit(kind, pcolor), 0, 0)]
     }
 
+    /// A building's standing graphic: the owner's current master (age techs copy the
+    /// later masters into it, `RGE_Player::copy_obj`); the per-age table without a DAT.
+    fn building_gid(&self, owner: PlayerId, kind: UnitKind) -> i16 {
+        if self.world.has_tech_tree() {
+            return self.world.stats_for(owner).get(kind).standing_graphic;
+        }
+        let p = self.world.player(owner);
+        self.world.stats.building_graphic(p.civ, kind, p.age)
+    }
+
     fn pick_entity_graphic_id(&self, e: &Entity) -> (i16, AnimPlayback) {
         if e.is_carcass {
-            let dg = self.world.stats.get(e.kind).dying_graphic;
+            let dg = self.world.stats_for(e.owner).get(e.kind).dying_graphic;
             return (
                 if dg >= 0 {
                     dg
                 } else {
-                    self.world.stats.get(e.kind).standing_graphic
+                    self.world.stats_for(e.owner).get(e.kind).standing_graphic
                 },
                 AnimPlayback::HoldLast(e.death_timer),
             );
         }
         if e.is_skeleton_corpse {
-            let cg = self.world.stats.get(e.kind).carcass_graphic;
+            let cg = self.world.stats_for(e.owner).get(e.kind).carcass_graphic;
             return (
                 if cg >= 0 {
                     cg
                 } else {
-                    self.world.stats.get(e.kind).standing_graphic
+                    self.world.stats_for(e.owner).get(e.kind).standing_graphic
                 },
                 AnimPlayback::Progress((e.death_timer / 16.0).clamp(0.0, 0.999)),
             );
         }
         if e.is_dying() {
-            let dg = self.world.stats.get(e.kind).dying_graphic;
+            let dg = self.world.stats_for(e.owner).get(e.kind).dying_graphic;
             return (
                 if dg >= 0 {
                     dg
                 } else {
-                    self.world.stats.get(e.kind).standing_graphic
+                    self.world.stats_for(e.owner).get(e.kind).standing_graphic
                 },
                 AnimPlayback::HoldLast(e.death_timer),
             );
@@ -1144,14 +1162,10 @@ impl AoeApp {
             return (gid, AnimPlayback::Loop);
         }
         if e.kind.is_building() {
-            let p = self.world.player(e.owner);
-            return (
-                self.world.stats.building_graphic(p.civ, e.kind, p.age),
-                AnimPlayback::Loop,
-            );
+            return (self.building_gid(e.owner, e.kind), AnimPlayback::Loop);
         }
 
-        let st = self.world.stats.get(e.kind);
+        let st = self.world.stats_for(e.owner).get(e.kind);
         let moving = e.vel.length_squared() > 0.04 || e.pos.distance_squared(e.prev_pos) > 1e-5;
         let attacking = e.attack_cooldown > (st.reload_time - 0.55).max(0.0);
         let running = st.running_graphic >= 0
@@ -2184,7 +2198,7 @@ impl AoeApp {
                                         format!("P{} ({})", e.owner.0, p.civ.name())
                                     }
                                 };
-                                ui.strong(format!("{} [{}]", e.kind.display_name(), owner_lbl));
+                                ui.strong(format!("{} [{}]", self.kind_label(e.owner, e.kind), owner_lbl));
                                 if e.max_hp > 0.0 {
                                     ui.label(format!("HP: {:.0} / {:.0}", e.hp, e.max_hp));
                                 }
@@ -2209,11 +2223,17 @@ impl AoeApp {
                                         * 100.0)
                                         .clamp(0.0, 100.0);
                                     let lbl = match front.kind {
-                                        TrainJobKind::Unit(k) => k.display_name().to_string(),
+                                        TrainJobKind::Unit(k) => self.kind_label(e.owner, k),
                                         TrainJobKind::AdvanceAge(a) => a.display_name().to_string(),
+                                        TrainJobKind::Research(t) => self
+                                            .world
+                                            .techs()
+                                            .get(t as usize)
+                                            .map_or_else(String::new, |t| t.name.clone()),
                                     };
+                                    let verb = if matches!(front.kind, TrainJobKind::Unit(_)) { "Training" } else { "Researching" };
                                     ui.label(format!(
-                                        "Training: {} ({:.0}%) [Q: {}]",
+                                        "{verb}: {} ({:.0}%) [Q: {}]",
                                         lbl,
                                         pct,
                                         e.train_queue.len()
@@ -2310,28 +2330,24 @@ impl AoeApp {
                                 self.build_mode = None;
                             }
                             egui::Grid::new("build_grid").spacing([6.0, 6.0]).show(ui, |ui| {
-                                for (i, &bkind) in UnitKind::buildable_list().iter().enumerate() {
+                                // Only enabled masters get a button (`setup_buttons` reads the tech tree).
+                                let unlocked: Vec<UnitKind> = UnitKind::buildable_list()
+                                    .iter()
+                                    .copied()
+                                    .filter(|&k| self.world.is_unlocked(PlayerId::PLAYER1, k))
+                                    .collect();
+                                for (i, &bkind) in unlocked.iter().enumerate() {
                                     let c = self.world.unit_cost(p1.id, bkind);
                                     let hk = build_hotkey_label(bkind);
                                     let check = self.world.can_build(PlayerId::PLAYER1, bkind);
-                                    let locked_age = p1.age < bkind.required_age();
-                                    let label = if locked_age {
-                                        format!(
-                                            "{} [{}]\n({})",
-                                            bkind.display_name(),
-                                            hk,
-                                            bkind.required_age().display_name()
-                                        )
-                                    } else {
-                                        format!(
-                                            "{} [{}]\n{}",
-                                            bkind.display_name(),
-                                            hk,
-                                            format_cost(c)
-                                        )
-                                    };
+                                    let label = format!(
+                                        "{} [{}]\n{}",
+                                        self.kind_label(PlayerId::PLAYER1, bkind),
+                                        hk,
+                                        format_cost(c)
+                                    );
                                     let active = self.build_mode == Some(bkind);
-                                    let enabled = !locked_age && check.err() != Some("Requires Market") && check.err() != Some("Towers disabled by match rules");
+                                    let enabled = check.err() != Some("Towers disabled by match rules");
                                     let btn = ui.add_enabled(
                                         enabled,
                                         egui::Button::new(label).selected(active),
@@ -2352,30 +2368,47 @@ impl AoeApp {
                         } else if let Some(bld) = selected_bld {
                             if bld.is_completed() {
                                 ui.horizontal_wrapped(|ui| {
-                                    for &ukind in UnitKind::trainable_at(bld.kind) {
+                                    for ukind in self.world.trainable_at(PlayerId::PLAYER1, bld.kind) {
                                         let c = self.world.unit_cost(p1.id, ukind);
-                                        let locked = p1.age < ukind.required_age();
                                         let hk = if ukind == UnitKind::Villager { " [C]" } else { "" };
-                                        let label = if locked {
-                                            format!(
-                                                "{}{}\n({})",
-                                                ukind.display_name(),
-                                                hk,
-                                                ukind.required_age().display_name()
-                                            )
-                                        } else {
-                                            format!(
-                                                "{}{}\n{}",
-                                                ukind.display_name(),
-                                                hk,
-                                                format_cost(c)
-                                            )
-                                        };
-                                        if ui
-                                            .add_enabled(!locked, egui::Button::new(label))
-                                            .clicked()
-                                        {
+                                        let label = format!(
+                                            "{}{}\n{}",
+                                            self.kind_label(PlayerId::PLAYER1, ukind),
+                                            hk,
+                                            format_cost(c)
+                                        );
+                                        if ui.button(label).clicked() {
                                             self.try_queue_train(bld.id, ukind);
+                                        }
+                                    }
+                                });
+                                // `setup_buttons`: the techs this building can research now
+                                // (state 1); the age techs have their own Advance button.
+                                let age_techs = [101usize, 102, 103];
+                                let techs: Vec<usize> = self
+                                    .world
+                                    .researchable_at(PlayerId::PLAYER1, bld.kind)
+                                    .into_iter()
+                                    .filter(|t| !age_techs.contains(t))
+                                    .collect();
+                                if !techs.is_empty() {
+                                    ui.separator();
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    for t in techs {
+                                        let name = self.world.techs()[t].name.clone();
+                                        let c = self.world.tech_cost(t);
+                                        let secs = self.world.techs()[t].research_time;
+                                        let label = format!("{name}\n{} ({secs}s)", format_cost(c));
+                                        let blocker = self.world.research_blocker(PlayerId::PLAYER1, bld.id, t);
+                                        let btn = ui.add_enabled(blocker.is_none(), egui::Button::new(label));
+                                        if let Some(reason) = blocker {
+                                            btn.on_disabled_hover_text(reason);
+                                        } else if btn.clicked() {
+                                            self.pending_commands.push((
+                                                PlayerId::PLAYER1,
+                                                Command::Research { building: bld.id, tech: t as u16 },
+                                            ));
                                         }
                                     }
                                     if bld.kind == UnitKind::TownCenter
@@ -2383,11 +2416,11 @@ impl AoeApp {
                                     {
                                         let can = self.world.can_advance_age(PlayerId::PLAYER1);
                                         let lbl = format!(
-                                            "Advance: {} [U]\n{}F",
+                                            "Advance: {} [U]\n{}",
                                             next_age.display_name(),
                                             self.world
                                                 .age_advance_cost(PlayerId::PLAYER1)
-                                                .map_or(0, |(c, _)| c.food as i32)
+                                                .map_or_else(String::new, |(c, _)| format_cost(c))
                                         );
                                         let btn = ui.add_enabled(can.is_ok(), egui::Button::new(lbl));
                                         if let Err(reason) = can {
@@ -2628,7 +2661,8 @@ fn draw_building_square(
 }
 
 /// Build-menu key of a building: the language.dll string of its DAT `hotkey_id`
-/// (16120 E, 16008 B, 16107 G, 16194 S, 16155 A, 16193 L, 16133 M, 16089 F, 16301 T, 16256 N).
+/// (16120 E, 16008 B, 16107 G, 16194 S, 16155 A, 16193 L, 16133 M, 16089 F, 16301 T, 16256 N,
+/// 16002 Y Academy, 16106 C Government Center, 16163 K Siege Workshop).
 fn build_hotkey(kind: UnitKind) -> Option<egui::Key> {
     Some(match kind {
         UnitKind::House => egui::Key::E,
@@ -2641,6 +2675,51 @@ fn build_hotkey(kind: UnitKind) -> Option<egui::Key> {
         UnitKind::Farm => egui::Key::F,
         UnitKind::WatchTower => egui::Key::T,
         UnitKind::TownCenter => egui::Key::N,
+        UnitKind::Academy => egui::Key::Y,
+        UnitKind::GovernmentCenter => egui::Key::C,
+        UnitKind::SiegeWorkshop => egui::Key::K,
+        _ => return None,
+    })
+}
+
+/// English names (language.dll) of the DAT masters a unit line can become.
+fn master_display_name(dat_name: &str) -> Option<&'static str> {
+    Some(match dat_name {
+        "Soldier-Inf1" => "Clubman",
+        "Soldier-Inf2" => "Axeman",
+        "Soldier-Inf3" => "Short Swordsman",
+        "Soldier-Inf4" => "Broad Swordsman",
+        "Soldier-Inf5" => "Long Swordsman",
+        "Soldier-Inf6" => "Legion",
+        "Soldier-Archer1" => "Bowman",
+        "Soldier-Archer2" => "Improved Bowman",
+        "Soldier-Archer3" => "Composite Bowman",
+        "Soldier-Chariot1" => "Chariot",
+        "Soldier-Hvy_Chariot" => "Scythe Chariot",
+        "Soldier-Chariot2" => "Chariot Archer",
+        "Soldier-Cavalry1" => "Cavalry",
+        "Soldier-Cavalry2" => "Heavy Cavalry",
+        "Soldier-Cavalry3" => "Cataphract",
+        "Soldier-Cavalry3_Arch" => "Horse Archer",
+        "Soldier-Cavalry4" => "Heavy Horse Archer",
+        "Soldier-El_Archer" => "Elephant Archer",
+        "Soldier-Elephant" => "War Elephant",
+        "Soldier-Armor_Elephant" => "Armored Elephant",
+        "Soldier-Camel" => "Camel Rider",
+        "Soldier-Scout" => "Scout",
+        "Soldier-Slinger" => "Slinger",
+        "Soldier-Phal1" => "Hoplite",
+        "Soldier-Phal2" => "Phalanx",
+        "Soldier-Phal3" => "Centurion",
+        "Soldier-Catapult1" => "Stone Thrower",
+        "Soldier-Catapult2" => "Catapult",
+        "Soldier-Catapult3" => "Heavy Catapult",
+        "Soldier-Balista" => "Ballista",
+        "Soldier-Balista2" => "Helepolis",
+        "Watch_Tower" => "Watch Tower",
+        "Sentry_Tower" => "Sentry Tower",
+        "Guard_Tower" => "Guard Tower",
+        "Guard_Tower2" => "Ballista Tower",
         _ => return None,
     })
 }

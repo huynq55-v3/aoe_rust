@@ -42,7 +42,10 @@ pub enum EntityState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TrainJobKind {
     Unit(UnitKind),
+    /// Legacy age advance (no DAT).
     AdvanceAge(Age),
+    /// `TRIBE_Action_Make_Tech`: DAT tech id (age advances are techs 101 / 102 / 103).
+    Research(u16),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -479,6 +482,10 @@ impl World {
             for p in &players {
                 let civ_idx = if p.id.is_gaia() { 0 } else { p.civ.dat_civ_index() };
                 let mut t = PlayerTech::new(dat, civ_idx);
+                // `TRIBE_Player::TRIBE_Player` builds its `TRIBE_Player_Tech` with load = 1,
+                // which runs `check_for_new_tech` (Stone Age 100, 105, 88-91, ...) before
+                // `new_game` applies the civ tech-tree effect.
+                t.check_for_new_tech(&dat.effects, &dat.techs);
                 if !p.id.is_gaia() {
                     let eff = if config.full_tech_tree { 210 } else { dat.civs[civ_idx.min(dat.civs.len() - 1)].tech_tree_id };
                     t.do_effect(&dat.effects, eff);
@@ -545,6 +552,9 @@ impl World {
             world.spawn_entity(sp.owner, sp.kind, sp.pos, sp.variant, 1.0, building_tile);
         }
 
+        for pi in 0..world.players.len() {
+            world.refresh_player_masters(PlayerId(pi as u8));
+        }
         world.recompute_pop_and_caps();
         world.update_fog();
         world
@@ -585,7 +595,6 @@ impl World {
         self.stats_for(owner).cost(kind)
     }
 
-    /// Master id of an entity's current master (`RGE_Static_Object::master_obj`).
     /// Hunter (122) `weapon_range` and `reload_time` (DAT: 4 tiles, 1.5 s).
     fn hunter_attack(&self, owner: PlayerId) -> (f32, f32) {
         self.tech
@@ -594,6 +603,7 @@ impl World {
             .map_or((4.0, 1.5), |m| (m.max_range, m.reload_time))
     }
 
+    /// Master id of an entity's current master (`RGE_Static_Object::master_obj`).
     fn master_id(e: &Entity) -> i16 {
         if e.kind == UnitKind::Villager {
             match e.villager_role {
@@ -615,6 +625,16 @@ impl World {
         }
         let effects = Arc::clone(&self.effects);
         self.tech[pi].do_effect(&effects, effect_id);
+        self.refresh_player_masters(owner);
+    }
+
+    /// After the player's masters changed: rebuild its stats, rescale live objects' HP
+    /// and read the current age (attribute 6).
+    fn refresh_player_masters(&mut self, owner: PlayerId) {
+        let pi = owner.0 as usize;
+        if pi >= self.tech.len() {
+            return;
+        }
         let new_stats = self.stats.for_player(&self.tech[pi]);
         for e in self.entities.iter_mut().filter(|e| e.owner == owner && !e.is_dying()) {
             let old_max = e.max_hp;
@@ -625,6 +645,158 @@ impl World {
             }
         }
         self.pstats[pi] = new_stats;
+        let age = Age::from_attribute(self.tech[pi].attribute(crate::tech::attr::CURRENT_AGE));
+        if let Some(p) = self.players.get_mut(pi) {
+            p.age = p.age.max(age);
+        }
+    }
+
+    /// `owner`'s current master of `kind` (after upgrades it carries the new unit's name,
+    /// stats and graphics but keeps its id).
+    pub fn master_of(&self, owner: PlayerId, kind: UnitKind) -> Option<&aoe_assets::DatUnit> {
+        self.tech.get(owner.0 as usize)?.master(kind.dat_id())
+    }
+
+    pub fn has_tech_tree(&self) -> bool {
+        !self.techs.is_empty()
+    }
+
+    pub fn techs(&self) -> &[DatTech] {
+        &self.techs
+    }
+
+    /// `TRIBE_Player_Tech::get_tech_state` (-1 when there is no DAT tech tree).
+    pub fn tech_state(&self, owner: PlayerId, tech: usize) -> i8 {
+        self.tech.get(owner.0 as usize).map_or(-1, |t| t.state(tech))
+    }
+
+    /// Seconds researched so far.
+    pub fn tech_progress(&self, owner: PlayerId, tech: usize) -> f32 {
+        self.tech
+            .get(owner.0 as usize)
+            .and_then(|t| t.tech_done.get(tech).copied())
+            .unwrap_or(0.0)
+    }
+
+    /// `TRIBE_Player_Tech::do_tech` for `owner`, then refresh its objects.
+    pub fn do_tech(&mut self, owner: PlayerId, tech: usize) -> bool {
+        let pi = owner.0 as usize;
+        if pi >= self.tech.len() || tech >= self.techs.len() {
+            return false;
+        }
+        let (effects, techs) = (Arc::clone(&self.effects), Arc::clone(&self.techs));
+        let done = self.tech[pi].do_tech(&effects, &techs, tech);
+        if done {
+            self.refresh_player_masters(owner);
+        }
+        done
+    }
+
+    /// Paid tech cost.
+    pub fn tech_cost(&self, tech: usize) -> Resources {
+        if tech >= self.techs.len() {
+            return Resources::default();
+        }
+        let [food, wood, stone, gold] = PlayerTech::tech_cost(&self.techs, tech);
+        Resources { food, wood, gold, stone }
+    }
+
+    /// Techs `owner` can start at a building of `kind` now (state 1), in DAT order.
+    pub fn researchable_at(&self, owner: PlayerId, kind: UnitKind) -> Vec<usize> {
+        let loc = kind.dat_id();
+        (0..self.techs.len())
+            .filter(|&i| self.techs[i].location == loc && self.tech_state(owner, i) == crate::tech::tech_state::AVAILABLE)
+            .collect()
+    }
+
+    /// Whether `owner`'s master of `kind` is enabled (`available`, set by effect command 2).
+    /// Without a DAT tech tree the legacy age rules apply.
+    pub fn is_unlocked(&self, owner: PlayerId, kind: UnitKind) -> bool {
+        match self.tech.get(owner.0 as usize).filter(|_| self.has_tech_tree()) {
+            Some(t) => t.master(kind.dat_id()).is_some_and(|m| m.static_ext.available != 0),
+            None => self.player(owner).age >= kind.required_age(),
+        }
+    }
+
+    /// Units `owner` can train at a building of `kind` (`train_location`, unlocked).
+    pub fn trainable_at(&self, owner: PlayerId, kind: UnitKind) -> Vec<UnitKind> {
+        UnitKind::trainable_at(kind)
+            .iter()
+            .copied()
+            .chain(UnitKind::ALL.iter().copied().filter(|k| *k == UnitKind::Villager && kind == UnitKind::TownCenter))
+            .filter(|&u| self.can_train_at(owner, u, kind))
+            .fold(Vec::new(), |mut v, u| {
+                if !v.contains(&u) {
+                    v.push(u);
+                }
+                v
+            })
+    }
+
+    fn can_train_at(&self, owner: PlayerId, unit: UnitKind, building: UnitKind) -> bool {
+        if unit.is_building() {
+            return false;
+        }
+        let location = match self.tech.get(owner.0 as usize).filter(|_| self.has_tech_tree()) {
+            Some(t) => t.master(unit.dat_id()).map(|m| m.train_location),
+            None => unit.train_location().map(|b| b.dat_id()),
+        };
+        location == Some(building.dat_id()) && self.is_unlocked(owner, unit)
+    }
+
+    /// A short "needs X" text for a locked building or unit: the tech that enables it and
+    /// its missing prerequisites.
+    pub fn unlock_hint(&self, owner: PlayerId, kind: UnitKind) -> String {
+        if !self.has_tech_tree() {
+            return format!("Requires {}", kind.required_age().display_name());
+        }
+        let id = kind.dat_id();
+        let enabling = (0..self.techs.len()).find(|&i| {
+            let e = self.techs[i].effect;
+            e >= 0
+                && self.effects.get(e as usize).is_some_and(|ef| {
+                    ef.commands.iter().any(|c| c.command == 2 && c.a == id && c.b == 1)
+                })
+        });
+        let Some(t) = enabling else { return "Not available".into() };
+        let tech = &self.techs[t];
+        if tech.location >= 0 {
+            return format!("Research {}", tech.name);
+        }
+        let missing: Vec<String> = tech
+            .required_techs
+            .iter()
+            .filter(|&&r| r >= 0 && self.tech_state(owner, r as usize) != crate::tech::tech_state::DONE)
+            .map(|&r| self.techs[r as usize].name.clone())
+            .collect();
+        if missing.is_empty() { "Not available".into() } else { format!("Needs: {}", missing.join(", ")) }
+    }
+
+    /// `set_object_state(ACTIVE)` of a building: `do_tech(on_build_make_tech)`.
+    fn on_building_completed(&mut self, idx: usize) {
+        let (owner, kind) = (self.entities[idx].owner, self.entities[idx].kind);
+        let tech = self
+            .tech
+            .get(owner.0 as usize)
+            .and_then(|t| t.master(kind.dat_id()))
+            .and_then(|m| m.building_ext.as_ref())
+            .map_or(-1, |b| b.on_build_make_tech);
+        if tech > -1 {
+            self.do_tech(owner, tech as usize);
+        }
+    }
+
+    /// Age tech id for advancing `owner` to `age` (attributes 25 / 23 / 24).
+    fn age_tech_id(&self, owner: PlayerId, age: Age) -> Option<usize> {
+        let t = self.tech.get(owner.0 as usize)?;
+        let slot = match age {
+            Age::Tool => crate::tech::attr::TOOL_AGE_TECH,
+            Age::Bronze => crate::tech::attr::BRONZE_AGE_TECH,
+            Age::Iron => crate::tech::attr::IRON_AGE_TECH,
+            Age::Stone => return None,
+        };
+        let id = t.attribute(slot) as usize;
+        (id < self.techs.len()).then_some(id)
     }
 
     /// DAT tech that advances `owner` to `age` (player attributes 25 / 23 / 24 hold the
@@ -634,7 +806,7 @@ impl World {
         let slot = match age {
             Age::Tool => crate::tech::attr::TOOL_AGE_TECH,
             Age::Bronze => crate::tech::attr::BRONZE_AGE_TECH,
-            // The engine has no Iron age yet (`IRON_AGE_TECH` = attribute 24).
+            Age::Iron => crate::tech::attr::IRON_AGE_TECH,
             Age::Stone => return None,
         };
         self.techs.get(t.attribute(slot) as usize)
@@ -810,7 +982,59 @@ impl World {
         self.id_to_index.insert(id, idx);
         self.add_entity_to_obstruction(idx);
         self.register_static_tiles(kind, pos, building_tile, true);
+        if kind.is_building() && build_progress >= 1.0 {
+            self.on_building_completed(idx);
+        }
         id
+    }
+
+    /// Why `player` cannot research `tech` at `building` now (None: it can).
+    pub fn research_blocker(&self, player: PlayerId, building: EntityId, tech: usize) -> Option<&'static str> {
+        let Some(b) = self.entity(building) else { return Some("No building") };
+        let t = self.techs.get(tech)?;
+        if b.owner != player || !b.is_completed() || b.is_dying() || t.location != b.kind.dat_id() {
+            return Some("Not researched here");
+        }
+        if self.tech_state(player, tech) != crate::tech::tech_state::AVAILABLE {
+            return Some("Not available");
+        }
+        // `do_command_research`: a building training or researching is busy.
+        if !b.train_queue.is_empty() {
+            return Some("Building is busy");
+        }
+        if !self.player(player).resources.can_afford(self.tech_cost(tech)) {
+            return Some("Not enough resources");
+        }
+        None
+    }
+
+    /// `TRIBE_Command::do_command_research` → `TRIBE_Action_Make_Tech::first_in_stack`
+    /// → `start_research(id, charge = 1)`: pay now, state 2, work at the building.
+    fn start_research(&mut self, player: PlayerId, building: EntityId, tech: usize) {
+        if self.research_blocker(player, building, tech).is_some() {
+            return;
+        }
+        let cost = self.tech_cost(tech);
+        if !self.player_mut(player).resources.spend(cost) {
+            return;
+        }
+        let pi = player.0 as usize;
+        self.tech[pi].tech_state[tech] = crate::tech::tech_state::RESEARCHING;
+        let total = self.techs[tech].research_time as f32;
+        let age = [Age::Tool, Age::Bronze, Age::Iron]
+            .into_iter()
+            .find(|&a| self.age_tech_id(player, a) == Some(tech));
+        if age.is_some() {
+            self.player_mut(player).researching_age = age;
+        }
+        if let Some(bi) = self.entity_index(building) {
+            self.entities[bi].train_queue.push_back(TrainJob {
+                kind: TrainJobKind::Research(tech as u16),
+                total_sec: total,
+                remaining_sec: total,
+                started: true,
+            });
+        }
     }
 
     pub fn can_build(&self, player: PlayerId, kind: UnitKind) -> Result<(), &'static str> {
@@ -821,10 +1045,10 @@ impl World {
             return Err("Towers disabled by match rules");
         }
         let p = self.player(player);
-        if p.age < kind.required_age() {
-            return Err("Requires higher Age");
+        if !self.is_unlocked(player, kind) {
+            return Err("Not available yet");
         }
-        if kind == UnitKind::Farm {
+        if !self.has_tech_tree() && kind == UnitKind::Farm {
             let has_market = self.entities.iter().any(|e| {
                 e.owner == player
                     && e.kind == UnitKind::Market
@@ -850,6 +1074,19 @@ impl World {
         if p.researching_age.is_some() {
             return Err("Age advance already in progress");
         }
+        if let Some(t) = self.age_tech_id(player, next_age).filter(|_| self.has_tech_tree()) {
+            return match self.tech_state(player, t) {
+                crate::tech::tech_state::AVAILABLE => {
+                    if p.resources.can_afford(self.tech_cost(t)) {
+                        Ok(next_age)
+                    } else {
+                        Err("Not enough resources")
+                    }
+                }
+                crate::tech::tech_state::RESEARCHING => Err("Age advance already in progress"),
+                _ => Err("Requires 2 buildings of the current age"),
+            };
+        }
         let (cost, _) = self.age_advance_cost(player).unwrap_or_default();
         if !p.resources.can_afford(cost) {
             return Err("Need more Food to advance age");
@@ -870,14 +1107,14 @@ impl World {
                         | UnitKind::Market
                         | UnitKind::WatchTower
                 ),
-                Age::Bronze => false,
+                Age::Bronze | Age::Iron => false,
             })
             .count();
         if qual_count < 2 {
             return match p.age {
                 Age::Stone => Err("Requires 2 Stone Age buildings (Barracks/Granary/Storage Pit)"),
                 Age::Tool => Err("Requires 2 Tool Age buildings (Range/Stable/Market/Tower)"),
-                Age::Bronze => Err("Max age reached"),
+                Age::Bronze | Age::Iron => Err("Max age reached"),
             };
         }
         Ok(next_age)
@@ -1471,25 +1708,24 @@ impl World {
                 }
             }
             Command::Train { building, kind } => {
-                if kind.is_building() || kind.train_location().is_none() {
+                if kind.is_building() {
                     return;
                 }
                 let Some(b_idx) = self.entity_index(*building) else {
                     return;
                 };
                 let b = &self.entities[b_idx];
+                // A building researching is busy (`do_command_make`: work type 0x67).
                 if b.owner != player
                     || !b.is_completed()
                     || b.is_dying()
-                    || kind.train_location() != Some(b.kind)
+                    || !self.can_train_at(player, *kind, b.kind)
                     || b.train_queue.len() >= 8
+                    || b.train_queue.iter().any(|j| matches!(j.kind, TrainJobKind::Research(_)))
                 {
                     return;
                 }
                 let p = self.player(player);
-                if p.age < kind.required_age() {
-                    return;
-                }
                 let cost = self.unit_cost(p.id, *kind);
                 let total_sec = self.stats_for(player).get(*kind).train_time_sec;
                 if !self.player_mut(player).resources.spend(cost) {
@@ -1518,6 +1754,10 @@ impl World {
                 let Ok(next_age) = self.can_advance_age(player) else {
                     return;
                 };
+                if let Some(t) = self.age_tech_id(player, next_age).filter(|_| self.has_tech_tree()) {
+                    self.start_research(player, *town_center, t);
+                    return;
+                }
                 let (cost, total_sec) = self.age_advance_cost(player).unwrap_or_default();
                 let p = self.player_mut(player);
                 p.resources.spend(cost);
@@ -1528,6 +1768,9 @@ impl World {
                     remaining_sec: total_sec,
                     started: false,
                 });
+            }
+            Command::Research { building, tech } => {
+                self.start_research(player, *building, *tech as usize);
             }
             Command::SetRally { building, target } => {
                 if let Some(b_idx) = self.entity_index(*building)
@@ -1593,6 +1836,34 @@ impl World {
                     if reached {
                         self.on_age_reached(owner, next_age);
                     }
+                }
+            }
+            TrainJobKind::Research(tech) => {
+                // `TRIBE_Action_Make_Tech::update`: work = dt × the building's work_rate.
+                let tech = tech as usize;
+                let rate = self
+                    .tech
+                    .get(pidx)
+                    .and_then(|t| t.master(b.kind.dat_id()))
+                    .map_or(1.0, |m| m.moving_ext.work_rate);
+                let work = dt * rate;
+                let (effects, techs) = (Arc::clone(&self.effects), Arc::clone(&self.techs));
+                let finished = self.tech[pidx].research(&effects, &techs, tech, work);
+                let done = self.tech[pidx].tech_done.get(tech).copied().unwrap_or(0.0);
+                let b = &mut self.entities[idx];
+                if let Some(front) = b.train_queue.front_mut() {
+                    front.remaining_sec = (front.total_sec - done).max(0.0);
+                }
+                if finished || self.tech[pidx].state(tech) == crate::tech::tech_state::DONE {
+                    b.train_queue.pop_front();
+                    if self.players[pidx].researching_age.is_some()
+                        && [Age::Tool, Age::Bronze, Age::Iron]
+                            .into_iter()
+                            .any(|a| self.age_tech_id(owner, a) == Some(tech))
+                    {
+                        self.players[pidx].researching_age = None;
+                    }
+                    self.refresh_player_masters(owner);
                 }
             }
             TrainJobKind::Unit(ukind) => {
@@ -1965,7 +2236,8 @@ impl World {
                         let tgt_ang = angle_between(pos, tpos);
                         let e = &mut self.entities[idx];
                         e.facing_angle = move_angle_toward(e.facing_angle, tgt_ang, 18.0 * dt);
-                        if e.attack_cooldown <= 0.0 {
+                        // `RGE_Action_Attack`: closer than `minimum_weapon_range` it does not fire.
+                        if e.attack_cooldown <= 0.0 && !(st.min_range > 0.0 && gap < st.min_range) {
                             e.attack_cooldown = eff_reload;
                             if st.is_ranged {
                                 projectiles.push(PendingProj {
@@ -2054,7 +2326,8 @@ impl World {
                     let tgt_ang = angle_between(pos, tpos);
                     let e = &mut self.entities[idx];
                     e.facing_angle = move_angle_toward(e.facing_angle, tgt_ang, 18.0 * dt);
-                    if e.attack_cooldown <= 0.0 {
+                    // `RGE_Action_Attack`: closer than `minimum_weapon_range` it does not fire.
+                    if e.attack_cooldown <= 0.0 && !(st.min_range > 0.0 && gap < st.min_range) {
                         e.attack_cooldown = eff_reload;
                         if st.is_ranged {
                             projectiles.push(PendingProj {
@@ -2627,6 +2900,9 @@ impl World {
                     let delta = (dt * work_mult) / btime;
                     let next_p = (self.entities[b_idx].build_progress + delta).min(1.0);
                     self.entities[b_idx].build_progress = next_p;
+                    if next_p >= 1.0 {
+                        self.on_building_completed(b_idx);
+                    }
                     self.entities[b_idx].hp = (self.entities[b_idx].hp
                         + self.entities[b_idx].max_hp * delta)
                         .min(self.entities[b_idx].max_hp);
@@ -2675,8 +2951,73 @@ impl World {
         }
     }
 
+    /// `area_effect_range` / `area_effect_level` of `owner`'s master `master`.
+    fn master_area(&self, owner: PlayerId, master: i16) -> (f32, u8) {
+        self.tech
+            .get(owner.0 as usize)
+            .and_then(|t| t.master(master))
+            .filter(|m| m.unit_type >= 50)
+            .map_or((0.0, 0), |m| (m.combat_ext.area_effect_range, m.combat_ext.area_effect_level))
+    }
+
+    /// `TRIBE_Combat_Object::area_attack` (`t_c_obj.cpp:895`): every object whose box is
+    /// within `area_effect_range` of (x, y) and whose `area_effect_object_level` is at least
+    /// the attacker's `area_effect_level` takes the attacker's weapons, friend or foe; the
+    /// elephant and chariot lines (46, 40, 339, 345) spare their own player's objects.
+    /// Hit chance (`base_hit_chance`) is not rolled (the engine never rolls it).
+    fn area_attack(
+        &mut self,
+        owner: PlayerId,
+        attacker: Option<EntityId>,
+        master: i16,
+        raw: f32,
+        at: Vec2,
+        ignore: Option<EntityId>,
+    ) {
+        let (r, level) = self.master_area(owner, master);
+        if !(r > 0.0) {
+            return;
+        }
+        let spares_own = matches!(master, 46 | 40 | 339 | 345);
+        let r2 = r * r;
+        let hits: Vec<EntityId> = self
+            .entities
+            .iter()
+            .filter(|e| {
+                Some(e.id) != ignore
+                    && Some(e.id) != attacker
+                    && e.is_alive_combat_target()
+                    && !(spares_own && e.owner == owner)
+            })
+            .filter(|e| {
+                let st = self.stats_for(e.owner).get(e.kind);
+                if st.area_object_level < level {
+                    return false;
+                }
+                let rad = st.radius;
+                let dx = ((e.pos.x - at.x).abs() - rad).max(0.0);
+                let dy = ((e.pos.y - at.y).abs() - rad).max(0.0);
+                r2 > dx * dx + dy * dy
+            })
+            .map(|e| e.id)
+            .collect();
+        for id in hits {
+            self.apply_damage(id, attacker, raw, master);
+        }
+    }
+
     fn flush_combat(&mut self, damages: Vec<PendingDmg>, projectiles: Vec<PendingProj>) {
         for d in damages {
+            // `TRIBE_Combat_Object::do_attack` (`t_c_obj.cpp:323`): a melee attacker with a
+            // blast radius (war elephant, scythe chariot) also hits everything around.
+            let owner = self.entity(d.attacker).map(|a| a.owner);
+            let area = owner.map_or(0.0, |o| self.master_area(o, d.src_master).0);
+            if area > 0.0
+                && let Some(o) = owner
+                && let Some(tp) = self.entity(d.target).map(|t| t.pos)
+            {
+                self.area_attack(o, Some(d.attacker), d.src_master, d.amount, tp, Some(d.target));
+            }
             self.apply_damage(d.target, Some(d.attacker), d.amount, d.src_master);
         }
         for p in projectiles {
@@ -2780,8 +3121,14 @@ impl World {
         if pr.progress >= 1.0
             && let Some(id) = pr.target_entity
         {
-            let (attacker, dmg, src) = (pr.attacker, pr.damage, pr.src_master);
-            self.apply_damage(id, attacker, dmg, src);
+            let (attacker, dmg, src, owner, at) = (pr.attacker, pr.damage, pr.src_master, pr.owner, pr.pos);
+            // `RGE_Combat_Object::do_attack` (`com_obj.cpp:274`): a launcher with a blast
+            // radius (stone thrower) only does `area_attack` at the impact point.
+            if self.master_area(owner, src).0 > 0.0 {
+                self.area_attack(owner, attacker, src, dmg, at, None);
+            } else {
+                self.apply_damage(id, attacker, dmg, src);
+            }
         }
     }
 
@@ -2913,7 +3260,11 @@ impl World {
                 }
                 *herd_buf = herd;
             }
-        } else if self.entities[t_idx].is_idle() && tk.is_military() {
+        } else if self.entities[t_idx].is_idle()
+            && tk.is_military()
+            // Splash from an own or allied blast is not an enemy to chase.
+            && self.entity(atk_id).is_some_and(|a| self.is_hostile(self.entities[t_idx].owner, a.owner))
+        {
             let eff_range = self
                 .stats_for(self.entities[t_idx].owner)
                 .get(tk)
@@ -4099,6 +4450,22 @@ impl World {
                         .set_building_footprint(building_tile, kind.footprint(), kind, false);
                 } else if kind.is_gaia_resource() {
                     self.map.set_blocked(pos.x as i32, pos.y as i32, false);
+                }
+                // `~TRIBE_Action_Make_Tech`: `cancel_research(id, refund = 0)`.
+                let pidx = (self.entities[idx].owner.0 as usize).min(self.players.len().saturating_sub(1));
+                let researching: Vec<usize> = self.entities[idx]
+                    .train_queue
+                    .iter()
+                    .filter_map(|j| match j.kind {
+                        TrainJobKind::Research(t) => Some(t as usize),
+                        _ => None,
+                    })
+                    .collect();
+                for t in researching {
+                    if let Some(pt) = self.tech.get_mut(pidx) {
+                        pt.cancel_research(t);
+                    }
+                    self.players[pidx].researching_age = None;
                 }
                 if self.entities[idx]
                     .train_queue

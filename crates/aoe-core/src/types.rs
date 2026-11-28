@@ -27,6 +27,7 @@ pub enum Age {
     Stone = 0,
     Tool = 1,
     Bronze = 2,
+    Iron = 3,
 }
 
 impl Age {
@@ -35,6 +36,7 @@ impl Age {
             Age::Stone => "Stone Age",
             Age::Tool => "Tool Age",
             Age::Bronze => "Bronze Age",
+            Age::Iron => "Iron Age",
         }
     }
 
@@ -42,23 +44,37 @@ impl Age {
         match self {
             Age::Stone => Some(Age::Tool),
             Age::Tool => Some(Age::Bronze),
-            Age::Bronze => None,
+            Age::Bronze => Some(Age::Iron),
+            Age::Iron => None,
         }
     }
 
+    /// `PLAYER_ATTRIBUTE_CURRENT_AGE` (6): 1 Stone … 4 Iron, set by the age techs' effects.
+    pub fn from_attribute(v: f32) -> Age {
+        match v as i32 {
+            i32::MIN..=1 => Age::Stone,
+            2 => Age::Tool,
+            3 => Age::Bronze,
+            _ => Age::Iron,
+        }
+    }
+
+    /// Fallback without DAT (DAT: techs 101 / 102 / 103).
     pub fn advance_food_cost(self) -> f32 {
         match self {
             Age::Stone => 500.0,
             Age::Tool => 800.0,
-            Age::Bronze => 0.0,
+            Age::Bronze => 1000.0,
+            Age::Iron => 0.0,
         }
     }
 
     pub fn research_ticks(self) -> u32 {
         match self {
-            Age::Stone => 35 * (TICK_RATE as u32),
-            Age::Tool => 45 * (TICK_RATE as u32),
-            Age::Bronze => 0,
+            Age::Stone => 120 * (TICK_RATE as u32),
+            Age::Tool => 140 * (TICK_RATE as u32),
+            Age::Bronze => 160 * (TICK_RATE as u32),
+            Age::Iron => 0,
         }
     }
 }
@@ -176,6 +192,14 @@ pub enum UnitKind {
     Scout,
     Chariot,
     Cavalry,
+    ImprovedBowman,
+    HorseArcher,
+    ElephantArcher,
+    WarElephant,
+    Camel,
+    Hoplite,
+    StoneThrower,
+    Ballista,
     // Buildings
     TownCenter,
     House,
@@ -187,6 +211,9 @@ pub enum UnitKind {
     Market,
     WatchTower,
     Farm,
+    Academy,
+    GovernmentCenter,
+    SiegeWorkshop,
     // Gaia resources & wildlife
     Tree,
     BerryBush,
@@ -202,7 +229,7 @@ pub enum UnitKind {
 }
 
 impl UnitKind {
-    pub const ALL: [UnitKind; 29] = [
+    pub const ALL: [UnitKind; 40] = [
         UnitKind::Villager,
         UnitKind::Clubman,
         UnitKind::Axeman,
@@ -213,6 +240,14 @@ impl UnitKind {
         UnitKind::Scout,
         UnitKind::Chariot,
         UnitKind::Cavalry,
+        UnitKind::ImprovedBowman,
+        UnitKind::HorseArcher,
+        UnitKind::ElephantArcher,
+        UnitKind::WarElephant,
+        UnitKind::Camel,
+        UnitKind::Hoplite,
+        UnitKind::StoneThrower,
+        UnitKind::Ballista,
         UnitKind::TownCenter,
         UnitKind::House,
         UnitKind::Barracks,
@@ -223,6 +258,9 @@ impl UnitKind {
         UnitKind::Market,
         UnitKind::WatchTower,
         UnitKind::Farm,
+        UnitKind::Academy,
+        UnitKind::GovernmentCenter,
+        UnitKind::SiegeWorkshop,
         UnitKind::Tree,
         UnitKind::BerryBush,
         UnitKind::GoldMine,
@@ -246,6 +284,17 @@ impl UnitKind {
             UnitKind::Scout => "Scout",
             UnitKind::Chariot => "Chariot",
             UnitKind::Cavalry => "Cavalry",
+            UnitKind::ImprovedBowman => "Improved Bowman",
+            UnitKind::HorseArcher => "Horse Archer",
+            UnitKind::ElephantArcher => "Elephant Archer",
+            UnitKind::WarElephant => "War Elephant",
+            UnitKind::Camel => "Camel Rider",
+            UnitKind::Hoplite => "Hoplite",
+            UnitKind::StoneThrower => "Stone Thrower",
+            UnitKind::Ballista => "Ballista",
+            UnitKind::Academy => "Academy",
+            UnitKind::GovernmentCenter => "Government Center",
+            UnitKind::SiegeWorkshop => "Siege Workshop",
             UnitKind::TownCenter => "Town Center",
             UnitKind::House => "House",
             UnitKind::Barracks => "Barracks",
@@ -280,13 +329,25 @@ impl UnitKind {
             UnitKind::Scout => 299,
             UnitKind::Chariot => 40,
             UnitKind::Cavalry => 37,
+            UnitKind::ImprovedBowman => 5,
+            UnitKind::HorseArcher => 39,
+            UnitKind::ElephantArcher => 25,
+            UnitKind::WarElephant => 46,
+            UnitKind::Camel => 338,
+            UnitKind::Hoplite => 93,
+            UnitKind::StoneThrower => 35,
+            UnitKind::Ballista => 11,
+            UnitKind::Academy => 0,
+            UnitKind::GovernmentCenter => 82,
+            UnitKind::SiegeWorkshop => 49,
             UnitKind::TownCenter => 109,
             UnitKind::House => 70,
             UnitKind::Barracks => 12,
             UnitKind::Granary => 68,
             UnitKind::StoragePit => 103,
             UnitKind::ArcheryRange => 87,
-            UnitKind::Stable => 86,
+            // Buildable master (tech 97 enables 101; Bronze Age copies Stable1 (86) into it).
+            UnitKind::Stable => 101,
             UnitKind::Market => 84,
             UnitKind::WatchTower => 79,
             UnitKind::Farm => 50,
@@ -315,6 +376,9 @@ impl UnitKind {
                 | UnitKind::Market
                 | UnitKind::WatchTower
                 | UnitKind::Farm
+                | UnitKind::Academy
+                | UnitKind::GovernmentCenter
+                | UnitKind::SiegeWorkshop
         )
     }
 
@@ -330,18 +394,26 @@ impl UnitKind {
                 | UnitKind::Scout
                 | UnitKind::Chariot
                 | UnitKind::Cavalry
+                | UnitKind::ImprovedBowman
+                | UnitKind::HorseArcher
+                | UnitKind::ElephantArcher
+                | UnitKind::WarElephant
+                | UnitKind::Camel
+                | UnitKind::Hoplite
+                | UnitKind::StoneThrower
+                | UnitKind::Ballista
         )
     }
 
     pub fn is_infantry(self) -> bool {
         matches!(
             self,
-            UnitKind::Clubman | UnitKind::Axeman | UnitKind::ShortSwordsman
+            UnitKind::Clubman | UnitKind::Axeman | UnitKind::ShortSwordsman | UnitKind::Hoplite
         )
     }
 
     pub fn is_cavalry(self) -> bool {
-        matches!(self, UnitKind::Scout | UnitKind::Cavalry)
+        matches!(self, UnitKind::Scout | UnitKind::Cavalry | UnitKind::Camel | UnitKind::WarElephant)
     }
 
     pub fn is_chariot(self) -> bool {
@@ -349,7 +421,18 @@ impl UnitKind {
     }
 
     pub fn is_archer(self) -> bool {
-        matches!(self, UnitKind::Bowman | UnitKind::ChariotArcher)
+        matches!(
+            self,
+            UnitKind::Bowman
+                | UnitKind::ImprovedBowman
+                | UnitKind::ChariotArcher
+                | UnitKind::HorseArcher
+                | UnitKind::ElephantArcher
+        )
+    }
+
+    pub fn is_siege(self) -> bool {
+        matches!(self, UnitKind::StoneThrower | UnitKind::Ballista)
     }
 
     pub fn is_mobile(self) -> bool {
@@ -365,6 +448,14 @@ impl UnitKind {
                 | UnitKind::Scout
                 | UnitKind::Chariot
                 | UnitKind::Cavalry
+                | UnitKind::ImprovedBowman
+                | UnitKind::HorseArcher
+                | UnitKind::ElephantArcher
+                | UnitKind::WarElephant
+                | UnitKind::Camel
+                | UnitKind::Hoplite
+                | UnitKind::StoneThrower
+                | UnitKind::Ballista
                 | UnitKind::Gazelle
                 | UnitKind::Elephant
                 | UnitKind::Lion
@@ -411,7 +502,10 @@ impl UnitKind {
             | UnitKind::ArcheryRange
             | UnitKind::Stable
             | UnitKind::Market
-            | UnitKind::Farm => (3, 3),
+            | UnitKind::Farm
+            | UnitKind::Academy
+            | UnitKind::GovernmentCenter
+            | UnitKind::SiegeWorkshop => (3, 3),
             UnitKind::House | UnitKind::WatchTower => (2, 2),
             _ => (1, 1),
         }
@@ -438,7 +532,18 @@ impl UnitKind {
             UnitKind::ShortSwordsman
             | UnitKind::ChariotArcher
             | UnitKind::Chariot
-            | UnitKind::Cavalry => Age::Bronze,
+            | UnitKind::Cavalry
+            | UnitKind::ImprovedBowman
+            | UnitKind::Camel
+            | UnitKind::Academy
+            | UnitKind::GovernmentCenter
+            | UnitKind::SiegeWorkshop => Age::Bronze,
+            UnitKind::HorseArcher
+            | UnitKind::ElephantArcher
+            | UnitKind::WarElephant
+            | UnitKind::Hoplite
+            | UnitKind::StoneThrower
+            | UnitKind::Ballista => Age::Iron,
             _ => Age::Stone,
         }
     }
@@ -449,8 +554,18 @@ impl UnitKind {
             UnitKind::Clubman | UnitKind::Axeman | UnitKind::Slinger | UnitKind::ShortSwordsman => {
                 Some(UnitKind::Barracks)
             }
-            UnitKind::Bowman | UnitKind::ChariotArcher => Some(UnitKind::ArcheryRange),
-            UnitKind::Scout | UnitKind::Chariot | UnitKind::Cavalry => Some(UnitKind::Stable),
+            UnitKind::Bowman
+            | UnitKind::ImprovedBowman
+            | UnitKind::ChariotArcher
+            | UnitKind::HorseArcher
+            | UnitKind::ElephantArcher => Some(UnitKind::ArcheryRange),
+            UnitKind::Scout
+            | UnitKind::Chariot
+            | UnitKind::Cavalry
+            | UnitKind::WarElephant
+            | UnitKind::Camel => Some(UnitKind::Stable),
+            UnitKind::Hoplite => Some(UnitKind::Academy),
+            UnitKind::StoneThrower | UnitKind::Ballista => Some(UnitKind::SiegeWorkshop),
             _ => None,
         }
     }
@@ -482,6 +597,9 @@ impl UnitKind {
             UnitKind::ArcheryRange,
             UnitKind::Stable,
             UnitKind::WatchTower,
+            UnitKind::Academy,
+            UnitKind::GovernmentCenter,
+            UnitKind::SiegeWorkshop,
             UnitKind::TownCenter,
         ]
     }
@@ -495,8 +613,22 @@ impl UnitKind {
                 UnitKind::Slinger,
                 UnitKind::ShortSwordsman,
             ],
-            UnitKind::ArcheryRange => &[UnitKind::Bowman, UnitKind::ChariotArcher],
-            UnitKind::Stable => &[UnitKind::Scout, UnitKind::Chariot, UnitKind::Cavalry],
+            UnitKind::ArcheryRange => &[
+                UnitKind::Bowman,
+                UnitKind::ImprovedBowman,
+                UnitKind::ChariotArcher,
+                UnitKind::HorseArcher,
+                UnitKind::ElephantArcher,
+            ],
+            UnitKind::Stable => &[
+                UnitKind::Scout,
+                UnitKind::Chariot,
+                UnitKind::Cavalry,
+                UnitKind::WarElephant,
+                UnitKind::Camel,
+            ],
+            UnitKind::Academy => &[UnitKind::Hoplite],
+            UnitKind::SiegeWorkshop => &[UnitKind::StoneThrower, UnitKind::Ballista],
             _ => &[],
         }
     }
@@ -514,6 +646,15 @@ pub struct UnitStats {
     pub armor: f32,
     pub is_ranged: bool,
     pub projectile_slp: u32,
+    /// `minimum_weapon_range` (siege cannot hit closer).
+    pub min_range: f32,
+    /// `area_effect_range` / `area_effect_level` (blast).
+    pub area_range: f32,
+    pub area_level: u8,
+    /// `area_effect_object_level` of this object as a blast victim.
+    pub area_object_level: u8,
+    /// `missile_id` (-1: melee).
+    pub missile_id: i16,
     pub cost: Resources,
     pub train_time_sec: f32,
     pub build_time_sec: f32,
@@ -1115,6 +1256,16 @@ fn apply_dat_unit(st: &mut UnitStats, u: &aoe_assets::DatUnit, kind: UnitKind) {
     {
         st.initial_resource = u.resource_storages[0].amount;
     }
+    if u.unit_type >= 50 {
+        st.min_range = u.combat_ext.minimum_weapon_range;
+        st.area_range = u.combat_ext.area_effect_range;
+        st.area_level = u.combat_ext.area_effect_level;
+        st.missile_id = u.combat_ext.missile_id;
+        if !kind.is_building() {
+            st.is_ranged = u.combat_ext.missile_id >= 0;
+        }
+    }
+    st.area_object_level = u.static_ext.area_effect_object_level;
     let parsed_cost = parse_dat_cost(u);
     if parsed_cost.food + parsed_cost.wood + parsed_cost.gold + parsed_cost.stone
         > 0.0
@@ -1150,6 +1301,20 @@ fn cost(food: f32, wood: f32, gold: f32, stone: f32) -> Resources {
 }
 
 fn fallback_stats(kind: UnitKind) -> UnitStats {
+    // Kinds added with the full tech tree reuse a close template; the DAT overrides it.
+    let template = match kind {
+        UnitKind::ImprovedBowman | UnitKind::HorseArcher | UnitKind::ElephantArcher => UnitKind::Bowman,
+        UnitKind::WarElephant | UnitKind::Camel => UnitKind::Cavalry,
+        UnitKind::Hoplite => UnitKind::ShortSwordsman,
+        UnitKind::StoneThrower | UnitKind::Ballista => UnitKind::ChariotArcher,
+        UnitKind::Academy | UnitKind::GovernmentCenter | UnitKind::SiegeWorkshop => UnitKind::Barracks,
+        k => k,
+    };
+    if template != kind {
+        let mut st = fallback_stats(template);
+        st.kind = kind;
+        return st;
+    }
     match kind {
         UnitKind::Villager => UnitStats {
             kind,
@@ -1177,6 +1342,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: -1,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::Clubman => UnitStats {
             kind,
@@ -1204,6 +1374,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: -1,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::Axeman => UnitStats {
             kind,
@@ -1231,6 +1406,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: -1,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::Slinger => UnitStats {
             kind,
@@ -1258,6 +1438,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: -1,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::ShortSwordsman => UnitStats {
             kind,
@@ -1285,6 +1470,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: -1,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::Bowman => UnitStats {
             kind,
@@ -1312,6 +1502,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: -1,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::ChariotArcher => UnitStats {
             kind,
@@ -1339,6 +1534,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: -1,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::Scout => UnitStats {
             kind,
@@ -1366,6 +1566,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: -1,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::Chariot => UnitStats {
             kind,
@@ -1393,6 +1598,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: -1,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::Cavalry => UnitStats {
             kind,
@@ -1420,6 +1630,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: -1,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::TownCenter => UnitStats {
             kind,
@@ -1447,6 +1662,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: 82,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::House => UnitStats {
             kind,
@@ -1474,6 +1694,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: 86,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::Barracks => UnitStats {
             kind,
@@ -1501,6 +1726,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: 82,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::Granary => UnitStats {
             kind,
@@ -1528,6 +1758,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: 82,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::StoragePit => UnitStats {
             kind,
@@ -1555,6 +1790,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: 82,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::ArcheryRange => UnitStats {
             kind,
@@ -1582,6 +1822,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: 82,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::Stable => UnitStats {
             kind,
@@ -1609,6 +1854,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: 82,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::Market => UnitStats {
             kind,
@@ -1636,6 +1886,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: 82,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::WatchTower => UnitStats {
             kind,
@@ -1663,6 +1918,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: 79,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::Farm => UnitStats {
             kind,
@@ -1690,6 +1950,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: 82,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::Tree => UnitStats {
             kind,
@@ -1717,6 +1982,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: -1,
             running_graphic: -1,
             carcass_graphic: 538,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::BerryBush => UnitStats {
             kind,
@@ -1744,6 +2014,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: -1,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::GoldMine => UnitStats {
             kind,
@@ -1771,6 +2046,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: -1,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::StoneMine => UnitStats {
             kind,
@@ -1798,6 +2078,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: -1,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::Gazelle => UnitStats {
             kind,
@@ -1825,6 +2110,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             dying_graphic: 396,
             construction_graphic: -1,
             carcass_graphic: 395,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::Elephant => UnitStats {
             kind,
@@ -1852,6 +2142,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             dying_graphic: 183,
             construction_graphic: -1,
             carcass_graphic: 147,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         UnitKind::Lion => UnitStats {
             kind,
@@ -1879,6 +2174,11 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             dying_graphic: 461,
             construction_graphic: -1,
             carcass_graphic: 460,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
         // DAT 158 / 159 (gaia): 1 HP, no attack, attribute 14 / 7 while owned.
         UnitKind::Ruins | UnitKind::Artifact => UnitStats {
@@ -1907,6 +2207,12 @@ fn fallback_stats(kind: UnitKind) -> UnitStats {
             construction_graphic: -1,
             running_graphic: -1,
             carcass_graphic: -1,
+            min_range: 0.0,
+            area_range: 0.0,
+            area_level: 0,
+            area_object_level: 0,
+            missile_id: -1,
         },
+        _ => unreachable!("templated kinds return above"),
     }
 }

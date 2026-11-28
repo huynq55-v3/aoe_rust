@@ -15,6 +15,8 @@ pub enum Command {
     Train { building: EntityId, kind: UnitKind },
     AdvanceAge { town_center: EntityId },
     SetRally { building: EntityId, target: Vec2 },
+    /// `TRIBE_Command_Research`: research DAT tech `tech` at `building`.
+    Research { building: EntityId, tech: u16 },
     Stop { units: Vec<EntityId> },
     /// Delete key (`TRIBE_Command::do_command_cancel_build` → `cancel_object`): a foundation
     /// is cancelled with a partial refund, anything else just dies.
