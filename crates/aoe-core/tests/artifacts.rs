@@ -142,3 +142,15 @@ fn holding_every_ruin_wins_when_the_timer_runs_out() {
     }
     assert_eq!(w.winner, Some(PlayerId::PLAYER1));
 }
+
+#[test]
+fn captured_ruins_switch_to_the_owners_player_coloured_sprite() {
+    let Some(dat) = dat() else { return };
+    let w = world(&dat, 3);
+    let st = &w.stats;
+    // Gaia master (civ 0): "Artifact R1Gaia", grey; a player's master: "Artifact R1".
+    assert_eq!(st.artifact_graphic(UnitKind::Ruins, 0, true), 8);
+    assert_eq!(st.artifact_graphic(UnitKind::Ruins, 0, false), 7);
+    assert_eq!(st.artifact_graphic(UnitKind::Artifact, 0, true), 12);
+    assert_eq!(st.artifact_graphic(UnitKind::Artifact, 0, false), 11);
+}

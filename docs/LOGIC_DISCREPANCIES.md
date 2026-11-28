@@ -632,6 +632,11 @@ chen giữa map và bước này. Chiếm:
 - Thắng: cả đội giữ đủ artifact hoặc đủ ruins thì đếm ngược 2000 "năm", 2 năm mỗi giây
   (`tworld.cpp:965`).
 - Ruins và artifact không bị tấn công, không tính dân số, không tính khi xét còn sống.
+- Hình: object đổi sang master của chủ mới (`RGE_Static_Object::change_ownership`,
+  `stat_obj.cpp:1696`). Bản Gaia (civ 0) là `Artifact R1Gaia` (SLP 249), xám, không có pixel màu
+  người chơi; bản người chơi là `Artifact R1` (SLP 248), mang màu người chơi. Client vẽ theo đó.
+- `Dead_Chariot` (213/261/389) không phải object của map: nó là `death_spawn_obj_id` của Chariot,
+  Chariot Archer, Heavy Chariot, chỉ xuất hiện khi các unit đó chết.
 
 ### 10.2 [P2] Thiếu nội dung
 Chưa có: nước và tàu, cá, vách đá (cliff), tường, priest và convert, siege, ruins/artifact, trade,

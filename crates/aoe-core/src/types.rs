@@ -548,6 +548,10 @@ pub struct UnitStatsTable {
     pub tree_variant_graphics: Vec<i16>,
     /// DAT unit id of each tree variant (empty without a DAT).
     pub tree_variant_ids: Vec<i16>,
+    /// Standing graphic of ruins 1 (158), artifact (159) and ruins 2 (163): `[gaia, player]`.
+    /// A captured object switches to its new owner's master (`change_ownership`,
+    /// `stat_obj.cpp:1696`); the Gaia sprites are grey, the player ones carry the player colour.
+    pub artifact_graphics: [[i16; 2]; 3],
     /// Wood held by each tree variant (`resource_storages[0]`).
     pub tree_variant_wood: Vec<f32>,
     pub felled_tree_graphic: i16,
@@ -651,6 +655,16 @@ impl VillagerWork {
 }
 
 impl UnitStatsTable {
+    /// Graphic of a ruins / artifact entity for its owner (see `artifact_graphics`).
+    pub fn artifact_graphic(&self, kind: UnitKind, variant: u8, gaia: bool) -> i16 {
+        let row = match (kind, variant) {
+            (UnitKind::Artifact, _) => 1,
+            (_, 1) => 2,
+            _ => 0,
+        };
+        self.artifact_graphics[row][usize::from(!gaia)]
+    }
+
     pub fn from_dat(dat: Option<&DatFile>) -> Self {
         let mut entries = Vec::with_capacity(UnitKind::ALL.len());
         for kind in UnitKind::ALL {
@@ -750,6 +764,18 @@ impl UnitStatsTable {
                 felled_tree_graphic = dead_tree.standing_graphic;
             }
         }
+        let mut artifact_graphics = [[8i16, 7], [12, 11], [10, 9]];
+        if let Some(dat) = dat {
+            for (k, id) in [158i16, 159, 163].into_iter().enumerate() {
+                for (j, civ) in [0usize, 1].into_iter().enumerate() {
+                    if let Some(u) = dat.civs.get(civ).and_then(|c| c.units.get(&id))
+                        && u.standing_graphic >= 0
+                    {
+                        artifact_graphics[k][j] = u.standing_graphic;
+                    }
+                }
+            }
+        }
         if tree_variant_graphics.is_empty() {
             tree_variant_graphics = vec![648, 649, 650, 651, 653, 601, 602, 603, 608, 928, 929];
         }
@@ -798,6 +824,7 @@ impl UnitStatsTable {
             tree_variant_graphics,
             tree_variant_ids,
             tree_variant_wood,
+            artifact_graphics,
             felled_tree_graphic,
             civ_buildings,
             work,

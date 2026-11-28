@@ -50,6 +50,16 @@ pub struct DatTerrain {
     pub elevation_graphics: [ElevationGraphic; 19],
 }
 
+/// One `RGE_Color_Table` entry of the DAT.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatPlayerColor {
+    pub name: String,
+    pub id: i16,
+    pub resource_id: i16,
+    pub map_color: u8,
+    pub kind: u8,
+}
+
 /// `RGE_Tile_Set` fields used by map generation (`map.h`, 408 bytes in the DAT).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatTileSet {
@@ -394,6 +404,9 @@ pub struct DatFile {
     pub tile_sets: Vec<DatTileSet>,
     /// `RGE_Game_World::terrains`: per restriction id, a multiplier per terrain (> 0 = passable).
     pub terrain_restrictions: Vec<Vec<f32>>,
+    /// `RGE_World::color_tables`: player color remaps (sprite base = `(id + 1) * 16`).
+    #[serde(default)]
+    pub player_colors: Vec<DatPlayerColor>,
     pub random_maps: Vec<DatRandomMap>,
     pub effects: Vec<DatEffect>,
     pub civs: Vec<DatCiv>,
@@ -437,8 +450,17 @@ impl DatFile {
             terrain_restrictions.push(row);
         }
 
+        // Player color tables (`RGE_Color_Table`): name[30], id, resource_id, map_color, type.
         let num_pc = r.read_u16()? as usize;
-        r.skip(num_pc * 36)?;
+        let mut player_colors = Vec::with_capacity(num_pc);
+        for _ in 0..num_pc {
+            let name = r.read_cstr(30)?;
+            let id = r.read_i16()?;
+            let resource_id = r.read_i16()?;
+            let map_color = r.read_u8()?;
+            let kind = r.read_u8()?;
+            player_colors.push(DatPlayerColor { name, id, resource_id, map_color, kind });
+        }
 
         let num_sounds = r.read_u16()? as usize;
         for _ in 0..num_sounds {
@@ -639,6 +661,7 @@ impl DatFile {
             terrains,
             tile_sets,
             terrain_restrictions,
+            player_colors,
             random_maps,
             effects,
             civs,

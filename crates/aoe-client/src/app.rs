@@ -1130,6 +1130,10 @@ impl AoeApp {
             return (gid, AnimPlayback::Loop);
         }
 
+        if e.kind.is_artifact() {
+            let gid = self.world.stats.artifact_graphic(e.kind, e.variant, e.owner.is_gaia());
+            return (gid, AnimPlayback::Loop);
+        }
         if e.kind.is_building() {
             let p = self.world.player(e.owner);
             return (
@@ -1743,6 +1747,7 @@ impl AoeApp {
                         UnitKind::StoneMine => Color32::from_rgb(175, 175, 185),
                         UnitKind::BerryBush => Color32::from_rgb(210, 60, 105),
                         UnitKind::Lion => Color32::from_rgb(220, 110, 40),
+                        UnitKind::Ruins | UnitKind::Artifact => Color32::from_rgb(190, 190, 190),
                         _ => Color32::from_rgb(200, 155, 95),
                     }
                 };

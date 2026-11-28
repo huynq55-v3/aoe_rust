@@ -391,7 +391,8 @@ impl TileMap {
                     65 => (UnitKind::Gazelle, 0),
                     48 => (UnitKind::Elephant, 0),
                     126 => (UnitKind::Lion, 0),
-                    158 | 163 => (UnitKind::Ruins, 0),
+                    158 => (UnitKind::Ruins, 0),
+                    163 => (UnitKind::Ruins, 1),
                     159 => (UnitKind::Artifact, 0),
                     id => match stats.tree_variant_ids.iter().position(|&t| t == id) {
                         Some(v) => (UnitKind::Tree, v as u8),
