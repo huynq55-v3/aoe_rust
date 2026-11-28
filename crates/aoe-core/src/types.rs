@@ -1,0 +1,1554 @@
+use crate::config::CivId;
+use aoe_assets::DatFile;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+pub const TICK_RATE: f32 = 30.0;
+pub const TICK_DT: f32 = 1.0 / TICK_RATE;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PlayerId(pub u8);
+
+impl PlayerId {
+    pub const GAIA: Self = Self(0);
+    pub const PLAYER1: Self = Self(1);
+    pub const PLAYER2: Self = Self(2);
+
+    pub fn is_gaia(self) -> bool {
+        self.0 == 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EntityId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Age {
+    Stone = 0,
+    Tool = 1,
+    Bronze = 2,
+}
+
+impl Age {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Age::Stone => "Stone Age",
+            Age::Tool => "Tool Age",
+            Age::Bronze => "Bronze Age",
+        }
+    }
+
+    pub fn next(self) -> Option<Age> {
+        match self {
+            Age::Stone => Some(Age::Tool),
+            Age::Tool => Some(Age::Bronze),
+            Age::Bronze => None,
+        }
+    }
+
+    pub fn advance_food_cost(self) -> f32 {
+        match self {
+            Age::Stone => 500.0,
+            Age::Tool => 800.0,
+            Age::Bronze => 0.0,
+        }
+    }
+
+    pub fn research_ticks(self) -> u32 {
+        match self {
+            Age::Stone => 35 * (TICK_RATE as u32),
+            Age::Tool => 45 * (TICK_RATE as u32),
+            Age::Bronze => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourceType {
+    Food,
+    Wood,
+    Gold,
+    Stone,
+}
+
+impl ResourceType {
+    pub fn name(self) -> &'static str {
+        match self {
+            ResourceType::Food => "Food",
+            ResourceType::Wood => "Wood",
+            ResourceType::Gold => "Gold",
+            ResourceType::Stone => "Stone",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Resources {
+    pub food: f32,
+    pub wood: f32,
+    pub gold: f32,
+    pub stone: f32,
+}
+
+impl Resources {
+    pub fn starting() -> Self {
+        Self {
+            food: 200.0,
+            wood: 200.0,
+            gold: 50.0,
+            stone: 150.0,
+        }
+    }
+
+    pub fn can_afford(&self, cost: Resources) -> bool {
+        self.food >= cost.food
+            && self.wood >= cost.wood
+            && self.gold >= cost.gold
+            && self.stone >= cost.stone
+    }
+
+    pub fn spend(&mut self, cost: Resources) -> bool {
+        if !self.can_afford(cost) {
+            return false;
+        }
+        self.food -= cost.food;
+        self.wood -= cost.wood;
+        self.gold -= cost.gold;
+        self.stone -= cost.stone;
+        true
+    }
+
+    pub fn add(&mut self, res: ResourceType, amount: f32) {
+        match res {
+            ResourceType::Food => self.food += amount,
+            ResourceType::Wood => self.wood += amount,
+            ResourceType::Gold => self.gold += amount,
+            ResourceType::Stone => self.stone += amount,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VillagerRole {
+    Idle,
+    Builder,
+    Forager,
+    Hunter,
+    Lumberjack,
+    Miner,
+    Farmer,
+}
+
+impl VillagerRole {
+    pub fn dat_id(self) -> i16 {
+        match self {
+            VillagerRole::Idle => 83,
+            VillagerRole::Builder => 118,
+            VillagerRole::Forager => 120,
+            VillagerRole::Hunter => 122,
+            VillagerRole::Lumberjack => 123,
+            VillagerRole::Miner => 124,
+            VillagerRole::Farmer => 259,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VillagerAction {
+    Idle,
+    Walking,
+    Proceeding,
+    Working,
+    Carrying,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UnitKind {
+    // Economy
+    Villager,
+    // Military
+    Clubman,
+    Axeman,
+    Slinger,
+    ShortSwordsman,
+    Bowman,
+    ChariotArcher,
+    Scout,
+    Chariot,
+    Cavalry,
+    // Buildings
+    TownCenter,
+    House,
+    Barracks,
+    Granary,
+    StoragePit,
+    ArcheryRange,
+    Stable,
+    Market,
+    WatchTower,
+    Farm,
+    // Gaia resources & wildlife
+    Tree,
+    BerryBush,
+    GoldMine,
+    StoneMine,
+    Gazelle,
+    Elephant,
+    Lion,
+}
+
+impl UnitKind {
+    pub const ALL: [UnitKind; 27] = [
+        UnitKind::Villager,
+        UnitKind::Clubman,
+        UnitKind::Axeman,
+        UnitKind::Slinger,
+        UnitKind::ShortSwordsman,
+        UnitKind::Bowman,
+        UnitKind::ChariotArcher,
+        UnitKind::Scout,
+        UnitKind::Chariot,
+        UnitKind::Cavalry,
+        UnitKind::TownCenter,
+        UnitKind::House,
+        UnitKind::Barracks,
+        UnitKind::Granary,
+        UnitKind::StoragePit,
+        UnitKind::ArcheryRange,
+        UnitKind::Stable,
+        UnitKind::Market,
+        UnitKind::WatchTower,
+        UnitKind::Farm,
+        UnitKind::Tree,
+        UnitKind::BerryBush,
+        UnitKind::GoldMine,
+        UnitKind::StoneMine,
+        UnitKind::Gazelle,
+        UnitKind::Elephant,
+        UnitKind::Lion,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            UnitKind::Villager => "Villager",
+            UnitKind::Clubman => "Clubman",
+            UnitKind::Axeman => "Axeman",
+            UnitKind::Slinger => "Slinger",
+            UnitKind::ShortSwordsman => "Short Swordsman",
+            UnitKind::Bowman => "Bowman",
+            UnitKind::ChariotArcher => "Chariot Archer",
+            UnitKind::Scout => "Scout",
+            UnitKind::Chariot => "Chariot",
+            UnitKind::Cavalry => "Cavalry",
+            UnitKind::TownCenter => "Town Center",
+            UnitKind::House => "House",
+            UnitKind::Barracks => "Barracks",
+            UnitKind::Granary => "Granary",
+            UnitKind::StoragePit => "Storage Pit",
+            UnitKind::ArcheryRange => "Archery Range",
+            UnitKind::Stable => "Stable",
+            UnitKind::Market => "Market",
+            UnitKind::WatchTower => "Watch Tower",
+            UnitKind::Farm => "Farm",
+            UnitKind::Tree => "Tree",
+            UnitKind::BerryBush => "Berry Bush",
+            UnitKind::GoldMine => "Gold Mine",
+            UnitKind::StoneMine => "Stone Mine",
+            UnitKind::Gazelle => "Gazelle",
+            UnitKind::Elephant => "Elephant",
+            UnitKind::Lion => "Lion",
+        }
+    }
+
+    pub fn dat_id(self) -> i16 {
+        match self {
+            UnitKind::Villager => 83,
+            UnitKind::Clubman => 73,
+            UnitKind::Axeman => 74,
+            UnitKind::Slinger => 347,
+            UnitKind::ShortSwordsman => 75,
+            UnitKind::Bowman => 4,
+            UnitKind::ChariotArcher => 41,
+            UnitKind::Scout => 299,
+            UnitKind::Chariot => 40,
+            UnitKind::Cavalry => 37,
+            UnitKind::TownCenter => 109,
+            UnitKind::House => 70,
+            UnitKind::Barracks => 12,
+            UnitKind::Granary => 68,
+            UnitKind::StoragePit => 103,
+            UnitKind::ArcheryRange => 87,
+            UnitKind::Stable => 86,
+            UnitKind::Market => 84,
+            UnitKind::WatchTower => 79,
+            UnitKind::Farm => 50,
+            UnitKind::Tree => 134,
+            UnitKind::BerryBush => 59,
+            UnitKind::GoldMine => 66,
+            UnitKind::StoneMine => 102,
+            UnitKind::Gazelle => 65,
+            UnitKind::Elephant => 48,
+            UnitKind::Lion => 126,
+        }
+    }
+
+    pub fn is_building(self) -> bool {
+        matches!(
+            self,
+            UnitKind::TownCenter
+                | UnitKind::House
+                | UnitKind::Barracks
+                | UnitKind::Granary
+                | UnitKind::StoragePit
+                | UnitKind::ArcheryRange
+                | UnitKind::Stable
+                | UnitKind::Market
+                | UnitKind::WatchTower
+                | UnitKind::Farm
+        )
+    }
+
+    pub fn is_military(self) -> bool {
+        matches!(
+            self,
+            UnitKind::Clubman
+                | UnitKind::Axeman
+                | UnitKind::Slinger
+                | UnitKind::ShortSwordsman
+                | UnitKind::Bowman
+                | UnitKind::ChariotArcher
+                | UnitKind::Scout
+                | UnitKind::Chariot
+                | UnitKind::Cavalry
+        )
+    }
+
+    pub fn is_infantry(self) -> bool {
+        matches!(
+            self,
+            UnitKind::Clubman | UnitKind::Axeman | UnitKind::ShortSwordsman
+        )
+    }
+
+    pub fn is_cavalry(self) -> bool {
+        matches!(self, UnitKind::Scout | UnitKind::Cavalry)
+    }
+
+    pub fn is_chariot(self) -> bool {
+        matches!(self, UnitKind::Chariot | UnitKind::ChariotArcher)
+    }
+
+    pub fn is_archer(self) -> bool {
+        matches!(self, UnitKind::Bowman | UnitKind::ChariotArcher)
+    }
+
+    pub fn is_mobile(self) -> bool {
+        matches!(
+            self,
+            UnitKind::Villager
+                | UnitKind::Clubman
+                | UnitKind::Axeman
+                | UnitKind::Slinger
+                | UnitKind::ShortSwordsman
+                | UnitKind::Bowman
+                | UnitKind::ChariotArcher
+                | UnitKind::Scout
+                | UnitKind::Chariot
+                | UnitKind::Cavalry
+                | UnitKind::Gazelle
+                | UnitKind::Elephant
+                | UnitKind::Lion
+        )
+    }
+
+    pub fn is_wildlife(self) -> bool {
+        matches!(self, UnitKind::Gazelle | UnitKind::Elephant | UnitKind::Lion)
+    }
+
+    pub fn is_gaia_resource(self) -> bool {
+        matches!(
+            self,
+            UnitKind::Tree | UnitKind::BerryBush | UnitKind::GoldMine | UnitKind::StoneMine
+        )
+    }
+
+    pub fn resource_yield(self) -> Option<ResourceType> {
+        match self {
+            UnitKind::Tree => Some(ResourceType::Wood),
+            UnitKind::BerryBush
+            | UnitKind::Farm
+            | UnitKind::Gazelle
+            | UnitKind::Elephant
+            | UnitKind::Lion => Some(ResourceType::Food),
+            UnitKind::GoldMine => Some(ResourceType::Gold),
+            UnitKind::StoneMine => Some(ResourceType::Stone),
+            _ => None,
+        }
+    }
+
+    pub fn footprint(self) -> (i32, i32) {
+        match self {
+            UnitKind::TownCenter
+            | UnitKind::Barracks
+            | UnitKind::Granary
+            | UnitKind::StoragePit
+            | UnitKind::ArcheryRange
+            | UnitKind::Stable
+            | UnitKind::Market
+            | UnitKind::Farm => (3, 3),
+            UnitKind::House | UnitKind::WatchTower => (2, 2),
+            _ => (1, 1),
+        }
+    }
+
+    pub fn required_age(self) -> Age {
+        match self {
+            UnitKind::Villager
+            | UnitKind::Clubman
+            | UnitKind::TownCenter
+            | UnitKind::House
+            | UnitKind::Barracks
+            | UnitKind::Granary
+            | UnitKind::StoragePit
+            | UnitKind::Farm => Age::Stone,
+            UnitKind::Axeman
+            | UnitKind::Slinger
+            | UnitKind::Bowman
+            | UnitKind::Scout
+            | UnitKind::ArcheryRange
+            | UnitKind::Stable
+            | UnitKind::Market
+            | UnitKind::WatchTower => Age::Tool,
+            UnitKind::ShortSwordsman
+            | UnitKind::ChariotArcher
+            | UnitKind::Chariot
+            | UnitKind::Cavalry => Age::Bronze,
+            _ => Age::Stone,
+        }
+    }
+
+    pub fn train_location(self) -> Option<UnitKind> {
+        match self {
+            UnitKind::Villager => Some(UnitKind::TownCenter),
+            UnitKind::Clubman | UnitKind::Axeman | UnitKind::Slinger | UnitKind::ShortSwordsman => {
+                Some(UnitKind::Barracks)
+            }
+            UnitKind::Bowman | UnitKind::ChariotArcher => Some(UnitKind::ArcheryRange),
+            UnitKind::Scout | UnitKind::Chariot | UnitKind::Cavalry => Some(UnitKind::Stable),
+            _ => None,
+        }
+    }
+
+    pub fn pop_bonus(self) -> u16 {
+        match self {
+            UnitKind::TownCenter | UnitKind::House => 4,
+            _ => 0,
+        }
+    }
+
+    pub fn accepts_dropoff(self, res: ResourceType, from_hunt: bool) -> bool {
+        match self {
+            UnitKind::TownCenter => true,
+            UnitKind::Granary => res == ResourceType::Food && !from_hunt,
+            UnitKind::StoragePit => res != ResourceType::Food || from_hunt,
+            _ => false,
+        }
+    }
+
+    pub fn buildable_list() -> &'static [UnitKind] {
+        &[
+            UnitKind::House,
+            UnitKind::Granary,
+            UnitKind::StoragePit,
+            UnitKind::Barracks,
+            UnitKind::Market,
+            UnitKind::Farm,
+            UnitKind::ArcheryRange,
+            UnitKind::Stable,
+            UnitKind::WatchTower,
+            UnitKind::TownCenter,
+        ]
+    }
+
+    pub fn trainable_at(building: UnitKind) -> &'static [UnitKind] {
+        match building {
+            UnitKind::TownCenter => &[UnitKind::Villager],
+            UnitKind::Barracks => &[
+                UnitKind::Clubman,
+                UnitKind::Axeman,
+                UnitKind::Slinger,
+                UnitKind::ShortSwordsman,
+            ],
+            UnitKind::ArcheryRange => &[UnitKind::Bowman, UnitKind::ChariotArcher],
+            UnitKind::Stable => &[UnitKind::Scout, UnitKind::Chariot, UnitKind::Cavalry],
+            _ => &[],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UnitStats {
+    pub kind: UnitKind,
+    pub max_hp: f32,
+    pub speed: f32,
+    pub los: f32,
+    pub range: f32,
+    pub reload_time: f32,
+    pub attack: f32,
+    pub armor: f32,
+    pub is_ranged: bool,
+    pub projectile_slp: u32,
+    pub cost: Resources,
+    pub train_time_sec: f32,
+    pub build_time_sec: f32,
+    pub radius: f32,
+    pub initial_resource: f32,
+    pub decay_rate: f32,
+    pub standing_graphic: i16,
+    pub walking_graphic: i16,
+    pub running_graphic: i16,
+    pub attack_graphic: i16,
+    pub dying_graphic: i16,
+    pub construction_graphic: i16,
+    pub carcass_graphic: i16,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct VillagerTaskGraphics {
+    pub standing: i16,
+    pub walking: i16,
+    pub proceeding: i16,
+    pub working: i16,
+    pub carrying: i16,
+    pub dying: i16,
+}
+
+#[derive(Debug, Clone)]
+pub struct UnitStatsTable {
+    entries: Vec<UnitStats>,
+    pub villager_roles: [VillagerTaskGraphics; 7],
+    pub tree_variant_graphics: Vec<i16>,
+    pub felled_tree_graphic: i16,
+    civ_buildings: HashMap<(u8, UnitKind, bool), i16>, // (civ_id, kind, is_tool_or_higher) -> graphic_id
+}
+
+impl UnitStatsTable {
+    pub fn from_dat(dat: Option<&DatFile>) -> Self {
+        let mut entries = Vec::with_capacity(UnitKind::ALL.len());
+        for kind in UnitKind::ALL {
+            let mut st = fallback_stats(kind);
+            if let Some(dat) = dat {
+                let civ_idx = if kind.is_gaia_resource() || kind.is_wildlife() {
+                    0
+                } else {
+                    1.min(dat.civs.len().saturating_sub(1))
+                };
+                if let Some(civ) = dat.civs.get(civ_idx)
+                    && let Some(u) = civ.units.get(&kind.dat_id())
+                {
+                    if u.hp > 0 {
+                        st.max_hp = u.hp as f32;
+                    }
+                    if u.speed > 0.0 {
+                        st.speed = u.speed;
+                    }
+                    if u.los > 0.0 {
+                        st.los = u.los;
+                    }
+                    if u.max_range > 0.0 {
+                        st.range = u.max_range;
+                    }
+                    if u.reload_time > 0.0 {
+                        st.reload_time = u.reload_time;
+                    }
+                    if u.standing_graphic >= 0 {
+                        st.standing_graphic = u.standing_graphic;
+                    }
+                    if u.walking_graphic >= 0 {
+                        st.walking_graphic = u.walking_graphic;
+                    }
+                    if u.running_graphic >= 0 {
+                        st.running_graphic = u.running_graphic;
+                    }
+                    if u.attack_graphic >= 0 {
+                        st.attack_graphic = u.attack_graphic;
+                    }
+                    if u.dying_graphic >= 0 {
+                        st.dying_graphic = u.dying_graphic;
+                    }
+                    if u.construction_graphic >= 0 {
+                        st.construction_graphic = u.construction_graphic;
+                    }
+                    let dat_atk = u
+                        .attacks
+                        .iter()
+                        .filter(|&&(cls, val)| (cls == 3 || cls == 4 || cls == 12) && val > 0)
+                        .map(|&(_, val)| val as f32)
+                        .max_by(|a, b| a.total_cmp(b));
+                    if let Some(a) = dat_atk {
+                        st.attack = st.attack.max(a);
+                    }
+                    if !kind.is_building() && u.train_time > 0 {
+                        st.train_time_sec = u.train_time as f32;
+                    }
+                    if (kind.is_gaia_resource() || kind.is_wildlife())
+                        && u.resource_storages[0].amount > 0.0
+                    {
+                        st.initial_resource = u.resource_storages[0].amount;
+                    }
+                    let parsed_cost = parse_dat_cost(u);
+                    if parsed_cost.food + parsed_cost.wood + parsed_cost.gold + parsed_cost.stone
+                        > 0.0
+                    {
+                        st.cost = parsed_cost;
+                    }
+                }
+            }
+            entries.push(st);
+        }
+
+        let roles = [
+            VillagerRole::Idle,
+            VillagerRole::Builder,
+            VillagerRole::Forager,
+            VillagerRole::Hunter,
+            VillagerRole::Lumberjack,
+            VillagerRole::Miner,
+            VillagerRole::Farmer,
+        ];
+        let villager_roles = roles.map(|role| {
+            let mut gp = fallback_villager_role(role);
+            if let Some(dat) = dat
+                && let Some(civ) = dat.civs.get(1)
+                && let Some(u) = civ.units.get(&role.dat_id())
+            {
+                if u.standing_graphic >= 0 {
+                    gp.standing = u.standing_graphic;
+                }
+                if u.walking_graphic >= 0 {
+                    gp.walking = u.walking_graphic;
+                }
+                if u.dying_graphic >= 0 {
+                    gp.dying = u.dying_graphic;
+                }
+                if let Some(task) = u
+                    .tasks
+                    .iter()
+                    .find(|t| matches!(t.action_type, 5 | 101 | 110))
+                {
+                    if task.proceeding_graphic >= 0 {
+                        gp.proceeding = task.proceeding_graphic;
+                    }
+                    gp.working = if task.working_graphic >= 0 {
+                        task.working_graphic
+                    } else if task.proceeding_graphic >= 0 {
+                        task.proceeding_graphic
+                    } else {
+                        gp.working
+                    };
+                    if task.carrying_graphic >= 0 {
+                        gp.carrying = task.carrying_graphic;
+                    }
+                }
+            }
+            gp
+        });
+
+        // Lush forest trees (0..5 = 40W dense forest) + open/pine trees (5..11 = 75W)
+        let tree_ids = [113i16, 114, 121, 129, 161, 134, 135, 136, 141, 391, 392];
+        let mut tree_variant_graphics = Vec::new();
+        let mut felled_tree_graphic = 538i16;
+        if let Some(dat) = dat
+            && let Some(gaia) = dat.civs.first()
+        {
+            for id in tree_ids {
+                if let Some(u) = gaia.units.get(&id)
+                    && u.standing_graphic >= 0
+                {
+                    tree_variant_graphics.push(u.standing_graphic);
+                }
+            }
+            if let Some(dead_tree) = gaia.units.get(&343)
+                && dead_tree.standing_graphic >= 0
+            {
+                felled_tree_graphic = dead_tree.standing_graphic;
+            }
+        }
+        if tree_variant_graphics.is_empty() {
+            tree_variant_graphics = vec![648, 649, 650, 651, 653, 601, 602, 603, 608, 928, 929];
+        }
+
+        let mut civ_buildings = HashMap::new();
+        if let Some(dat) = dat {
+            for civ_id in CivId::ALL {
+                let Some(civ) = dat.civs.get(civ_id.dat_civ_index()) else {
+                    continue;
+                };
+                for (kind, stone_id, tool_id) in [
+                    (UnitKind::TownCenter, 109i16, 71i16),
+                    (UnitKind::Barracks, 12, 132),
+                    (UnitKind::Granary, 68, 68),
+                    (UnitKind::StoragePit, 103, 105),
+                    (UnitKind::Market, 84, 116),
+                    (UnitKind::ArcheryRange, 87, 87),
+                    (UnitKind::Stable, 86, 86),
+                    (UnitKind::WatchTower, 79, 79),
+                    (UnitKind::House, 70, 70),
+                    (UnitKind::Farm, 50, 50),
+                ] {
+                    if let Some(u) = civ.units.get(&stone_id)
+                        && u.standing_graphic >= 0
+                    {
+                        civ_buildings.insert((civ_id as u8, kind, false), u.standing_graphic);
+                    }
+                    if let Some(u) = civ.units.get(&tool_id)
+                        && u.standing_graphic >= 0
+                    {
+                        civ_buildings.insert((civ_id as u8, kind, true), u.standing_graphic);
+                    }
+                }
+            }
+        }
+
+        Self {
+            entries,
+            villager_roles,
+            tree_variant_graphics,
+            felled_tree_graphic,
+            civ_buildings,
+        }
+    }
+
+    pub fn get(&self, kind: UnitKind) -> &UnitStats {
+        let idx = UnitKind::ALL
+            .iter()
+            .position(|&k| k == kind)
+            .expect("all UnitKinds registered");
+        &self.entries[idx]
+    }
+
+    pub fn villager_graphics(&self, role: VillagerRole) -> &VillagerTaskGraphics {
+        let idx = match role {
+            VillagerRole::Idle => 0,
+            VillagerRole::Builder => 1,
+            VillagerRole::Forager => 2,
+            VillagerRole::Hunter => 3,
+            VillagerRole::Lumberjack => 4,
+            VillagerRole::Miner => 5,
+            VillagerRole::Farmer => 6,
+        };
+        &self.villager_roles[idx]
+    }
+
+    pub fn building_graphic(&self, civ: CivId, kind: UnitKind, age: Age) -> i16 {
+        let is_tool = age >= Age::Tool;
+        if let Some(&gid) = self.civ_buildings.get(&(civ as u8, kind, is_tool)) {
+            return gid;
+        }
+        self.get(kind).standing_graphic
+    }
+
+    /// Computes effective training/building cost including civilization bonuses.
+    pub fn effective_cost(&self, civ: CivId, kind: UnitKind) -> Resources {
+        let mut c = self.get(kind).cost;
+        let b = civ.bonus();
+        if kind == UnitKind::Villager
+            && let Some(fc) = b.villager_food_cost
+        {
+            c.food = fc;
+        }
+        if kind.is_building() {
+            c.wood = (c.wood * b.building_wood_cost_mult).round();
+        }
+        if kind.is_cavalry() {
+            c.food = (c.food * b.cavalry_cost_mult).round();
+            c.gold = (c.gold * b.cavalry_cost_mult).round();
+        }
+        c
+    }
+
+    pub fn effective_max_hp(&self, civ: CivId, kind: UnitKind) -> f32 {
+        let base = self.get(kind).max_hp;
+        let b = civ.bonus();
+        if kind == UnitKind::Villager {
+            base + b.villager_hp_bonus
+        } else if kind.is_infantry() {
+            base + b.infantry_hp_bonus
+        } else if kind.is_cavalry() {
+            (base * b.cavalry_hp_mult).round()
+        } else if kind.is_chariot() {
+            (base * b.chariot_hp_mult).round()
+        } else if kind == UnitKind::WatchTower {
+            (base * b.tower_hp_mult).round()
+        } else {
+            base
+        }
+    }
+}
+
+fn fallback_villager_role(role: VillagerRole) -> VillagerTaskGraphics {
+    match role {
+        VillagerRole::Idle => VillagerTaskGraphics {
+            standing: 285,
+            walking: 665,
+            proceeding: 465,
+            working: 465,
+            carrying: 665,
+            dying: 149,
+        },
+        VillagerRole::Builder => VillagerTaskGraphics {
+            standing: 286,
+            walking: 666,
+            proceeding: 466,
+            working: 466,
+            carrying: 666,
+            dying: 149,
+        },
+        VillagerRole::Forager => VillagerTaskGraphics {
+            standing: 300,
+            walking: 681,
+            proceeding: 470,
+            working: 470,
+            carrying: 681,
+            dying: 149,
+        },
+        VillagerRole::Hunter => VillagerTaskGraphics {
+            standing: 303,
+            walking: 685,
+            proceeding: 471,
+            working: 472,
+            carrying: 92,
+            dying: 149,
+        },
+        VillagerRole::Lumberjack => VillagerTaskGraphics {
+            standing: 310,
+            walking: 692,
+            proceeding: 473,
+            working: 467,
+            carrying: 93,
+            dying: 149,
+        },
+        VillagerRole::Miner => VillagerTaskGraphics {
+            standing: 311,
+            walking: 693,
+            proceeding: 474,
+            working: 474,
+            carrying: 94,
+            dying: 149,
+        },
+        VillagerRole::Farmer => VillagerTaskGraphics {
+            standing: 298,
+            walking: 679,
+            proceeding: 468,
+            working: 468,
+            carrying: 829,
+            dying: 149,
+        },
+    }
+}
+
+fn parse_dat_cost(u: &aoe_assets::DatUnit) -> Resources {
+    let mut r = Resources::default();
+    for c in u.costs {
+        if c.paid != 1 || c.amount <= 0 {
+            continue;
+        }
+        match c.resource_type {
+            0 => r.food += c.amount as f32,
+            1 => r.wood += c.amount as f32,
+            2 => r.stone += c.amount as f32,
+            3 => r.gold += c.amount as f32,
+            _ => {}
+        }
+    }
+    r
+}
+
+fn cost(food: f32, wood: f32, gold: f32, stone: f32) -> Resources {
+    Resources {
+        food,
+        wood,
+        gold,
+        stone,
+    }
+}
+
+fn fallback_stats(kind: UnitKind) -> UnitStats {
+    match kind {
+        UnitKind::Villager => UnitStats {
+            kind,
+            max_hp: 25.0,
+            speed: 1.1, // DAT: Man (83) and every villager task master
+            los: 4.5,
+            range: 0.4,
+            reload_time: 1.5,
+            attack: 3.0,
+            armor: 0.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: cost(50.0, 0.0, 0.0, 0.0),
+            train_time_sec: 16.0,
+            build_time_sec: 0.0,
+            radius: 0.25,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 285,
+            walking_graphic: 665,
+            attack_graphic: 465,
+            dying_graphic: 149,
+            construction_graphic: -1,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::Clubman => UnitStats {
+            kind,
+            max_hp: 40.0,
+            speed: 1.25,
+            los: 4.5,
+            range: 0.4,
+            reload_time: 1.4,
+            attack: 3.0,
+            armor: 0.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: cost(50.0, 0.0, 0.0, 0.0),
+            train_time_sec: 18.0,
+            build_time_sec: 0.0,
+            radius: 0.28,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 304,
+            walking_graphic: 686,
+            attack_graphic: 30,
+            dying_graphic: 138,
+            construction_graphic: -1,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::Axeman => UnitStats {
+            kind,
+            max_hp: 50.0,
+            speed: 1.25,
+            los: 4.5,
+            range: 0.4,
+            reload_time: 1.4,
+            attack: 5.0,
+            armor: 0.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: cost(50.0, 0.0, 0.0, 0.0),
+            train_time_sec: 18.0,
+            build_time_sec: 0.0,
+            radius: 0.28,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 305,
+            walking_graphic: 687,
+            attack_graphic: 31,
+            dying_graphic: 138,
+            construction_graphic: -1,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::Slinger => UnitStats {
+            kind,
+            max_hp: 25.0,
+            speed: 1.25,
+            los: 6.0,
+            range: 4.0,
+            reload_time: 1.5,
+            attack: 2.0,
+            armor: 0.0,
+            is_ranged: true,
+            projectile_slp: 360,
+            cost: cost(40.0, 0.0, 0.0, 10.0),
+            train_time_sec: 18.0,
+            build_time_sec: 0.0,
+            radius: 0.26,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 854,
+            walking_graphic: 903,
+            attack_graphic: 848,
+            dying_graphic: 850,
+            construction_graphic: -1,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::ShortSwordsman => UnitStats {
+            kind,
+            max_hp: 60.0,
+            speed: 1.25,
+            los: 5.0,
+            range: 0.4,
+            reload_time: 1.35,
+            attack: 7.0,
+            armor: 1.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: cost(35.0, 0.0, 15.0, 0.0),
+            train_time_sec: 20.0,
+            build_time_sec: 0.0,
+            radius: 0.28,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 306,
+            walking_graphic: 688,
+            attack_graphic: 32,
+            dying_graphic: 138,
+            construction_graphic: -1,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::Bowman => UnitStats {
+            kind,
+            max_hp: 35.0,
+            speed: 1.25,
+            los: 7.0,
+            range: 5.0,
+            reload_time: 1.4,
+            attack: 3.0,
+            armor: 0.0,
+            is_ranged: true,
+            projectile_slp: 243,
+            cost: cost(40.0, 20.0, 0.0, 0.0),
+            train_time_sec: 20.0,
+            build_time_sec: 0.0,
+            radius: 0.28,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 281,
+            walking_graphic: 661,
+            attack_graphic: 15,
+            dying_graphic: 138,
+            construction_graphic: -1,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::ChariotArcher => UnitStats {
+            kind,
+            max_hp: 70.0,
+            speed: 2.0,
+            los: 9.0,
+            range: 7.0,
+            reload_time: 1.5,
+            attack: 4.0,
+            armor: 0.0,
+            is_ranged: true,
+            projectile_slp: 243,
+            cost: cost(40.0, 70.0, 0.0, 0.0),
+            train_time_sec: 26.0,
+            build_time_sec: 0.0,
+            radius: 0.42,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 293,
+            walking_graphic: 673,
+            attack_graphic: 25,
+            dying_graphic: 144,
+            construction_graphic: -1,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::Scout => UnitStats {
+            kind,
+            max_hp: 60.0,
+            speed: 2.0,
+            los: 7.0,
+            range: 0.4,
+            reload_time: 1.4,
+            attack: 3.0,
+            armor: 0.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: cost(100.0, 0.0, 0.0, 0.0),
+            train_time_sec: 22.0,
+            build_time_sec: 0.0,
+            radius: 0.36,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 315,
+            walking_graphic: 697,
+            attack_graphic: 37,
+            dying_graphic: 164,
+            construction_graphic: -1,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::Chariot => UnitStats {
+            kind,
+            max_hp: 100.0,
+            speed: 2.0,
+            los: 6.0,
+            range: 0.5,
+            reload_time: 1.4,
+            attack: 7.0,
+            armor: 0.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: cost(40.0, 60.0, 0.0, 0.0),
+            train_time_sec: 24.0,
+            build_time_sec: 0.0,
+            radius: 0.42,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 292,
+            walking_graphic: 672,
+            attack_graphic: 24,
+            dying_graphic: 144,
+            construction_graphic: -1,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::Cavalry => UnitStats {
+            kind,
+            max_hp: 150.0,
+            speed: 2.0,
+            los: 6.0,
+            range: 0.5,
+            reload_time: 1.4,
+            attack: 8.0,
+            armor: 1.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: cost(70.0, 0.0, 80.0, 0.0),
+            train_time_sec: 26.0,
+            build_time_sec: 0.0,
+            radius: 0.38,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 289,
+            walking_graphic: 669,
+            attack_graphic: 21,
+            dying_graphic: 155,
+            construction_graphic: -1,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::TownCenter => UnitStats {
+            kind,
+            max_hp: 600.0,
+            speed: 0.0,
+            los: 8.5,
+            range: 0.0,
+            reload_time: 0.0,
+            attack: 0.0,
+            armor: 2.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: cost(0.0, 200.0, 0.0, 0.0),
+            train_time_sec: 0.0,
+            build_time_sec: 32.0,
+            radius: 1.45,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 598,
+            walking_graphic: -1,
+            attack_graphic: -1,
+            dying_graphic: 492,
+            construction_graphic: 82,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::House => UnitStats {
+            kind,
+            max_hp: 75.0,
+            speed: 0.0,
+            los: 4.5,
+            range: 0.0,
+            reload_time: 0.0,
+            attack: 0.0,
+            armor: 0.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: cost(0.0, 30.0, 0.0, 0.0),
+            train_time_sec: 0.0,
+            build_time_sec: 12.0,
+            radius: 0.95,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 817,
+            walking_graphic: -1,
+            attack_graphic: -1,
+            dying_graphic: 491,
+            construction_graphic: 86,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::Barracks => UnitStats {
+            kind,
+            max_hp: 350.0,
+            speed: 0.0,
+            los: 5.5,
+            range: 0.0,
+            reload_time: 0.0,
+            attack: 0.0,
+            armor: 1.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: cost(0.0, 125.0, 0.0, 0.0),
+            train_time_sec: 0.0,
+            build_time_sec: 18.0,
+            radius: 1.4,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 13,
+            walking_graphic: -1,
+            attack_graphic: -1,
+            dying_graphic: 492,
+            construction_graphic: 82,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::Granary => UnitStats {
+            kind,
+            max_hp: 350.0,
+            speed: 0.0,
+            los: 5.5,
+            range: 0.0,
+            reload_time: 0.0,
+            attack: 0.0,
+            armor: 1.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: cost(0.0, 120.0, 0.0, 0.0),
+            train_time_sec: 0.0,
+            build_time_sec: 16.0,
+            radius: 1.4,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 228,
+            walking_graphic: -1,
+            attack_graphic: -1,
+            dying_graphic: 492,
+            construction_graphic: 82,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::StoragePit => UnitStats {
+            kind,
+            max_hp: 350.0,
+            speed: 0.0,
+            los: 5.5,
+            range: 0.0,
+            reload_time: 0.0,
+            attack: 0.0,
+            armor: 1.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: cost(0.0, 120.0, 0.0, 0.0),
+            train_time_sec: 0.0,
+            build_time_sec: 16.0,
+            radius: 1.4,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 515,
+            walking_graphic: -1,
+            attack_graphic: -1,
+            dying_graphic: 492,
+            construction_graphic: 82,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::ArcheryRange => UnitStats {
+            kind,
+            max_hp: 350.0,
+            speed: 0.0,
+            los: 5.5,
+            range: 0.0,
+            reload_time: 0.0,
+            attack: 0.0,
+            armor: 1.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: cost(0.0, 150.0, 0.0, 0.0),
+            train_time_sec: 0.0,
+            build_time_sec: 20.0,
+            radius: 1.4,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 238,
+            walking_graphic: -1,
+            attack_graphic: -1,
+            dying_graphic: 492,
+            construction_graphic: 82,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::Stable => UnitStats {
+            kind,
+            max_hp: 350.0,
+            speed: 0.0,
+            los: 5.5,
+            range: 0.0,
+            reload_time: 0.0,
+            attack: 0.0,
+            armor: 1.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: cost(0.0, 150.0, 0.0, 0.0),
+            train_time_sec: 0.0,
+            build_time_sec: 20.0,
+            radius: 1.4,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 242,
+            walking_graphic: -1,
+            attack_graphic: -1,
+            dying_graphic: 492,
+            construction_graphic: 82,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::Market => UnitStats {
+            kind,
+            max_hp: 350.0,
+            speed: 0.0,
+            los: 5.5,
+            range: 0.0,
+            reload_time: 0.0,
+            attack: 0.0,
+            armor: 1.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: cost(0.0, 150.0, 0.0, 0.0),
+            train_time_sec: 0.0,
+            build_time_sec: 20.0,
+            radius: 1.4,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 475,
+            walking_graphic: -1,
+            attack_graphic: -1,
+            dying_graphic: 492,
+            construction_graphic: 82,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::WatchTower => UnitStats {
+            kind,
+            max_hp: 100.0,
+            speed: 0.0,
+            los: 8.0,
+            range: 5.0,
+            reload_time: 1.8,
+            attack: 3.0,
+            armor: 1.0,
+            is_ranged: true,
+            projectile_slp: 243,
+            cost: cost(0.0, 0.0, 0.0, 150.0),
+            train_time_sec: 0.0,
+            build_time_sec: 22.0,
+            radius: 0.9,
+            initial_resource: 0.0,
+            decay_rate: 0.0,
+            standing_graphic: 826,
+            walking_graphic: -1,
+            attack_graphic: 264,
+            dying_graphic: 491,
+            construction_graphic: 79,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::Farm => UnitStats {
+            kind,
+            max_hp: 50.0,
+            speed: 0.0,
+            los: 4.0,
+            range: 0.0,
+            reload_time: 0.0,
+            attack: 0.0,
+            armor: 0.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: cost(0.0, 75.0, 0.0, 0.0),
+            train_time_sec: 0.0,
+            build_time_sec: 14.0,
+            radius: 1.3,
+            initial_resource: 250.0,
+            decay_rate: 0.0,
+            standing_graphic: 273,
+            walking_graphic: -1,
+            attack_graphic: -1,
+            dying_graphic: 148,
+            construction_graphic: 82,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::Tree => UnitStats {
+            kind,
+            max_hp: 25.0,
+            speed: 0.0,
+            los: 0.0,
+            range: 0.0,
+            reload_time: 0.0,
+            attack: 0.0,
+            armor: 0.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: Resources::default(),
+            train_time_sec: 0.0,
+            build_time_sec: 0.0,
+            radius: 0.35,
+            initial_resource: 75.0,
+            decay_rate: 0.0,
+            standing_graphic: 601,
+            walking_graphic: -1,
+            attack_graphic: -1,
+            dying_graphic: 538,
+            construction_graphic: -1,
+            running_graphic: -1,
+            carcass_graphic: 538,
+        },
+        UnitKind::BerryBush => UnitStats {
+            kind,
+            max_hp: 1.0,
+            speed: 0.0,
+            los: 0.0,
+            range: 0.0,
+            reload_time: 0.0,
+            attack: 0.0,
+            armor: 0.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: Resources::default(),
+            train_time_sec: 0.0,
+            build_time_sec: 0.0,
+            radius: 0.32,
+            initial_resource: 150.0,
+            decay_rate: 0.0,
+            standing_graphic: 333,
+            walking_graphic: -1,
+            attack_graphic: -1,
+            dying_graphic: -1,
+            construction_graphic: -1,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::GoldMine => UnitStats {
+            kind,
+            max_hp: 1.0,
+            speed: 0.0,
+            los: 0.0,
+            range: 0.0,
+            reload_time: 0.0,
+            attack: 0.0,
+            armor: 0.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: Resources::default(),
+            train_time_sec: 0.0,
+            build_time_sec: 0.0,
+            radius: 0.45,
+            initial_resource: 400.0,
+            decay_rate: 0.0,
+            standing_graphic: 477,
+            walking_graphic: -1,
+            attack_graphic: -1,
+            dying_graphic: -1,
+            construction_graphic: -1,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::StoneMine => UnitStats {
+            kind,
+            max_hp: 1.0,
+            speed: 0.0,
+            los: 0.0,
+            range: 0.0,
+            reload_time: 0.0,
+            attack: 0.0,
+            armor: 0.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: Resources::default(),
+            train_time_sec: 0.0,
+            build_time_sec: 0.0,
+            radius: 0.45,
+            initial_resource: 250.0,
+            decay_rate: 0.0,
+            standing_graphic: 478,
+            walking_graphic: -1,
+            attack_graphic: -1,
+            dying_graphic: -1,
+            construction_graphic: -1,
+            running_graphic: -1,
+            carcass_graphic: -1,
+        },
+        UnitKind::Gazelle => UnitStats {
+            kind,
+            max_hp: 8.0,
+            speed: 1.10,
+            los: 3.0,
+            range: 0.0,
+            reload_time: 0.0,
+            attack: 0.0,
+            armor: 0.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: Resources::default(),
+            train_time_sec: 0.0,
+            build_time_sec: 0.0,
+            radius: 0.25,
+            initial_resource: 150.0,
+            decay_rate: 0.30,
+            standing_graphic: 397,
+            walking_graphic: 399,
+            running_graphic: 398,
+            attack_graphic: -1,
+            dying_graphic: 396,
+            construction_graphic: -1,
+            carcass_graphic: 395,
+        },
+        UnitKind::Elephant => UnitStats {
+            kind,
+            max_hp: 45.0,
+            speed: 1.0,
+            los: 4.5,
+            range: 0.5,
+            reload_time: 1.5,
+            attack: 10.0,
+            armor: 0.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: Resources::default(),
+            train_time_sec: 0.0,
+            build_time_sec: 0.0,
+            radius: 0.45,
+            initial_resource: 300.0,
+            decay_rate: 0.20,
+            standing_graphic: 297,
+            walking_graphic: 678,
+            running_graphic: -1,
+            attack_graphic: 29,
+            dying_graphic: 183,
+            construction_graphic: -1,
+            carcass_graphic: 147,
+        },
+        UnitKind::Lion => UnitStats {
+            kind,
+            max_hp: 20.0,
+            speed: 1.10,
+            los: 5.5,
+            range: 0.4,
+            reload_time: 1.4,
+            attack: 3.5,
+            armor: 0.0,
+            is_ranged: false,
+            projectile_slp: 0,
+            cost: Resources::default(),
+            train_time_sec: 0.0,
+            build_time_sec: 0.0,
+            radius: 0.30,
+            initial_resource: 100.0,
+            decay_rate: 1.00,
+            standing_graphic: 462,
+            walking_graphic: 464,
+            running_graphic: 463,
+            attack_graphic: 459,
+            dying_graphic: 461,
+            construction_graphic: -1,
+            carcass_graphic: 460,
+        },
+    }
+}

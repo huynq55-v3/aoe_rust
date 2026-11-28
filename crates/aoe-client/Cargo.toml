@@ -1,0 +1,14 @@
+[package]
+name = "aoe-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aoe-assets = { path = "../aoe-assets" }
+aoe-core = { path = "../aoe-core" }
+bytemuck.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+glam.workspace = true
+wgpu.workspace = true

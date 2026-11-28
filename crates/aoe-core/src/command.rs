@@ -1,0 +1,49 @@
+use crate::fog::FogState;
+use crate::types::{Age, EntityId, PlayerId, ResourceType, Resources, UnitKind};
+use glam::Vec2;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Command {
+    Move { units: Vec<EntityId>, target: Vec2 },
+    AttackMove { units: Vec<EntityId>, target: Vec2 },
+    AttackUnit { units: Vec<EntityId>, target: EntityId },
+    Gather { units: Vec<EntityId>, target: EntityId },
+    DropOff { units: Vec<EntityId>, dropoff: EntityId },
+    Build { builders: Vec<EntityId>, kind: UnitKind, tile: (i32, i32) },
+    RepairOrBuild { builders: Vec<EntityId>, target: EntityId },
+    Train { building: EntityId, kind: UnitKind },
+    AdvanceAge { town_center: EntityId },
+    SetRally { building: EntityId, target: Vec2 },
+    Stop { units: Vec<EntityId> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedEntity {
+    pub id: EntityId,
+    pub owner: PlayerId,
+    pub kind: UnitKind,
+    pub pos: Vec2,
+    pub hp: f32,
+    pub max_hp: f32,
+    pub is_completed: bool,
+    pub is_idle: bool,
+    pub carry_type: Option<ResourceType>,
+    pub carry_amount: f32,
+    pub resource_left: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Observation {
+    pub tick: u64,
+    pub player: PlayerId,
+    pub resources: Resources,
+    pub age: Age,
+    pub pop: u16,
+    pub pop_cap: u16,
+    pub winner: Option<PlayerId>,
+    pub own_entities: Vec<ObservedEntity>,
+    pub visible_enemies: Vec<ObservedEntity>,
+    pub known_resources: Vec<ObservedEntity>,
+    pub fog: Vec<FogState>,
+}

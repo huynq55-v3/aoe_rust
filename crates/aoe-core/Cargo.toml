@@ -1,0 +1,15 @@
+[package]
+name = "aoe-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aoe-assets = { path = "../aoe-assets" }
+glam.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true
+
+[features]
+# Benchmark-only instrumentation (thread-local counters). Off by default.
+prof = []

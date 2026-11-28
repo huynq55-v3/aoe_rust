@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aoe-assets",
+    "crates/aoe-core",
+    "crates/aoe-client",
+    "crates/aoe-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+flate2 = "1.1"
+glam = { version = "0.27", features = ["serde"] }
+rand = "0.8"
+rand_chacha = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+egui = "0.31.1"
+egui-wgpu = "0.31.1"
+wgpu = "24.0.5"

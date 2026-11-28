@@ -1,0 +1,17 @@
+[package]
+name = "aoe-bench"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "bench"
+path = "src/main.rs"
+
+[dependencies]
+aoe-assets = { path = "../aoe-assets" }
+aoe-core = { path = "../aoe-core" }
+glam.workspace = true
+
+[features]
+# Enables thread-local phase/pathfinding counters inside aoe-core (adds some overhead).
+prof = ["aoe-core/prof"]

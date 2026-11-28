@@ -1,0 +1,8 @@
+[package]
+name = "aoe-assets"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+flate2.workspace = true
+serde.workspace = true

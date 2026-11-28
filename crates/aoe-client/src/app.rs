@@ -1,0 +1,2551 @@
+use crate::atlas::{AtlasKey, AtlasRegion, SpriteAtlas};
+use crate::iso::{
+    Camera, angle_to_slp_facet_hysteresis, diamond_edge_pan_dir, lerp_angle,
+    screen_to_world_elev, visible_tile_bounds, world_to_iso, world_to_screen_elev,
+};
+use crate::renderer::{BatchDraw, SpriteBatchCallback, SpriteInstance, WgpuSpriteRenderer};
+use aoe_assets::AoeAssets;
+use aoe_core::{
+    CivChoice, CivId, Command, Entity, EntityId, EntityState, FogState, GameConfig, MapSize,
+    MapType, PlayerId, RevealMode, ScriptedAi, TileMap, TrainJobKind, UnitKind,
+    VillagerAction, World,
+};
+use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2 as EguiVec2};
+use glam::Vec2;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::Instant;
+
+const PLAYER_COLORS_RGB: [[u8; 3]; 8] = [
+    [65, 145, 245],  // Blue
+    [235, 65, 60],   // Red
+    [240, 225, 45],  // Yellow
+    [165, 115, 75],  // Brown
+    [245, 145, 35],  // Orange
+    [65, 185, 75],   // Green
+    [185, 185, 185], // Grey
+    [45, 200, 195],  // Cyan
+];
+
+const PLAYER_COLOR_NAMES: [&str; 8] = [
+    "Blue", "Red", "Yellow", "Brown", "Orange", "Green", "Grey", "Cyan",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppScreen {
+    Lobby,
+    InGame,
+}
+
+struct ClickRipple {
+    world_pos: Vec2,
+    color: Color32,
+    ttl: f32,
+}
+
+struct TargetFlash {
+    entity_id: EntityId,
+    color: Color32,
+    ttl: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AnimPlayback {
+    Loop,
+    HoldLast(f32),
+    Progress(f32),
+}
+
+pub struct AoeApp {
+    screen: AppScreen,
+    lobby_config: GameConfig,
+    assets: Option<AoeAssets>,
+    world: World,
+    ais: Vec<ScriptedAi>,
+    camera: Camera,
+    atlas: SpriteAtlas,
+    selection: Vec<EntityId>,
+    control_groups: [Vec<EntityId>; 10],
+    build_mode: Option<UnitKind>,
+    attack_move_mode: bool,
+    drag_start: Option<Pos2>,
+    suppress_next_primary_click: bool,
+    last_click_time: f64,
+    last_click_entity: Option<EntityId>,
+    idle_cycle_idx: usize,
+    game_speed: f32,
+    paused: bool,
+    reveal_map: bool,
+    sim_accumulator: f32,
+    pending_commands: Vec<(PlayerId, Command)>,
+    ripples: Vec<ClickRipple>,
+    target_flashes: Vec<TargetFlash>,
+    visual_octants: HashMap<EntityId, u8>,
+    minimap_tex: Option<egui::TextureHandle>,
+    minimap_dirty_counter: u32,
+    minimap_rect: Rect,
+    minimap_hovered: bool,
+    minimap_dragging: bool,
+    is_fullscreen: bool,
+    last_frame_instant: Instant,
+    fps_ema: f32,
+    tps_counter: u32,
+    tps_display: f32,
+    tps_timer: f32,
+    status_notice: Option<(String, f32)>,
+}
+
+impl AoeApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        assets: Option<AoeAssets>,
+        lobby_config: GameConfig,
+        quick_start: bool,
+        start_fullscreen: bool,
+    ) -> Self {
+        if let Some(render_state) = &cc.wgpu_render_state {
+            let renderer =
+                WgpuSpriteRenderer::new(&render_state.device, render_state.target_format);
+            render_state
+                .renderer
+                .write()
+                .callback_resources
+                .insert(renderer);
+        }
+
+        let dat = assets.as_ref().map(|a| &a.dat);
+        let world = World::new(lobby_config.clone(), dat);
+        let ais = create_ais(&world);
+        let mut camera = Camera::default();
+        let elev = world.map.elevation_at_world(world.p1_spawn);
+        camera.center_on_world(world.p1_spawn, elev);
+
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::from_rgb(28, 23, 18);
+        visuals.window_fill = Color32::from_rgb(34, 28, 21);
+        cc.egui_ctx.set_visuals(visuals);
+
+        let game_speed = lobby_config.game_speed;
+        let reveal_map = lobby_config.reveal_mode == RevealMode::AllVisible;
+
+        Self {
+            screen: if quick_start {
+                AppScreen::InGame
+            } else {
+                AppScreen::Lobby
+            },
+            lobby_config,
+            assets,
+            world,
+            ais,
+            camera,
+            atlas: SpriteAtlas::new(),
+            selection: Vec::new(),
+            control_groups: Default::default(),
+            build_mode: None,
+            attack_move_mode: false,
+            drag_start: None,
+            suppress_next_primary_click: false,
+            last_click_time: 0.0,
+            last_click_entity: None,
+            idle_cycle_idx: 0,
+            game_speed,
+            paused: false,
+            reveal_map,
+            sim_accumulator: 0.0,
+            pending_commands: Vec::new(),
+            ripples: Vec::new(),
+            target_flashes: Vec::new(),
+            visual_octants: HashMap::new(),
+            minimap_tex: None,
+            minimap_dirty_counter: 0,
+            minimap_rect: Rect::NOTHING,
+            minimap_hovered: false,
+            minimap_dragging: false,
+            is_fullscreen: start_fullscreen,
+            last_frame_instant: Instant::now(),
+            fps_ema: 60.0,
+            tps_counter: 0,
+            tps_display: 30.0,
+            tps_timer: 0.0,
+            status_notice: None,
+        }
+    }
+
+    fn start_match_from_config(&mut self, cfg: GameConfig) {
+        let dat = self.assets.as_ref().map(|a| &a.dat);
+        self.world = World::new(cfg.clone(), dat);
+        self.ais = create_ais(&self.world);
+        let elev = self.world.map.elevation_at_world(self.world.p1_spawn);
+        self.camera.center_on_world(self.world.p1_spawn, elev);
+        self.selection.clear();
+        for g in &mut self.control_groups {
+            g.clear();
+        }
+        self.build_mode = None;
+        self.attack_move_mode = false;
+        self.drag_start = None;
+        self.suppress_next_primary_click = false;
+        self.pending_commands.clear();
+        self.ripples.clear();
+        self.target_flashes.clear();
+        self.visual_octants.clear();
+        self.paused = false;
+        self.game_speed = cfg.game_speed;
+        self.reveal_map = cfg.reveal_mode == RevealMode::AllVisible;
+        self.sim_accumulator = 0.0;
+        self.minimap_tex = None;
+        self.minimap_dirty_counter = 0;
+        self.minimap_rect = Rect::NOTHING;
+        self.minimap_hovered = false;
+        self.minimap_dragging = false;
+        self.status_notice = None;
+        self.screen = AppScreen::InGame;
+    }
+
+    fn set_notice(&mut self, msg: impl Into<String>) {
+        self.status_notice = Some((msg.into(), 2.5));
+    }
+
+    fn prune_selection(&mut self) {
+        self.selection.retain(|&id| {
+            self.world
+                .entity(id)
+                .is_some_and(|e| !e.is_dying() && (!e.is_carcass || e.resource_left > 0.0))
+        });
+    }
+
+    fn selected_own_villagers(&self) -> Vec<EntityId> {
+        self.selection
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.world
+                    .entity(id)
+                    .is_some_and(|e| e.owner == PlayerId::PLAYER1 && e.kind == UnitKind::Villager)
+            })
+            .collect()
+    }
+
+    fn selected_own_mobile(&self) -> Vec<EntityId> {
+        self.selection
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.world
+                    .entity(id)
+                    .is_some_and(|e| e.owner == PlayerId::PLAYER1 && e.kind.is_mobile())
+            })
+            .collect()
+    }
+
+    fn selected_own_building(&self) -> Option<&Entity> {
+        if self.selection.len() != 1 {
+            return None;
+        }
+        self.world
+            .entity(self.selection[0])
+            .filter(|e| e.owner == PlayerId::PLAYER1 && e.kind.is_building())
+    }
+
+    fn handle_keyboard(&mut self, ctx: &egui::Context, frame_dt: f32) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let pan_speed = 760.0 / self.camera.zoom;
+        let mut pan = Vec2::ZERO;
+        let (
+            key_up,
+            key_down,
+            key_left,
+            key_right,
+            f11_pressed,
+            shift,
+            ctrl,
+            esc,
+            h_pressed,
+            dot_pressed,
+            s_pressed,
+            a_pressed,
+            space_pressed,
+        ) = ctx.input(|i| {
+            (
+                i.key_down(egui::Key::ArrowUp),
+                i.key_down(egui::Key::ArrowDown),
+                i.key_down(egui::Key::ArrowLeft),
+                i.key_down(egui::Key::ArrowRight),
+                i.key_pressed(egui::Key::F11),
+                i.modifiers.shift,
+                i.modifiers.ctrl || i.modifiers.command,
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::H),
+                i.key_pressed(egui::Key::Period),
+                i.key_pressed(egui::Key::S),
+                i.key_pressed(egui::Key::A),
+                i.key_pressed(egui::Key::Space),
+            )
+        });
+
+        if f11_pressed {
+            self.is_fullscreen = !self.is_fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
+        }
+        if key_up {
+            pan.y -= 1.0;
+        }
+        if key_down {
+            pan.y += 1.0;
+        }
+        if key_left {
+            pan.x -= 1.0;
+        }
+        if key_right {
+            pan.x += 1.0;
+        }
+        if pan.length_squared() > 0.0 {
+            self.camera.pos += pan.normalize() * pan_speed * frame_dt;
+            self.clamp_camera();
+        }
+
+        if space_pressed {
+            self.paused = !self.paused;
+        }
+        if esc {
+            self.build_mode = None;
+            self.attack_move_mode = false;
+            self.drag_start = None;
+        }
+        if h_pressed {
+            if let Some(tc) = self
+                .world
+                .entities
+                .iter()
+                .find(|e| e.owner == PlayerId::PLAYER1 && e.kind == UnitKind::TownCenter && !e.is_dying())
+            {
+                self.selection = vec![tc.id];
+                let elev = self.world.map.elevation_at_world(tc.pos);
+                self.camera.center_on_world(tc.pos, elev);
+                self.clamp_camera();
+            }
+        }
+        if dot_pressed {
+            let idle_vils: Vec<(EntityId, Vec2)> = self
+                .world
+                .entities
+                .iter()
+                .filter(|e| {
+                    e.owner == PlayerId::PLAYER1
+                        && e.kind == UnitKind::Villager
+                        && !e.is_dying()
+                        && e.is_idle()
+                })
+                .map(|e| (e.id, e.pos))
+                .collect();
+            if !idle_vils.is_empty() {
+                let pick = &idle_vils[self.idle_cycle_idx % idle_vils.len()];
+                self.idle_cycle_idx += 1;
+                self.selection = vec![pick.0];
+                let elev = self.world.map.elevation_at_world(pick.1);
+                self.camera.center_on_world(pick.1, elev);
+                self.clamp_camera();
+            }
+        }
+
+        if s_pressed && !self.selected_own_mobile().is_empty() {
+            let units = self.selected_own_mobile();
+            self.pending_commands
+                .push((PlayerId::PLAYER1, Command::Stop { units }));
+        }
+        if a_pressed && !self.selected_own_mobile().is_empty() {
+            self.attack_move_mode = true;
+            self.build_mode = None;
+        }
+
+        let num_keys = [
+            egui::Key::Num1,
+            egui::Key::Num2,
+            egui::Key::Num3,
+            egui::Key::Num4,
+            egui::Key::Num5,
+            egui::Key::Num6,
+            egui::Key::Num7,
+            egui::Key::Num8,
+            egui::Key::Num9,
+        ];
+        for (idx, k) in num_keys.into_iter().enumerate() {
+            let group_num = idx + 1;
+            if ctx.input(|i| i.key_pressed(k)) {
+                if ctrl {
+                    self.control_groups[group_num] = self.selection.clone();
+                } else {
+                    self.control_groups[group_num].retain(|&id| {
+                        self.world.entity(id).is_some_and(|e| !e.is_dying())
+                    });
+                    if !self.control_groups[group_num].is_empty() {
+                        self.selection = self.control_groups[group_num].clone();
+                        if shift
+                            && let Some(first) = self.world.entity(self.selection[0])
+                        {
+                            let elev = self.world.map.elevation_at_world(first.pos);
+                            self.camera.center_on_world(first.pos, elev);
+                            self.clamp_camera();
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.selected_own_villagers().is_empty() {
+            let build_hotkeys = [
+                (egui::Key::E, UnitKind::House),
+                (egui::Key::B, UnitKind::Barracks),
+                (egui::Key::G, UnitKind::Granary),
+                (egui::Key::R, UnitKind::StoragePit),
+                (egui::Key::Y, UnitKind::ArcheryRange),
+                (egui::Key::L, UnitKind::Stable),
+                (egui::Key::M, UnitKind::Market),
+                (egui::Key::F, UnitKind::Farm),
+                (egui::Key::T, UnitKind::WatchTower),
+            ];
+            for (k, bkind) in build_hotkeys {
+                if ctx.input(|i| i.key_pressed(k)) {
+                    self.try_enter_build_mode(bkind);
+                }
+            }
+        }
+
+        if let Some(b) = self.selected_own_building().cloned()
+            && b.kind == UnitKind::TownCenter
+        {
+            if ctx.input(|i| i.key_pressed(egui::Key::C)) {
+                self.try_queue_train(b.id, UnitKind::Villager);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::U)) {
+                self.try_advance_age(b.id);
+            }
+        }
+    }
+
+    fn try_enter_build_mode(&mut self, kind: UnitKind) {
+        match self.world.can_build(PlayerId::PLAYER1, kind) {
+            Ok(()) => {
+                self.build_mode = Some(kind);
+                self.attack_move_mode = false;
+            }
+            Err(reason) => {
+                self.set_notice(format!("{}: {reason}", kind.display_name()));
+            }
+        }
+    }
+
+    fn try_queue_train(&mut self, building: EntityId, kind: UnitKind) {
+        let p = self.world.player(PlayerId::PLAYER1);
+        if p.age < kind.required_age() {
+            self.set_notice(format!(
+                "{} requires {}",
+                kind.display_name(),
+                kind.required_age().display_name()
+            ));
+            return;
+        }
+        let cost = self.world.stats.effective_cost(p.civ, kind);
+        if !p.resources.can_afford(cost) {
+            self.set_notice(format!("Not enough resources for {}", kind.display_name()));
+            return;
+        }
+        self.pending_commands
+            .push((PlayerId::PLAYER1, Command::Train { building, kind }));
+    }
+
+    fn try_advance_age(&mut self, tc_id: EntityId) {
+        match self.world.can_advance_age(PlayerId::PLAYER1) {
+            Ok(_) => {
+                self.pending_commands.push((
+                    PlayerId::PLAYER1,
+                    Command::AdvanceAge { town_center: tc_id },
+                ));
+            }
+            Err(reason) => self.set_notice(reason),
+        }
+    }
+
+    fn clamp_camera(&mut self) {
+        let max_w = self.world.map.width as f32;
+        let max_h = self.world.map.height as f32;
+        let w = crate::iso::iso_to_world(self.camera.pos);
+        let clamped = Vec2::new(w.x.clamp(0.0, max_w), w.y.clamp(0.0, max_h));
+        self.camera.pos = world_to_iso(clamped);
+    }
+
+    fn pick_entity_at(&self, world_pos: Vec2, viewport: Rect, screen_pos: Pos2) -> Option<EntityId> {
+        let mut best: Option<(EntityId, f32, u8)> = None;
+        for e in &self.world.entities {
+            if e.is_dying() {
+                continue;
+            }
+            if !self.reveal_map && !self.is_entity_visible_to_p1(e) {
+                continue;
+            }
+            let elev = self.world.map.elevation_at_world(e.pos);
+            let scr = world_to_screen_elev(e.pos, elev, &self.camera, viewport);
+            let px_dist = scr.distance(screen_pos);
+            let hit_px = if e.kind.is_building() {
+                56.0 * self.camera.zoom
+            } else if e.kind.is_gaia_resource() {
+                26.0 * self.camera.zoom
+            } else {
+                22.0 * self.camera.zoom
+            };
+            let w_dist = e.pos.distance(world_pos);
+            let in_building_footprint = if e.kind.is_building() {
+                let fp = e.kind.footprint();
+                let x0 = e.building_tile.0 as f32 - 0.15;
+                let y0 = e.building_tile.1 as f32 - 0.15;
+                let x1 = e.building_tile.0 as f32 + fp.0 as f32 + 0.15;
+                let y1 = e.building_tile.1 as f32 + fp.1 as f32 + 0.15;
+                world_pos.x >= x0 && world_pos.x <= x1 && world_pos.y >= y0 && world_pos.y <= y1
+            } else {
+                false
+            };
+            if in_building_footprint
+                || px_dist <= hit_px
+                || w_dist <= self.world.stats.get(e.kind).radius + 0.35
+            {
+                let prio = if e.owner == PlayerId::PLAYER1 && e.kind.is_mobile() {
+                    0
+                } else if !e.owner.is_gaia() {
+                    1
+                } else {
+                    2
+                };
+                if best.is_none_or(|(_, bd, bp)| (prio, px_dist) < (bp, bd)) {
+                    best = Some((e.id, px_dist, prio));
+                }
+            }
+        }
+        best.map(|(id, _, _)| id)
+    }
+
+    fn is_entity_visible_to_p1(&self, e: &Entity) -> bool {
+        if e.owner == PlayerId::PLAYER1 {
+            return true;
+        }
+        let fog = self
+            .world
+            .fog
+            .state_at(PlayerId::PLAYER1, e.pos.x as i32, e.pos.y as i32);
+        match fog {
+            FogState::Visible => true,
+            FogState::Explored => e.kind.is_building() || e.kind.is_gaia_resource(),
+            FogState::Unexplored => false,
+        }
+    }
+
+    fn handle_edge_scroll(&mut self, ctx: &egui::Context, viewport: Rect, frame_dt: f32) {
+        if self.screen != AppScreen::InGame
+            || self.world.winner.is_some()
+            || self.minimap_dragging
+            || ctx.wants_keyboard_input()
+        {
+            return;
+        }
+        let (focused, mid_down, pointer_opt) = ctx.input(|i| {
+            (
+                i.viewport().focused != Some(false),
+                i.pointer.button_down(egui::PointerButton::Middle),
+                i.pointer.hover_pos(),
+            )
+        });
+        if !focused || mid_down {
+            return;
+        }
+        let Some(pos) = pointer_opt else {
+            return;
+        };
+
+        let screen = ctx.screen_rect();
+        let on_minimap = self.minimap_hovered || self.minimap_rect.contains(pos);
+        let pointer_busy = ctx.is_using_pointer() && self.drag_start.is_none();
+        let block_bottom = on_minimap || pointer_busy;
+        let block_right = on_minimap;
+        if let Some(dir) = diamond_edge_pan_dir(pos, viewport, screen, block_bottom, block_right) {
+            let pan_speed = 760.0 / self.camera.zoom;
+            self.camera.pos += dir * pan_speed * frame_dt;
+            self.clamp_camera();
+        }
+    }
+
+    fn handle_viewport_input(
+        &mut self,
+        ctx: &egui::Context,
+        response: &egui::Response,
+        viewport: Rect,
+    ) {
+        if response.hovered() {
+            let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.1 {
+                let factor = (1.0 + scroll * 0.0018).clamp(0.8, 1.25);
+                if let Some(pointer) = ctx.pointer_hover_pos() {
+                    self.camera.set_zoom_keeping_screen_point(
+                        self.camera.zoom * factor,
+                        pointer,
+                        viewport,
+                    );
+                    self.clamp_camera();
+                }
+            }
+        }
+
+        if response.dragged_by(egui::PointerButton::Middle) {
+            let delta = response.drag_delta();
+            self.camera.pos -= Vec2::new(delta.x, delta.y) / self.camera.zoom;
+            self.clamp_camera();
+        }
+
+        let shift = ctx.input(|i| i.modifiers.shift);
+        let pointer_pos = response.hover_pos().or_else(|| ctx.pointer_interact_pos());
+
+        // Instant mouse-down handling for building placement ("vay E") and Attack-Move
+        if response.hovered()
+            && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary))
+            && let Some(sp) = pointer_pos
+            && (self.build_mode.is_some() || self.attack_move_mode)
+        {
+            let wp = screen_to_world_elev(sp, &self.camera, viewport, &self.world.map);
+            self.suppress_next_primary_click = true;
+            if let Some(bkind) = self.build_mode {
+                let fp = bkind.footprint();
+                let tile = (
+                    (wp.x - fp.0 as f32 * 0.5).round() as i32,
+                    (wp.y - fp.1 as f32 * 0.5).round() as i32,
+                );
+                if self.world.map.can_place_building(tile, fp) {
+                    let builders = self.selected_own_villagers();
+                    if !builders.is_empty() {
+                        self.pending_commands.push((
+                            PlayerId::PLAYER1,
+                            Command::Build {
+                                builders,
+                                kind: bkind,
+                                tile,
+                            },
+                        ));
+                        self.ripples.push(ClickRipple {
+                            world_pos: Vec2::new(
+                                tile.0 as f32 + fp.0 as f32 * 0.5,
+                                tile.1 as f32 + fp.1 as f32 * 0.5,
+                            ),
+                            color: Color32::from_rgb(100, 230, 120),
+                            ttl: 0.45,
+                        });
+                    }
+                    if !shift {
+                        self.build_mode = None;
+                    }
+                } else {
+                    self.set_notice("Requires flat, unobstructed ground");
+                }
+                return;
+            }
+
+            if self.attack_move_mode {
+                let units = self.selected_own_mobile();
+                if !units.is_empty() {
+                    self.pending_commands.push((
+                        PlayerId::PLAYER1,
+                        Command::AttackMove { units, target: wp },
+                    ));
+                    self.ripples.push(ClickRipple {
+                        world_pos: wp,
+                        color: Color32::from_rgb(240, 80, 70),
+                        ttl: 0.5,
+                    });
+                }
+                self.attack_move_mode = false;
+                return;
+            }
+        }
+
+        if !self.suppress_next_primary_click
+            && response.clicked_by(egui::PointerButton::Primary)
+            && let Some(sp) = pointer_pos
+        {
+            let wp = screen_to_world_elev(sp, &self.camera, viewport, &self.world.map);
+            let now = ctx.input(|i| i.time);
+            let picked = self.pick_entity_at(wp, viewport, sp);
+            if let Some(pid) = picked {
+                let is_double =
+                    self.last_click_entity == Some(pid) && (now - self.last_click_time) < 0.35;
+                self.last_click_entity = Some(pid);
+                self.last_click_time = now;
+
+                if is_double
+                    && let Some(ent) = self.world.entity(pid)
+                    && ent.owner == PlayerId::PLAYER1
+                    && ent.kind.is_mobile()
+                {
+                    let target_kind = ent.kind;
+                    self.selection = self
+                        .world
+                        .entities
+                        .iter()
+                        .filter(|e| {
+                            e.owner == PlayerId::PLAYER1
+                                && e.kind == target_kind
+                                && !e.is_dying()
+                                && viewport.contains(world_to_screen_elev(
+                                    e.pos,
+                                    self.world.map.elevation_at_world(e.pos),
+                                    &self.camera,
+                                    viewport,
+                                ))
+                        })
+                        .map(|e| e.id)
+                        .collect();
+                } else if shift {
+                    if let Some(pos_idx) = self.selection.iter().position(|&id| id == pid) {
+                        self.selection.remove(pos_idx);
+                    } else {
+                        self.selection.push(pid);
+                    }
+                } else {
+                    self.selection = vec![pid];
+                }
+            } else if !shift {
+                self.selection.clear();
+                self.last_click_entity = None;
+            }
+        }
+
+        if !self.suppress_next_primary_click
+            && response.drag_started_by(egui::PointerButton::Primary)
+            && self.build_mode.is_none()
+            && !self.attack_move_mode
+        {
+            self.drag_start = pointer_pos;
+        }
+        if !self.suppress_next_primary_click
+            && response.drag_stopped_by(egui::PointerButton::Primary)
+            && let (Some(start), Some(end)) = (self.drag_start.take(), pointer_pos)
+        {
+            let rect = Rect::from_two_pos(start, end);
+            if rect.width() > 6.0 || rect.height() > 6.0 {
+                let mut boxed_mobile = Vec::new();
+                let mut boxed_any = Vec::new();
+                for e in &self.world.entities {
+                    if e.owner != PlayerId::PLAYER1 || e.is_dying() {
+                        continue;
+                    }
+                    let elev = self.world.map.elevation_at_world(e.pos);
+                    let scr = world_to_screen_elev(e.pos, elev, &self.camera, viewport);
+                    if rect.contains(scr) {
+                        if e.kind.is_mobile() {
+                            boxed_mobile.push(e.id);
+                        }
+                        boxed_any.push(e.id);
+                    }
+                }
+                let chosen = if !boxed_mobile.is_empty() {
+                    boxed_mobile
+                } else {
+                    boxed_any
+                };
+                if shift {
+                    for id in chosen {
+                        if !self.selection.contains(&id) {
+                            self.selection.push(id);
+                        }
+                    }
+                } else {
+                    self.selection = chosen;
+                }
+            }
+        }
+        if self.suppress_next_primary_click
+            && !ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary))
+        {
+            self.suppress_next_primary_click = false;
+        }
+
+        // Instant mouse-down handling for right-click orders (zero micro drop / zero release lag)
+        if response.hovered()
+            && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary))
+        {
+            if self.build_mode.is_some() || self.attack_move_mode {
+                self.build_mode = None;
+                self.attack_move_mode = false;
+                return;
+            }
+            let Some(sp) = pointer_pos else {
+                return;
+            };
+            let wp = screen_to_world_elev(sp, &self.camera, viewport, &self.world.map);
+
+            if let Some(bld) = self.selected_own_building() {
+                self.pending_commands.push((
+                    PlayerId::PLAYER1,
+                    Command::SetRally {
+                        building: bld.id,
+                        target: wp,
+                    },
+                ));
+                self.ripples.push(ClickRipple {
+                    world_pos: wp,
+                    color: Color32::from_rgb(120, 210, 255),
+                    ttl: 0.45,
+                });
+                return;
+            }
+
+            let mobile = self.selected_own_mobile();
+            if mobile.is_empty() {
+                return;
+            }
+            let villagers = self.selected_own_villagers();
+
+            if let Some(tid) = self.pick_entity_at(wp, viewport, sp)
+                && let Some(target_ent) = self.world.entity(tid)
+            {
+                if self.world.is_hostile(PlayerId::PLAYER1, target_ent.owner)
+                    && target_ent.is_alive_combat_target()
+                {
+                    self.pending_commands.push((
+                        PlayerId::PLAYER1,
+                        Command::AttackUnit {
+                            units: mobile,
+                            target: tid,
+                        },
+                    ));
+                    self.target_flashes.push(TargetFlash {
+                        entity_id: tid,
+                        color: Color32::from_rgb(245, 70, 60),
+                        ttl: 0.45,
+                    });
+                    self.ripples.push(ClickRipple {
+                        world_pos: target_ent.pos,
+                        color: Color32::from_rgb(245, 70, 60),
+                        ttl: 0.45,
+                    });
+                    return;
+                }
+                if target_ent.owner == PlayerId::PLAYER1
+                    && target_ent.kind.is_building()
+                    && (!target_ent.is_completed() || target_ent.hp < target_ent.max_hp)
+                    && !villagers.is_empty()
+                {
+                    self.pending_commands.push((
+                        PlayerId::PLAYER1,
+                        Command::RepairOrBuild {
+                            builders: villagers,
+                            target: tid,
+                        },
+                    ));
+                    self.target_flashes.push(TargetFlash {
+                        entity_id: tid,
+                        color: Color32::from_rgb(100, 230, 120),
+                        ttl: 0.45,
+                    });
+                    self.ripples.push(ClickRipple {
+                        world_pos: target_ent.pos,
+                        color: Color32::from_rgb(100, 230, 120),
+                        ttl: 0.45,
+                    });
+                    return;
+                }
+                if target_ent.owner == PlayerId::PLAYER1
+                    && target_ent.kind.is_building()
+                    && target_ent.is_completed()
+                    && !villagers.is_empty()
+                {
+                    let carriers: Vec<EntityId> = villagers
+                        .iter()
+                        .copied()
+                        .filter(|&vid| {
+                            self.world.entity(vid).is_some_and(|v| {
+                                v.carry_amount > 0.0
+                                    && v.carry_type.is_some_and(|rt| {
+                                        target_ent.kind.accepts_dropoff(rt, v.carry_from_hunt)
+                                    })
+                            })
+                        })
+                        .collect();
+                    if !carriers.is_empty() {
+                        self.pending_commands.push((
+                            PlayerId::PLAYER1,
+                            Command::DropOff {
+                                units: carriers,
+                                dropoff: tid,
+                            },
+                        ));
+                        self.target_flashes.push(TargetFlash {
+                            entity_id: tid,
+                            color: Color32::WHITE,
+                            ttl: 0.45,
+                        });
+                        self.ripples.push(ClickRipple {
+                            world_pos: target_ent.pos,
+                            color: Color32::WHITE,
+                            ttl: 0.45,
+                        });
+                        return;
+                    }
+                }
+                if target_ent.kind.resource_yield().is_some()
+                    && !villagers.is_empty()
+                    && (target_ent.kind != UnitKind::Farm || target_ent.owner == PlayerId::PLAYER1)
+                {
+                    self.pending_commands.push((
+                        PlayerId::PLAYER1,
+                        Command::Gather {
+                            units: villagers,
+                            target: tid,
+                        },
+                    ));
+                    self.target_flashes.push(TargetFlash {
+                        entity_id: tid,
+                        color: Color32::from_rgb(245, 210, 75),
+                        ttl: 0.45,
+                    });
+                    self.ripples.push(ClickRipple {
+                        world_pos: target_ent.pos,
+                        color: Color32::from_rgb(245, 210, 75),
+                        ttl: 0.45,
+                    });
+                    return;
+                }
+                if target_ent.kind == UnitKind::Lion && target_ent.is_alive_combat_target() {
+                    self.pending_commands.push((
+                        PlayerId::PLAYER1,
+                        Command::AttackUnit {
+                            units: mobile,
+                            target: tid,
+                        },
+                    ));
+                    self.target_flashes.push(TargetFlash {
+                        entity_id: tid,
+                        color: Color32::from_rgb(245, 70, 60),
+                        ttl: 0.45,
+                    });
+                    self.ripples.push(ClickRipple {
+                        world_pos: target_ent.pos,
+                        color: Color32::from_rgb(245, 70, 60),
+                        ttl: 0.45,
+                    });
+                    return;
+                }
+            }
+
+            self.pending_commands.push((
+                PlayerId::PLAYER1,
+                Command::Move {
+                    units: mobile,
+                    target: wp,
+                },
+            ));
+            self.ripples.push(ClickRipple {
+                world_pos: wp,
+                color: Color32::from_rgb(85, 235, 110),
+                ttl: 0.45,
+            });
+        }
+    }
+
+    fn resolve_entity_layers(
+        &mut self,
+        e: &Entity,
+        render_facing: f32,
+        render_anim_time: f32,
+    ) -> Vec<(AtlasRegion, i16, i16)> {
+        let pcolor = if e.owner.is_gaia() {
+            0
+        } else {
+            self.world.player(e.owner).color_idx
+        };
+
+        if let Some(assets) = &self.assets {
+            // 1. Buildings under construction render scaffolding SLP with 4 progress frames
+            if e.kind.is_building() && !e.is_completed() {
+                let st = self.world.stats.get(e.kind);
+                if st.construction_graphic >= 0 {
+                    let layers = assets.resolve_graphic(st.construction_graphic);
+                    if let Some(layer) = layers.first() {
+                        let slp_frames = self.atlas.slp_frame_count(Some(assets), layer.slp_id);
+                        let frame = ((e.build_progress * slp_frames as f32) as usize)
+                            .min(slp_frames.saturating_sub(1));
+                        let key = AtlasKey {
+                            slp_id: layer.slp_id,
+                            frame: frame as u16,
+                            player_color: pcolor,
+                            flip_x: false,
+                        };
+                        if let Some(reg) =
+                            self.atlas.get_or_load(key, Some(assets), Some(e.kind), None)
+                        {
+                            return vec![(reg, layer.offset_x, layer.offset_y)];
+                        }
+                    }
+                }
+            }
+
+            let (gid, playback) = self.pick_entity_graphic_id(e);
+            let layers = assets.resolve_graphic(gid);
+            let mut resolved = Vec::with_capacity(layers.len());
+            let damaged_building =
+                e.kind.is_building() && e.is_completed() && e.hp < e.max_hp * 0.68;
+
+            for (li, layer) in layers.into_iter().enumerate() {
+                if layer.is_damage_flame && !damaged_building {
+                    continue;
+                }
+                let slp_frames = self.atlas.slp_frame_count(Some(assets), layer.slp_id);
+                let fc = (layer.frame_count as usize).max(1);
+                let prev_oct = self.visual_octants.get(&e.id).copied();
+                let (angle_idx, flip_x, oct) = angle_to_slp_facet_hysteresis(
+                    render_facing,
+                    prev_oct,
+                    layer.angle_count,
+                    layer.mirroring_mode,
+                );
+                if li == 0 && layer.angle_count > 1 {
+                    self.visual_octants.insert(e.id, oct);
+                }
+                let frame_in_angle = match playback {
+                    AnimPlayback::Loop => {
+                        ((render_anim_time / layer.frame_duration.max(0.05)) as usize) % fc
+                    }
+                    AnimPlayback::HoldLast(elapsed) => {
+                        let f = (elapsed / layer.frame_duration.max(0.06)) as usize;
+                        f.min(fc.saturating_sub(1))
+                    }
+                    AnimPlayback::Progress(t) => {
+                        let idx = (t.clamp(0.0, 0.999) * fc as f32) as usize;
+                        idx.min(fc.saturating_sub(1))
+                    }
+                };
+                let mut frame = angle_idx * fc + frame_in_angle;
+                if frame >= slp_frames {
+                    frame %= slp_frames.max(1);
+                }
+                let key = AtlasKey {
+                    slp_id: layer.slp_id,
+                    frame: frame as u16,
+                    player_color: pcolor,
+                    flip_x,
+                };
+                if let Some(reg) =
+                    self.atlas.get_or_load(key, Some(assets), Some(e.kind), None)
+                {
+                    resolved.push((reg, layer.offset_x, layer.offset_y));
+                }
+            }
+            if !resolved.is_empty() {
+                return resolved;
+            }
+        }
+
+        let reg = self.atlas.get_procedural_unit(e.kind, pcolor);
+        vec![(reg, 0, 0)]
+    }
+
+    fn pick_entity_graphic_id(&self, e: &Entity) -> (i16, AnimPlayback) {
+        if e.is_carcass {
+            let dg = self.world.stats.get(e.kind).dying_graphic;
+            return (
+                if dg >= 0 {
+                    dg
+                } else {
+                    self.world.stats.get(e.kind).standing_graphic
+                },
+                AnimPlayback::HoldLast(e.death_timer),
+            );
+        }
+        if e.is_skeleton_corpse {
+            let cg = self.world.stats.get(e.kind).carcass_graphic;
+            return (
+                if cg >= 0 {
+                    cg
+                } else {
+                    self.world.stats.get(e.kind).standing_graphic
+                },
+                AnimPlayback::Progress((e.death_timer / 16.0).clamp(0.0, 0.999)),
+            );
+        }
+        if e.is_dying() {
+            let dg = self.world.stats.get(e.kind).dying_graphic;
+            return (
+                if dg >= 0 {
+                    dg
+                } else {
+                    self.world.stats.get(e.kind).standing_graphic
+                },
+                AnimPlayback::HoldLast(e.death_timer),
+            );
+        }
+        if e.kind == UnitKind::Tree {
+            if e.is_felled {
+                return (self.world.stats.felled_tree_graphic, AnimPlayback::Loop);
+            }
+            let vars = &self.world.stats.tree_variant_graphics;
+            let gid = vars[(e.variant as usize) % vars.len()];
+            return (gid, AnimPlayback::Loop);
+        }
+        if e.kind == UnitKind::Villager {
+            let vg = self.world.stats.villager_graphics(e.villager_role);
+            let gid = match e.villager_action {
+                VillagerAction::Idle => {
+                    if e.is_idle() && e.vel.length_squared() > 0.04 {
+                        vg.walking
+                    } else {
+                        vg.standing
+                    }
+                }
+                VillagerAction::Walking => vg.walking,
+                VillagerAction::Proceeding => vg.proceeding,
+                VillagerAction::Working => vg.working,
+                VillagerAction::Carrying => vg.carrying,
+            };
+            return (gid, AnimPlayback::Loop);
+        }
+
+        if e.kind.is_building() {
+            let p = self.world.player(e.owner);
+            return (
+                self.world.stats.building_graphic(p.civ, e.kind, p.age),
+                AnimPlayback::Loop,
+            );
+        }
+
+        let st = self.world.stats.get(e.kind);
+        let moving = e.vel.length_squared() > 0.04 || e.pos.distance_squared(e.prev_pos) > 1e-5;
+        let attacking = e.attack_cooldown > (st.reload_time - 0.55).max(0.0);
+        let running = st.running_graphic >= 0
+            && ((e.kind == UnitKind::Gazelle && e.flee_cooldown > 0.0)
+                || (e.kind == UnitKind::Lion && e.wildlife_aggro.is_some()));
+        if attacking && st.attack_graphic >= 0 {
+            (st.attack_graphic, AnimPlayback::Loop)
+        } else if moving && running {
+            (st.running_graphic, AnimPlayback::Loop)
+        } else if moving && st.walking_graphic >= 0 {
+            (st.walking_graphic, AnimPlayback::Loop)
+        } else {
+            (st.standing_graphic, AnimPlayback::Loop)
+        }
+    }
+
+    fn render_world(&mut self, ui: &mut egui::Ui, viewport: Rect, alpha: f32) {
+        let mut instances: Vec<SpriteInstance> = Vec::with_capacity(4096);
+        let mut batches: Vec<BatchDraw> = Vec::new();
+        let push_sprite = |instances: &mut Vec<SpriteInstance>,
+                           batches: &mut Vec<BatchDraw>,
+                           reg: AtlasRegion,
+                           dst_rect: [f32; 4],
+                           tint: [f32; 4]| {
+            let idx = instances.len() as u32;
+            instances.push(SpriteInstance {
+                dst_rect,
+                uv_rect: reg.uv_rect,
+                tint,
+            });
+            if let Some(last) = batches.last_mut()
+                && last.page == reg.page
+                && last.range.end == idx
+            {
+                last.range.end = idx + 1;
+            } else {
+                batches.push(BatchDraw {
+                    page: reg.page,
+                    range: idx..idx + 1,
+                });
+            }
+        };
+
+        let (min_tx, max_tx, min_ty, max_ty) = visible_tile_bounds(
+            &self.camera,
+            viewport,
+            self.world.map.width,
+            self.world.map.height,
+        );
+
+        // 1. Terrain pass (elevated 3D tiles, strictly using flat 0..9 / 0..4 or exact slope index)
+        for ty in min_ty..=max_ty {
+            for tx in min_tx..=max_tx {
+                let fog = if self.reveal_map {
+                    FogState::Visible
+                } else {
+                    self.world.fog.state_at(PlayerId::PLAYER1, tx, ty)
+                };
+                if fog == FogState::Unexplored {
+                    continue;
+                }
+                let tidx = ty as usize * self.world.map.width + tx as usize;
+                let tkind = self.world.map.terrain[tidx];
+                let variant = self.world.map.tile_variant[tidx] as usize;
+                let (base_h, elev_idx, y_shift) = self.world.map.tile_slope_info(tx, ty);
+
+                let reg = if let Some(assets) = &self.assets {
+                    let tid = tkind.dat_terrain_id();
+                    let frame = if elev_idx == 0 {
+                        let (start, cnt) = assets.terrain_flat_frames(tid);
+                        start + (variant % cnt)
+                    } else {
+                        assets
+                            .terrain_slope_frame(tid, elev_idx)
+                            .unwrap_or_else(|| assets.terrain_flat_frames(tid).0)
+                    };
+                    let key = AtlasKey {
+                        slp_id: tkind.slp_id(),
+                        frame: frame as u16,
+                        player_color: 0,
+                        flip_x: false,
+                    };
+                    self.atlas
+                        .get_or_load(key, Some(assets), None, Some(tkind))
+                        .unwrap_or_else(|| self.atlas.get_procedural_terrain(tkind))
+                } else {
+                    self.atlas.get_procedural_terrain(tkind)
+                };
+
+                let top_scr = world_to_screen_elev(
+                    Vec2::new(tx as f32, ty as f32),
+                    base_h as f32,
+                    &self.camera,
+                    viewport,
+                );
+                let dst_x = (top_scr.x - viewport.min.x) - 32.0 * self.camera.zoom;
+                let dst_y = (top_scr.y - viewport.min.y) + (y_shift as f32) * self.camera.zoom;
+                let dst_w = reg.width as f32 * self.camera.zoom;
+                let dst_h = reg.height as f32 * self.camera.zoom;
+
+                let tint = if fog == FogState::Visible {
+                    [1.0, 1.0, 1.0, 1.0]
+                } else {
+                    [0.46, 0.46, 0.54, 1.0]
+                };
+                push_sprite(
+                    &mut instances,
+                    &mut batches,
+                    reg,
+                    [dst_x, dst_y, dst_w, dst_h],
+                    tint,
+                );
+            }
+        }
+
+        // 2. Collect & depth-sort visible entities
+        let mut draw_list: Vec<(usize, Vec2, f32, FogState, f32)> =
+            Vec::with_capacity(self.world.entities.len());
+        for (idx, e) in self.world.entities.iter().enumerate() {
+            let pos = e.prev_pos.lerp(e.pos, alpha);
+            let elev = self.world.map.elevation_at_world(pos);
+            let scr = world_to_screen_elev(pos, elev, &self.camera, viewport);
+            if scr.x < viewport.min.x - 180.0
+                || scr.x > viewport.max.x + 180.0
+                || scr.y < viewport.min.y - 180.0
+                || scr.y > viewport.max.y + 180.0
+            {
+                continue;
+            }
+            let fog = if self.reveal_map || e.owner == PlayerId::PLAYER1 {
+                FogState::Visible
+            } else {
+                self.world
+                    .fog
+                    .state_at(PlayerId::PLAYER1, pos.x as i32, pos.y as i32)
+            };
+            let visible = match fog {
+                FogState::Visible => true,
+                FogState::Explored => e.kind.is_building() || e.kind.is_gaia_resource(),
+                FogState::Unexplored => false,
+            };
+            if visible {
+                let depth = pos.x
+                    + pos.y
+                    + if e.kind == UnitKind::Farm
+                        || e.is_carcass
+                        || e.is_skeleton_corpse
+                        || e.is_felled
+                    {
+                        -0.7
+                    } else {
+                        0.0
+                    };
+                draw_list.push((idx, pos, elev, fog, depth));
+            }
+        }
+        draw_list.sort_by(|a, b| a.4.total_cmp(&b.4));
+
+        // 3. Emit multi-layer entity sprites (building body + player banners + smoke)
+        let mut drawn_overlays: Vec<(usize, Vec2, f32, FogState)> =
+            Vec::with_capacity(draw_list.len());
+        let entity_snapshot: Vec<Entity> = draw_list
+            .iter()
+            .map(|(i, _, _, _, _)| self.world.entities[*i].clone())
+            .collect();
+
+        for (&(idx, pos, elev, fog, _), ent) in draw_list.iter().zip(entity_snapshot.iter()) {
+            let render_facing = lerp_angle(ent.prev_facing, ent.facing_angle, alpha);
+            let render_anim_time =
+                ent.prev_anim_time + (ent.anim_time - ent.prev_anim_time) * alpha;
+            let layers = self.resolve_entity_layers(ent, render_facing, render_anim_time);
+            if layers.is_empty() {
+                continue;
+            }
+            let scr = world_to_screen_elev(pos, elev, &self.camera, viewport);
+            let mut tint = if fog == FogState::Visible {
+                [1.0, 1.0, 1.0, 1.0]
+            } else {
+                [0.48, 0.48, 0.56, 1.0]
+            };
+            if ent.hit_flash > 0.05 {
+                tint[1] *= 1.0 - ent.hit_flash * 0.55;
+                tint[2] *= 1.0 - ent.hit_flash * 0.55;
+            }
+            if ent.is_skeleton_corpse {
+                if ent.death_timer > 13.0 {
+                    tint[3] *= ((16.0 - ent.death_timer) / 3.0).clamp(0.0, 1.0);
+                }
+            } else if ent.is_dying()
+                && !matches!(
+                    ent.kind,
+                    UnitKind::Gazelle | UnitKind::Elephant | UnitKind::Lion
+                )
+            {
+                tint[3] *= (1.0 - ent.death_timer / 1.5).clamp(0.15, 1.0);
+            }
+
+            for (reg, ox, oy) in layers {
+                let dst_x = (scr.x - viewport.min.x)
+                    + (ox as f32 - reg.hotspot_x as f32) * self.camera.zoom;
+                let dst_y = (scr.y - viewport.min.y)
+                    + (oy as f32 - reg.hotspot_y as f32) * self.camera.zoom;
+                let dst_w = reg.width as f32 * self.camera.zoom;
+                let dst_h = reg.height as f32 * self.camera.zoom;
+
+                push_sprite(
+                    &mut instances,
+                    &mut batches,
+                    reg,
+                    [dst_x, dst_y, dst_w, dst_h],
+                    tint,
+                );
+            }
+            drawn_overlays.push((idx, pos, elev, fog));
+        }
+
+        // 4. Emit projectile sprites with parabolic arc
+        for pr in &self.world.projectiles {
+            let pos = pr.prev_pos.lerp(pr.pos, alpha);
+            let fog = if self.reveal_map {
+                FogState::Visible
+            } else {
+                self.world
+                    .fog
+                    .state_at(PlayerId::PLAYER1, pos.x as i32, pos.y as i32)
+            };
+            if fog != FogState::Visible {
+                continue;
+            }
+            let elev = self.world.map.elevation_at_world(pos);
+            let scr = world_to_screen_elev(pos, elev, &self.camera, viewport);
+            let p = pr.progress.clamp(0.0, 1.0);
+            let arc_px = 4.0 * pr.arc_height * 36.0 * p * (1.0 - p) * self.camera.zoom;
+            let reg = if let Some(assets) = &self.assets {
+                let key = AtlasKey {
+                    slp_id: pr.slp_id,
+                    frame: 0,
+                    player_color: 0,
+                    flip_x: false,
+                };
+                self.atlas
+                    .get_or_load(key, Some(assets), Some(UnitKind::Slinger), None)
+                    .unwrap_or(self.atlas.solid_region)
+            } else {
+                self.atlas.solid_region
+            };
+            let (w, h) = if reg.width > 1 {
+                (
+                    reg.width as f32 * self.camera.zoom,
+                    reg.height as f32 * self.camera.zoom,
+                )
+            } else {
+                (6.0 * self.camera.zoom, 6.0 * self.camera.zoom)
+            };
+            push_sprite(
+                &mut instances,
+                &mut batches,
+                reg,
+                [
+                    (scr.x - viewport.min.x) - w * 0.5,
+                    (scr.y - viewport.min.y) - h * 0.5 - arc_px,
+                    w,
+                    h,
+                ],
+                [1.0, 0.95, 0.75, 1.0],
+            );
+        }
+
+        // 5. Submit wgpu instanced draw callback
+        let uploads = std::mem::take(&mut self.atlas.pending_uploads);
+        let cb = SpriteBatchCallback {
+            viewport_size: [viewport.width(), viewport.height()],
+            total_pages: self.atlas.page_count(),
+            instances,
+            batches,
+            uploads: Mutex::new(uploads),
+        };
+        let painter = ui.painter_at(viewport);
+        painter.add(egui_wgpu::Callback::new_paint_callback(viewport, cb));
+
+        // 6. Overlay isometric ground selection squares, gather highlights, health bars & click ripples
+        let active_gather_targets: HashSet<EntityId> = self
+            .selection
+            .iter()
+            .filter_map(|&sid| self.world.entity(sid))
+            .filter(|e| e.owner == PlayerId::PLAYER1 && !e.is_dying())
+            .filter_map(|e| match e.state {
+                EntityState::Gather { target, .. } => Some(target),
+                EntityState::ReturnResource {
+                    return_to: Some(target),
+                    ..
+                } => Some(target),
+                _ => None,
+            })
+            .collect();
+
+        for &(idx, pos, elev, fog) in &drawn_overlays {
+            if fog != FogState::Visible {
+                continue;
+            }
+            let e = &self.world.entities[idx];
+            if e.is_dying() || e.is_skeleton_corpse {
+                continue;
+            }
+            let selected = self.selection.contains(&e.id);
+            let scr = world_to_screen_elev(pos, elev, &self.camera, viewport);
+
+            if selected {
+                if e.kind.is_building() {
+                    draw_building_square(
+                        &painter,
+                        &self.world.map,
+                        e.building_tile,
+                        e.kind.footprint(),
+                        &self.camera,
+                        viewport,
+                        Stroke::new(1.8_f32, Color32::WHITE),
+                    );
+                } else {
+                    let ring_col = if e.owner == PlayerId::PLAYER1 {
+                        Color32::from_rgb(100, 245, 110)
+                    } else if self.world.is_hostile(PlayerId::PLAYER1, e.owner) {
+                        Color32::from_rgb(245, 90, 80)
+                    } else {
+                        Color32::from_rgb(240, 215, 95)
+                    };
+                    draw_iso_square(
+                        &painter,
+                        &self.world.map,
+                        pos,
+                        entity_square_half(e.kind),
+                        &self.camera,
+                        viewport,
+                        Stroke::new(1.6_f32, ring_col),
+                    );
+                }
+            } else if active_gather_targets.contains(&e.id) {
+                let gather_stroke = Stroke::new(1.8_f32, Color32::from_rgb(245, 235, 165));
+                if e.kind.is_building() {
+                    draw_building_square(
+                        &painter,
+                        &self.world.map,
+                        e.building_tile,
+                        e.kind.footprint(),
+                        &self.camera,
+                        viewport,
+                        gather_stroke,
+                    );
+                } else {
+                    draw_iso_square(
+                        &painter,
+                        &self.world.map,
+                        pos,
+                        entity_square_half(e.kind),
+                        &self.camera,
+                        viewport,
+                        gather_stroke,
+                    );
+                }
+            }
+
+            if let Some(flash) = self.target_flashes.iter().find(|f| f.entity_id == e.id)
+                && ((flash.ttl / 0.10) as i32) % 2 == 0
+            {
+                let flash_stroke = Stroke::new(2.0_f32, flash.color);
+                if e.kind.is_building() {
+                    draw_building_square(
+                        &painter,
+                        &self.world.map,
+                        e.building_tile,
+                        e.kind.footprint(),
+                        &self.camera,
+                        viewport,
+                        flash_stroke,
+                    );
+                } else {
+                    draw_iso_square(
+                        &painter,
+                        &self.world.map,
+                        pos,
+                        entity_square_half(e.kind),
+                        &self.camera,
+                        viewport,
+                        flash_stroke,
+                    );
+                }
+            }
+
+            let show_hp = !e.kind.is_gaia_resource()
+                && !e.is_carcass
+                && !e.is_skeleton_corpse
+                && (selected || e.hp < e.max_hp || !e.is_completed());
+            if show_hp && e.max_hp > 0.0 {
+                let bw = if e.kind.is_building() { 48.0 } else { 26.0 }
+                    * self.camera.zoom.clamp(0.7, 1.5);
+                let bh = 4.0;
+                let y_off = if e.kind.is_building() { 44.0 } else { 28.0 } * self.camera.zoom;
+                let bar_rect =
+                    Rect::from_center_size(Pos2::new(scr.x, scr.y - y_off), EguiVec2::new(bw, bh));
+                painter.rect_filled(bar_rect, 1.0, Color32::from_rgba_unmultiplied(15, 15, 15, 200));
+                let frac = (e.hp / e.max_hp).clamp(0.0, 1.0);
+                let fill_rect = Rect::from_min_size(bar_rect.min, EguiVec2::new(bw * frac, bh));
+                let col = if frac > 0.55 {
+                    Color32::from_rgb(65, 215, 75)
+                } else if frac > 0.25 {
+                    Color32::from_rgb(235, 195, 50)
+                } else {
+                    Color32::from_rgb(225, 55, 50)
+                };
+                painter.rect_filled(fill_rect, 1.0, col);
+            }
+        }
+
+        // Build placement ghost (snaps to elevated tiles & warns red on slopes/obstacles)
+        if let Some(bkind) = self.build_mode
+            && let Some(pointer) = ui.ctx().pointer_hover_pos()
+            && viewport.contains(pointer)
+        {
+            let wp = screen_to_world_elev(pointer, &self.camera, viewport, &self.world.map);
+            let fp = bkind.footprint();
+            let tile = (
+                (wp.x - fp.0 as f32 * 0.5).round() as i32,
+                (wp.y - fp.1 as f32 * 0.5).round() as i32,
+            );
+            let valid = self.world.map.can_place_building(tile, fp);
+            let fill = if valid {
+                Color32::from_rgba_unmultiplied(70, 230, 100, 85)
+            } else {
+                Color32::from_rgba_unmultiplied(235, 65, 65, 95)
+            };
+            let stroke = if valid {
+                Color32::from_rgb(100, 255, 120)
+            } else {
+                Color32::from_rgb(255, 90, 90)
+            };
+            for dy in 0..fp.1 {
+                for dx in 0..fp.0 {
+                    let tx = tile.0 + dx;
+                    let ty = tile.1 + dy;
+                    let hn = self.world.map.vertex_height(tx, ty) as f32;
+                    let he = self.world.map.vertex_height(tx + 1, ty) as f32;
+                    let hs = self.world.map.vertex_height(tx + 1, ty + 1) as f32;
+                    let hw = self.world.map.vertex_height(tx, ty + 1) as f32;
+                    let tl = Vec2::new(tx as f32, ty as f32);
+                    let pts = vec![
+                        world_to_screen_elev(tl, hn, &self.camera, viewport),
+                        world_to_screen_elev(
+                            tl + Vec2::new(1.0, 0.0),
+                            he,
+                            &self.camera,
+                            viewport,
+                        ),
+                        world_to_screen_elev(
+                            tl + Vec2::new(1.0, 1.0),
+                            hs,
+                            &self.camera,
+                            viewport,
+                        ),
+                        world_to_screen_elev(
+                            tl + Vec2::new(0.0, 1.0),
+                            hw,
+                            &self.camera,
+                            viewport,
+                        ),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        pts,
+                        fill,
+                        Stroke::new(1.2_f32, stroke),
+                    ));
+                }
+            }
+        }
+
+        if let (Some(start), Some(cur)) = (self.drag_start, ui.ctx().pointer_hover_pos()) {
+            let rect = Rect::from_two_pos(start, cur);
+            if rect.width() > 4.0 || rect.height() > 4.0 {
+                painter.rect(
+                    rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(80, 220, 110, 35),
+                    Stroke::new(1.5_f32, Color32::from_rgb(110, 245, 130)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+
+        for r in &self.ripples {
+            let progress = 1.0 - (r.ttl / 0.45).clamp(0.0, 1.0);
+            let half = 0.18 + progress * 0.42;
+            let alpha_u8 = ((1.0 - progress) * 220.0) as u8;
+            let c = Color32::from_rgba_unmultiplied(r.color.r(), r.color.g(), r.color.b(), alpha_u8);
+            draw_iso_square(
+                &painter,
+                &self.world.map,
+                r.world_pos,
+                half,
+                &self.camera,
+                viewport,
+                Stroke::new(1.8_f32, c),
+            );
+        }
+    }
+
+    fn update_and_draw_minimap(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, viewport: Rect) {
+        const MM_W: usize = 256;
+        const MM_H: usize = 128;
+        let map_w = self.world.map.width;
+        let map_h = self.world.map.height;
+        self.minimap_dirty_counter = self.minimap_dirty_counter.wrapping_add(1);
+        if self.minimap_tex.is_none() || self.minimap_dirty_counter % 4 == 0 {
+            let mut pixels = vec![Color32::TRANSPARENT; MM_W * MM_H];
+            for py in 0..MM_H {
+                let v = (py as f32 + 0.5) / MM_H as f32;
+                for px in 0..MM_W {
+                    let u = (px as f32 + 0.5) / MM_W as f32;
+                    let nx = v + u - 0.5;
+                    let ny = v - u + 0.5;
+                    if nx < 0.0 || nx >= 1.0 || ny < 0.0 || ny >= 1.0 {
+                        continue;
+                    }
+                    let tx = ((nx * map_w as f32) as usize).min(map_w - 1);
+                    let ty = ((ny * map_h as f32) as usize).min(map_h - 1);
+                    let idx = ty * map_w + tx;
+                    let fog = if self.reveal_map {
+                        FogState::Visible
+                    } else {
+                        self.world.fog.state_at(PlayerId::PLAYER1, tx as i32, ty as i32)
+                    };
+                    if fog == FogState::Unexplored {
+                        pixels[py * MM_W + px] = Color32::from_rgb(10, 10, 12);
+                        continue;
+                    }
+                    let mut rgb = self.world.map.terrain[idx].minimap_rgb();
+                    let elev = self.world.map.vertex_height(tx as i32, ty as i32) as i16 * 10;
+                    rgb = [
+                        (rgb[0] as i16 + elev).clamp(0, 255) as u8,
+                        (rgb[1] as i16 + elev).clamp(0, 255) as u8,
+                        (rgb[2] as i16 + elev).clamp(0, 255) as u8,
+                    ];
+                    if fog == FogState::Explored {
+                        rgb = [rgb[0] / 2, rgb[1] / 2, rgb[2] / 2];
+                    }
+                    pixels[py * MM_W + px] = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                }
+            }
+
+            for e in &self.world.entities {
+                if e.is_dying() || e.is_skeleton_corpse {
+                    continue;
+                }
+                let tx = (e.pos.x as usize).min(map_w - 1);
+                let ty = (e.pos.y as usize).min(map_h - 1);
+                let fog = if self.reveal_map || e.owner == PlayerId::PLAYER1 {
+                    FogState::Visible
+                } else {
+                    self.world.fog.state_at(PlayerId::PLAYER1, tx as i32, ty as i32)
+                };
+                let vis = fog == FogState::Visible
+                    || (fog == FogState::Explored
+                        && (e.kind.is_building() || e.kind.is_gaia_resource()));
+                if !vis {
+                    continue;
+                }
+                let col = if !e.owner.is_gaia() {
+                    let rgb = PLAYER_COLORS_RGB
+                        [(self.world.player(e.owner).color_idx as usize) % PLAYER_COLORS_RGB.len()];
+                    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                } else {
+                    match e.kind {
+                        UnitKind::Tree => Color32::from_rgb(28, 86, 28),
+                        UnitKind::GoldMine => Color32::from_rgb(245, 200, 45),
+                        UnitKind::StoneMine => Color32::from_rgb(175, 175, 185),
+                        UnitKind::BerryBush => Color32::from_rgb(210, 60, 105),
+                        UnitKind::Lion => Color32::from_rgb(220, 110, 40),
+                        _ => Color32::from_rgb(200, 155, 95),
+                    }
+                };
+                let nx = (e.pos.x / map_w as f32).clamp(0.0, 0.999);
+                let ny = (e.pos.y / map_h as f32).clamp(0.0, 0.999);
+                let u = 0.5 + (nx - ny) * 0.5;
+                let v = (nx + ny) * 0.5;
+                let cx = (u * MM_W as f32).round() as i32;
+                let cy = (v * MM_H as f32).round() as i32;
+                let span = if e.kind.is_building() || !e.owner.is_gaia() { 1 } else { 0 };
+                for dy in -span..=span {
+                    for dx in -span..=span {
+                        let px = cx + dx;
+                        let py = cy + dy;
+                        if px < 0 || px >= MM_W as i32 || py < 0 || py >= MM_H as i32 {
+                            continue;
+                        }
+                        let iu = (px as f32 + 0.5) / MM_W as f32;
+                        let iv = (py as f32 + 0.5) / MM_H as f32;
+                        let inx = iv + iu - 0.5;
+                        let iny = iv - iu + 0.5;
+                        if inx >= 0.0 && inx < 1.0 && iny >= 0.0 && iny < 1.0 {
+                            pixels[py as usize * MM_W + px as usize] = col;
+                        }
+                    }
+                }
+            }
+
+            let image = egui::ColorImage {
+                size: [MM_W, MM_H],
+                pixels,
+            };
+            match &mut self.minimap_tex {
+                Some(tex) => tex.set(image, egui::TextureOptions::NEAREST),
+                None => {
+                    self.minimap_tex = Some(ctx.load_texture(
+                        "aoe_minimap",
+                        image,
+                        egui::TextureOptions::NEAREST,
+                    ));
+                }
+            }
+        }
+
+        let size = EguiVec2::new(260.0, 130.0);
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        self.minimap_rect = rect;
+        self.minimap_hovered = resp.hovered();
+        if let Some(tex) = &self.minimap_tex {
+            ui.painter().image(
+                tex.id(),
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        let top = Pos2::new(rect.center().x, rect.min.y);
+        let right = Pos2::new(rect.max.x, rect.center().y);
+        let bottom = Pos2::new(rect.center().x, rect.max.y);
+        let left = Pos2::new(rect.min.x, rect.center().y);
+        let border_stroke = Stroke::new(1.5_f32, Color32::from_rgb(175, 145, 92));
+        ui.painter().line_segment([top, right], border_stroke);
+        ui.painter().line_segment([right, bottom], border_stroke);
+        ui.painter().line_segment([bottom, left], border_stroke);
+        ui.painter().line_segment([left, top], border_stroke);
+
+        let half_iso_w = viewport.width() * 0.5 / self.camera.zoom;
+        let half_iso_h = viewport.height() * 0.5 / self.camera.zoom;
+        let span_x = 32.0 * (map_w + map_h) as f32;
+        let span_y = 16.0 * (map_w + map_h) as f32;
+        let u0 = (0.5 + (self.camera.pos.x - half_iso_w) / span_x).clamp(0.0, 1.0);
+        let u1 = (0.5 + (self.camera.pos.x + half_iso_w) / span_x).clamp(0.0, 1.0);
+        let v0 = ((self.camera.pos.y - half_iso_h) / span_y).clamp(0.0, 1.0);
+        let v1 = ((self.camera.pos.y + half_iso_h) / span_y).clamp(0.0, 1.0);
+        let cam_rect = Rect::from_min_max(
+            Pos2::new(rect.min.x + u0 * rect.width(), rect.min.y + v0 * rect.height()),
+            Pos2::new(rect.min.x + u1 * rect.width(), rect.min.y + v1 * rect.height()),
+        );
+        ui.painter().rect_stroke(
+            cam_rect,
+            0.0,
+            Stroke::new(1.2_f32, Color32::WHITE),
+            egui::StrokeKind::Inside,
+        );
+
+        self.minimap_dragging = resp.dragged();
+        if (resp.clicked() || resp.dragged())
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let u = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+            let v = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+            let nx = (v + u - 0.5).clamp(0.0, 1.0);
+            let ny = (v - u + 0.5).clamp(0.0, 1.0);
+            let wpos = Vec2::new(nx * map_w as f32, ny * map_h as f32);
+            let elev = self.world.map.elevation_at_world(wpos);
+            self.camera.center_on_world(wpos, elev);
+            self.clamp_camera();
+        }
+    }
+
+    fn draw_lobby(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(18.0);
+                ui.heading("AGE OF EMPIRES I: THE RISE OF ROME (Rust Engine)");
+                ui.label(if self.assets.is_some() {
+                    "Assets: Loaded authentic ~/AOE1 (data + data2)"
+                } else {
+                    "Assets: Procedural fallback mode"
+                });
+                ui.add_space(14.0);
+            });
+
+            let mut start_clicked = false;
+            ui.columns(2, |cols| {
+                // Left column: Map & Match Settings
+                cols[0].group(|ui| {
+                    ui.set_min_height(380.0);
+                    ui.heading("Match & Map Settings");
+                    ui.separator();
+
+                    egui::Grid::new("lobby_map_grid")
+                        .num_columns(2)
+                        .spacing([14.0, 10.0])
+                        .show(ui, |ui| {
+                            ui.label("Map Type:");
+                            egui::ComboBox::from_id_salt("map_type_combo")
+                                .selected_text(self.lobby_config.map_type.name())
+                                .show_ui(ui, |ui| {
+                                    for mt in MapType::ALL {
+                                        ui.selectable_value(
+                                            &mut self.lobby_config.map_type,
+                                            mt,
+                                            mt.name(),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Map Size:");
+                            egui::ComboBox::from_id_salt("map_size_combo")
+                                .selected_text(self.lobby_config.map_size.name())
+                                .show_ui(ui, |ui| {
+                                    for ms in MapSize::ALL {
+                                        ui.selectable_value(
+                                            &mut self.lobby_config.map_size,
+                                            ms,
+                                            ms.name(),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Population Limit:");
+                            ui.horizontal(|ui| {
+                                for pop in [50u16, 75, 100, 200] {
+                                    ui.selectable_value(
+                                        &mut self.lobby_config.pop_limit,
+                                        pop,
+                                        pop.to_string(),
+                                    );
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("Game Speed:");
+                            ui.horizontal(|ui| {
+                                for (lbl, spd) in [("1.0x", 1.0f32), ("1.5x", 1.5), ("2.0x", 2.0)] {
+                                    if ui
+                                        .selectable_label(
+                                            (self.lobby_config.game_speed - spd).abs() < 0.05,
+                                            lbl,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.lobby_config.game_speed = spd;
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("Reveal Map:");
+                            ui.horizontal(|ui| {
+                                for rm in RevealMode::ALL {
+                                    ui.selectable_value(
+                                        &mut self.lobby_config.reveal_mode,
+                                        rm,
+                                        rm.name(),
+                                    );
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("Map Seed:");
+                            ui.horizontal(|ui| {
+                                ui.add(egui::DragValue::new(&mut self.lobby_config.seed).speed(1));
+                                if ui.button("Randomize").clicked() {
+                                    self.lobby_config.seed =
+                                        self.lobby_config.seed.wrapping_mul(6364136223846793005).wrapping_add(1)
+                                            & 0xFFFF_FFFF;
+                                }
+                            });
+                            ui.end_row();
+                        });
+
+                    ui.add_space(12.0);
+                    ui.strong("Optional Tournament Rules (Off by default):");
+                    ui.checkbox(
+                        &mut self.lobby_config.no_walls_or_towers,
+                        "Disable Watch Towers / Walls",
+                    );
+                    ui.checkbox(
+                        &mut self.lobby_config.bronze_age_combat_only,
+                        "D3KT: No PvP attacks before Bronze Age",
+                    );
+                });
+
+                // Right column: Players & Civilizations
+                cols[1].group(|ui| {
+                    ui.set_min_height(380.0);
+                    ui.horizontal(|ui| {
+                        ui.heading("Players & Civilizations");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut count = self.lobby_config.players.len();
+                            if ui.button("+").clicked() && count < 8 {
+                                count += 1;
+                                self.lobby_config.with_player_count(count);
+                            }
+                            ui.strong(format!("{count} Players"));
+                            if ui.button("-").clicked() && count > 1 {
+                                count -= 1;
+                                self.lobby_config.with_player_count(count);
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
+                        for (idx, slot) in self.lobby_config.players.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                let role_lbl = if slot.is_human {
+                                    format!("P{} (You)", idx + 1)
+                                } else {
+                                    format!("P{} (Bot)", idx + 1)
+                                };
+                                ui.strong(role_lbl);
+
+                                egui::ComboBox::from_id_salt(format!("civ_combo_{idx}"))
+                                    .width(120.0)
+                                    .selected_text(slot.civ.label())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut slot.civ, CivChoice::Random, "Random");
+                                        for c in CivId::ALL {
+                                            ui.selectable_value(
+                                                &mut slot.civ,
+                                                CivChoice::Fixed(c),
+                                                c.name(),
+                                            );
+                                        }
+                                    });
+
+                                let cidx = (slot.color_idx as usize) % PLAYER_COLORS_RGB.len();
+                                let col_rgb = PLAYER_COLORS_RGB[cidx];
+                                let c32 = Color32::from_rgb(col_rgb[0], col_rgb[1], col_rgb[2]);
+                                if ui
+                                    .add(
+                                        egui::Button::new(PLAYER_COLOR_NAMES[cidx])
+                                            .fill(Color32::from_rgba_unmultiplied(
+                                                col_rgb[0], col_rgb[1], col_rgb[2], 65,
+                                            ))
+                                            .stroke(Stroke::new(1.0_f32, c32)),
+                                    )
+                                    .clicked()
+                                {
+                                    slot.color_idx = (slot.color_idx + 1) % 8;
+                                }
+
+                                egui::ComboBox::from_id_salt(format!("team_combo_{idx}"))
+                                    .width(68.0)
+                                    .selected_text(format!("Team {}", slot.team))
+                                    .show_ui(ui, |ui| {
+                                        for t in 1u8..=4 {
+                                            ui.selectable_value(
+                                                &mut slot.team,
+                                                t,
+                                                format!("Team {t}"),
+                                            );
+                                        }
+                                    });
+                            });
+                            if let CivChoice::Fixed(c) = slot.civ {
+                                ui.small(format!("    {}", c.short_bonus()));
+                            }
+                            ui.add_space(4.0);
+                        }
+                    });
+                });
+            });
+
+            ui.add_space(18.0);
+            ui.vertical_centered(|ui| {
+                let start_btn = egui::Button::new(
+                    egui::RichText::new("  START MATCH  ")
+                        .size(20.0)
+                        .strong(),
+                )
+                .fill(Color32::from_rgb(48, 115, 58));
+                if ui.add(start_btn).clicked() {
+                    start_clicked = true;
+                }
+                ui.add_space(8.0);
+                ui.small("Tip: Set Players = 1 for solo sandbox testing, or 2+ to skirmish against AI.");
+            });
+
+            if start_clicked {
+                let cfg = self.lobby_config.clone();
+                self.start_match_from_config(cfg);
+            }
+        });
+    }
+
+    fn draw_top_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("aoe_top_bar")
+            .exact_height(34.0)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let p1 = self.world.player(PlayerId::PLAYER1).clone();
+                    ui.strong(p1.civ.name());
+                    ui.separator();
+                    ui.colored_label(
+                        Color32::from_rgb(195, 130, 65),
+                        format!("Wood: {}", p1.resources.wood as i32),
+                    );
+                    ui.separator();
+                    ui.colored_label(
+                        Color32::from_rgb(235, 95, 85),
+                        format!("Food: {}", p1.resources.food as i32),
+                    );
+                    ui.separator();
+                    ui.colored_label(
+                        Color32::from_rgb(245, 205, 65),
+                        format!("Gold: {}", p1.resources.gold as i32),
+                    );
+                    ui.separator();
+                    ui.colored_label(
+                        Color32::from_rgb(185, 190, 200),
+                        format!("Stone: {}", p1.resources.stone as i32),
+                    );
+                    ui.separator();
+                    ui.label(format!("Pop: {}/{}", p1.pop, p1.pop_cap));
+                    ui.separator();
+
+                    let age_text = if let Some(next_age) = p1.researching_age {
+                        format!("{} -> {}", p1.age.display_name(), next_age.display_name())
+                    } else {
+                        p1.age.display_name().to_string()
+                    };
+                    ui.colored_label(Color32::from_rgb(235, 210, 145), age_text);
+
+                    ui.separator();
+                    let secs = self.world.clock.world_time_ms / 1000;
+                    ui.label(format!("{:02}:{:02}", secs / 60, secs % 60));
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(format!(
+                            "{:.0} FPS | {:.0} TPS",
+                            self.fps_ema, self.tps_display
+                        ));
+                        ui.separator();
+                        if ui.button("Setup / Lobby").clicked() {
+                            self.screen = AppScreen::Lobby;
+                        }
+                        if ui.button("Restart").clicked() {
+                            let mut cfg = self.world.config.clone();
+                            cfg.seed = cfg.seed.wrapping_add(1);
+                            self.lobby_config.seed = cfg.seed;
+                            self.start_match_from_config(cfg);
+                        }
+                        ui.toggle_value(&mut self.reveal_map, "Reveal");
+                        ui.separator();
+                        for (label, spd) in [("4x", 4.0f32), ("2x", 2.0), ("1.5x", 1.5), ("1x", 1.0)] {
+                            if ui
+                                .selectable_label(
+                                    !self.paused && (self.game_speed - spd).abs() < 0.05,
+                                    label,
+                                )
+                                .clicked()
+                            {
+                                self.paused = false;
+                                self.game_speed = spd;
+                            }
+                        }
+                        if ui.selectable_label(self.paused, "Pause").clicked() {
+                            self.paused = !self.paused;
+                        }
+                    });
+                });
+            });
+    }
+
+    fn draw_bottom_bar(&mut self, ctx: &egui::Context, viewport: Rect) {
+        egui::TopBottomPanel::bottom("aoe_bottom_hud")
+            .exact_height(172.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_min_width(240.0);
+                        ui.set_max_width(240.0);
+                        ui.heading("Selection");
+                        ui.separator();
+                        if self.selection.is_empty() {
+                            ui.label("Left-click or drag to select.");
+                            ui.label("Right-click: move / gather / attack.");
+                            ui.label("Edge / Arrows / Mid-drag: Pan | F11: Fullscreen");
+                            ui.label("Scroll: Zoom | H: TC | .: Idle Vil");
+                        } else if self.selection.len() == 1 {
+                            if let Some(e) = self.world.entity(self.selection[0]).cloned() {
+                                let owner_lbl = if e.owner.is_gaia() {
+                                    "Gaia".to_string()
+                                } else {
+                                    let p = self.world.player(e.owner);
+                                    if e.owner == PlayerId::PLAYER1 {
+                                        format!("You ({})", p.civ.name())
+                                    } else {
+                                        format!("P{} ({})", e.owner.0, p.civ.name())
+                                    }
+                                };
+                                ui.strong(format!("{} [{}]", e.kind.display_name(), owner_lbl));
+                                if e.max_hp > 0.0 {
+                                    ui.label(format!("HP: {:.0} / {:.0}", e.hp, e.max_hp));
+                                }
+                                if e.resource_left > 0.0 {
+                                    ui.label(format!("Remaining: {:.0}", e.resource_left));
+                                }
+                                if let Some(rt) = e.carry_type {
+                                    ui.label(format!(
+                                        "Carrying {}: {:.1}/10",
+                                        rt.name(),
+                                        e.carry_amount
+                                    ));
+                                }
+                                if !e.is_completed() {
+                                    ui.label(format!(
+                                        "Constructing: {:.0}%",
+                                        e.build_progress * 100.0
+                                    ));
+                                }
+                                if let Some(front) = e.train_queue.front() {
+                                    let pct = ((1.0 - front.remaining_sec / front.total_sec.max(0.1))
+                                        * 100.0)
+                                        .clamp(0.0, 100.0);
+                                    let lbl = match front.kind {
+                                        TrainJobKind::Unit(k) => k.display_name().to_string(),
+                                        TrainJobKind::AdvanceAge(a) => a.display_name().to_string(),
+                                    };
+                                    ui.label(format!(
+                                        "Training: {} ({:.0}%) [Q: {}]",
+                                        lbl,
+                                        pct,
+                                        e.train_queue.len()
+                                    ));
+                                }
+                            }
+                        } else {
+                            let mut counts: HashMap<UnitKind, usize> = HashMap::new();
+                            for &id in &self.selection {
+                                if let Some(e) = self.world.entity(id) {
+                                    *counts.entry(e.kind).or_default() += 1;
+                                }
+                            }
+                            ui.strong(format!("{} units selected", self.selection.len()));
+                            for (k, c) in counts {
+                                ui.label(format!("  {c}x {}", k.display_name()));
+                            }
+                        }
+                    });
+
+                    ui.separator();
+
+                    ui.vertical(|ui| {
+                        let avail_w = (ui.available_width() - 280.0).max(240.0);
+                        ui.set_min_width(avail_w);
+                        ui.set_max_width(avail_w);
+
+                        if let Some((msg, _)) = &self.status_notice {
+                            ui.colored_label(Color32::from_rgb(255, 195, 85), msg);
+                        } else if let Some(bk) = self.build_mode {
+                            ui.colored_label(
+                                Color32::from_rgb(115, 240, 130),
+                                format!(
+                                    "Placing {} — Left-click flat ground (Shift for multi, Esc cancel)",
+                                    bk.display_name()
+                                ),
+                            );
+                        } else if self.attack_move_mode {
+                            ui.colored_label(
+                                Color32::from_rgb(245, 105, 95),
+                                "Attack-Move — Left-click target destination (Esc to cancel)",
+                            );
+                        } else {
+                            ui.strong("Commands");
+                        }
+                        ui.separator();
+
+                        let has_villagers = !self.selected_own_villagers().is_empty();
+                        let selected_bld = self.selected_own_building().cloned();
+                        let has_mobile = !self.selected_own_mobile().is_empty();
+                        let p1 = self.world.player(PlayerId::PLAYER1).clone();
+
+                        if has_villagers {
+                            egui::Grid::new("build_grid").spacing([6.0, 6.0]).show(ui, |ui| {
+                                for (i, &bkind) in UnitKind::buildable_list().iter().enumerate() {
+                                    let c = self.world.stats.effective_cost(p1.civ, bkind);
+                                    let hk = build_hotkey_label(bkind);
+                                    let check = self.world.can_build(PlayerId::PLAYER1, bkind);
+                                    let locked_age = p1.age < bkind.required_age();
+                                    let label = if locked_age {
+                                        format!(
+                                            "{} [{}]\n({})",
+                                            bkind.display_name(),
+                                            hk,
+                                            bkind.required_age().display_name()
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} [{}]\n{}",
+                                            bkind.display_name(),
+                                            hk,
+                                            format_cost(c)
+                                        )
+                                    };
+                                    let active = self.build_mode == Some(bkind);
+                                    let enabled = !locked_age && check.err() != Some("Requires Market") && check.err() != Some("Towers disabled by match rules");
+                                    let btn = ui.add_enabled(
+                                        enabled,
+                                        egui::Button::new(label).selected(active),
+                                    );
+                                    if let Err(reason) = check {
+                                        if btn.hovered() {
+                                            btn.clone().on_disabled_hover_text(reason);
+                                        }
+                                    }
+                                    if btn.clicked() {
+                                        self.try_enter_build_mode(bkind);
+                                    }
+                                    if (i + 1) % 5 == 0 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                        } else if let Some(bld) = selected_bld {
+                            if bld.is_completed() {
+                                ui.horizontal_wrapped(|ui| {
+                                    for &ukind in UnitKind::trainable_at(bld.kind) {
+                                        let c = self.world.stats.effective_cost(p1.civ, ukind);
+                                        let locked = p1.age < ukind.required_age();
+                                        let hk = if ukind == UnitKind::Villager { " [C]" } else { "" };
+                                        let label = if locked {
+                                            format!(
+                                                "{}{}\n({})",
+                                                ukind.display_name(),
+                                                hk,
+                                                ukind.required_age().display_name()
+                                            )
+                                        } else {
+                                            format!(
+                                                "{}{}\n{}",
+                                                ukind.display_name(),
+                                                hk,
+                                                format_cost(c)
+                                            )
+                                        };
+                                        if ui
+                                            .add_enabled(!locked, egui::Button::new(label))
+                                            .clicked()
+                                        {
+                                            self.try_queue_train(bld.id, ukind);
+                                        }
+                                    }
+                                    if bld.kind == UnitKind::TownCenter
+                                        && let Some(next_age) = p1.age.next()
+                                    {
+                                        let can = self.world.can_advance_age(PlayerId::PLAYER1);
+                                        let lbl = format!(
+                                            "Advance: {} [U]\n{}F",
+                                            next_age.display_name(),
+                                            p1.age.advance_food_cost() as i32
+                                        );
+                                        let btn = ui.add_enabled(can.is_ok(), egui::Button::new(lbl));
+                                        if let Err(reason) = can {
+                                            btn.on_disabled_hover_text(reason);
+                                        } else if btn.clicked() {
+                                            self.try_advance_age(bld.id);
+                                        }
+                                    }
+                                });
+                            } else {
+                                ui.label("Building is under construction...");
+                            }
+                        } else if has_mobile {
+                            ui.horizontal(|ui| {
+                                if ui.button("Attack Move [A]").clicked() {
+                                    self.attack_move_mode = true;
+                                }
+                                if ui.button("Stop [S]").clicked() {
+                                    let units = self.selected_own_mobile();
+                                    self.pending_commands
+                                        .push((PlayerId::PLAYER1, Command::Stop { units }));
+                                }
+                            });
+                        }
+                    });
+
+                    ui.separator();
+
+                    ui.vertical(|ui| {
+                        self.update_and_draw_minimap(ui, ctx, viewport);
+                    });
+                });
+            });
+    }
+    fn step_simulation(&mut self, raw_dt: f32) {
+        if !self.paused && self.world.winner.is_none() {
+            self.sim_accumulator += raw_dt * self.game_speed;
+            let tick_dt = self.world.step_seconds();
+            let mut steps = 0;
+            while self.sim_accumulator >= tick_dt && steps < 8 {
+                let mut cmds = std::mem::take(&mut self.pending_commands);
+                for ai in &mut self.ais {
+                    cmds.extend(ai.decide(&self.world));
+                }
+                self.world.step(&cmds);
+                self.sim_accumulator -= tick_dt;
+                self.tps_counter += 1;
+                steps += 1;
+            }
+            if steps == 8 && self.sim_accumulator > tick_dt * 2.0 {
+                self.sim_accumulator = 0.0;
+            }
+            if self.world.tick % 300 == 0 {
+                self.visual_octants
+                    .retain(|id, _| self.world.entity(*id).is_some());
+            }
+        }
+
+        self.tps_timer += raw_dt;
+        if self.tps_timer >= 0.5 {
+            self.tps_display = self.tps_counter as f32 / self.tps_timer;
+            self.tps_counter = 0;
+            self.tps_timer = 0.0;
+        }
+    }
+}
+
+impl eframe::App for AoeApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        let raw_dt = (now - self.last_frame_instant).as_secs_f32().clamp(0.0001, 0.1);
+        self.last_frame_instant = now;
+        self.fps_ema = self.fps_ema * 0.92 + (1.0 / raw_dt) * 0.08;
+
+        if self.screen == AppScreen::Lobby {
+            self.draw_lobby(ctx);
+            ctx.request_repaint();
+            return;
+        }
+
+        if let Some((_, ttl)) = &mut self.status_notice {
+            *ttl -= raw_dt;
+            if *ttl <= 0.0 {
+                self.status_notice = None;
+            }
+        }
+        for r in &mut self.ripples {
+            r.ttl -= raw_dt;
+        }
+        self.ripples.retain(|r| r.ttl > 0.0);
+        for f in &mut self.target_flashes {
+            f.ttl -= raw_dt;
+        }
+        self.target_flashes.retain(|f| f.ttl > 0.0);
+
+        self.handle_keyboard(ctx, raw_dt);
+
+        self.draw_top_bar(ctx);
+
+        let avail = ctx.available_rect();
+        let est_viewport = Rect::from_min_max(
+            avail.min,
+            Pos2::new(avail.max.x, (avail.max.y - 172.0).max(avail.min.y + 100.0)),
+        );
+        self.draw_bottom_bar(ctx, est_viewport);
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(Color32::from_rgb(10, 10, 12)))
+            .show(ctx, |ui| {
+                let viewport = ui.available_rect_before_wrap();
+                self.handle_edge_scroll(ctx, viewport, raw_dt);
+                let resp = ui.allocate_rect(viewport, Sense::click_and_drag());
+                self.handle_viewport_input(ctx, &resp, viewport);
+                self.step_simulation(raw_dt);
+                self.prune_selection();
+                let alpha = (self.sim_accumulator / self.world.step_seconds()).clamp(0.0, 1.0);
+                self.render_world(ui, viewport, alpha);
+            });
+
+        if let Some(winner) = self.world.winner {
+            egui::Window::new("Match Finished")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    let msg = if self.world.player(winner).team == self.world.player(PlayerId::PLAYER1).team {
+                        "VICTORY! Your team defeated the enemy."
+                    } else {
+                        "DEFEAT! Your civilization has fallen."
+                    };
+                    ui.heading(msg);
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Play Again").clicked() {
+                            let mut cfg = self.world.config.clone();
+                            cfg.seed = cfg.seed.wrapping_add(1);
+                            self.start_match_from_config(cfg);
+                        }
+                        if ui.button("Back to Setup").clicked() {
+                            self.screen = AppScreen::Lobby;
+                        }
+                    });
+                });
+        }
+
+        ctx.request_repaint();
+    }
+}
+
+fn create_ais(world: &World) -> Vec<ScriptedAi> {
+    world
+        .players
+        .iter()
+        .skip(1)
+        .filter(|p| !p.is_human)
+        .map(|p| ScriptedAi::new(p.id))
+        .collect()
+}
+
+fn entity_square_half(kind: UnitKind) -> f32 {
+    match kind {
+        UnitKind::Tree
+        | UnitKind::BerryBush
+        | UnitKind::GoldMine
+        | UnitKind::StoneMine
+        | UnitKind::Elephant => 0.48,
+        UnitKind::Gazelle
+        | UnitKind::Lion
+        | UnitKind::Scout
+        | UnitKind::Chariot
+        | UnitKind::Cavalry
+        | UnitKind::ChariotArcher => 0.36,
+        _ => 0.30,
+    }
+}
+
+fn draw_iso_square(
+    painter: &egui::Painter,
+    map: &TileMap,
+    center: Vec2,
+    half_tiles: f32,
+    camera: &Camera,
+    viewport: Rect,
+    stroke: Stroke,
+) {
+    let corners = [
+        center + Vec2::new(-half_tiles, -half_tiles),
+        center + Vec2::new(half_tiles, -half_tiles),
+        center + Vec2::new(half_tiles, half_tiles),
+        center + Vec2::new(-half_tiles, half_tiles),
+    ];
+    let pts: [Pos2; 4] = std::array::from_fn(|i| {
+        let elev = map.elevation_at_world(corners[i]);
+        world_to_screen_elev(corners[i], elev, camera, viewport)
+    });
+    painter.line_segment([pts[0], pts[1]], stroke);
+    painter.line_segment([pts[1], pts[2]], stroke);
+    painter.line_segment([pts[2], pts[3]], stroke);
+    painter.line_segment([pts[3], pts[0]], stroke);
+}
+
+fn draw_building_square(
+    painter: &egui::Painter,
+    map: &TileMap,
+    tile: (i32, i32),
+    footprint: (i32, i32),
+    camera: &Camera,
+    viewport: Rect,
+    stroke: Stroke,
+) {
+    let tl = Vec2::new(tile.0 as f32, tile.1 as f32);
+    let belev = map.vertex_height(tile.0, tile.1) as f32;
+    let pts = [
+        world_to_screen_elev(tl, belev, camera, viewport),
+        world_to_screen_elev(
+            tl + Vec2::new(footprint.0 as f32, 0.0),
+            belev,
+            camera,
+            viewport,
+        ),
+        world_to_screen_elev(
+            tl + Vec2::new(footprint.0 as f32, footprint.1 as f32),
+            belev,
+            camera,
+            viewport,
+        ),
+        world_to_screen_elev(
+            tl + Vec2::new(0.0, footprint.1 as f32),
+            belev,
+            camera,
+            viewport,
+        ),
+    ];
+    painter.line_segment([pts[0], pts[1]], stroke);
+    painter.line_segment([pts[1], pts[2]], stroke);
+    painter.line_segment([pts[2], pts[3]], stroke);
+    painter.line_segment([pts[3], pts[0]], stroke);
+}
+
+fn build_hotkey_label(kind: UnitKind) -> &'static str {
+    match kind {
+        UnitKind::House => "E",
+        UnitKind::Barracks => "B",
+        UnitKind::Granary => "G",
+        UnitKind::StoragePit => "R",
+        UnitKind::ArcheryRange => "Y",
+        UnitKind::Stable => "L",
+        UnitKind::Market => "M",
+        UnitKind::Farm => "F",
+        UnitKind::WatchTower => "T",
+        UnitKind::TownCenter => "-",
+        _ => "",
+    }
+}
+
+fn format_cost(c: aoe_core::Resources) -> String {
+    let mut parts = Vec::new();
+    if c.food > 0.0 {
+        parts.push(format!("{}F", c.food as i32));
+    }
+    if c.wood > 0.0 {
+        parts.push(format!("{}W", c.wood as i32));
+    }
+    if c.gold > 0.0 {
+        parts.push(format!("{}G", c.gold as i32));
+    }
+    if c.stone > 0.0 {
+        parts.push(format!("{}S", c.stone as i32));
+    }
+    parts.join(" ")
+}
