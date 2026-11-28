@@ -1,5 +1,3 @@
-use rand::Rng;
-use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -64,154 +62,34 @@ impl CivId {
         }
     }
 
+    /// One-line summary of the civ effect in the RoR DAT (`tribe_effect`). The gameplay
+    /// values come from the effect itself (`crate::tech`), not from this text.
     pub fn short_bonus(self) -> &'static str {
         match self {
-            CivId::Egyptian => "+20% Gold gather, +33% Chariot HP",
-            CivId::Greek => "+20% Infantry speed",
-            CivId::Babylonian => "+30% Stone gather, +60% Tower HP",
-            CivId::Assyrian => "+30% Villager speed, +33% Archer fire rate",
-            CivId::Minoan => "+60 Farm Food, +1 Archer range",
-            CivId::Hittite => "+1 Ranged attack",
-            CivId::Phoenician => "+30% Wood gather",
-            CivId::Sumerian => "40 HP Villagers, +125 Farm Food",
-            CivId::Persian => "+30% Hunting gather",
-            CivId::Shang => "Villagers cost 35 Food",
-            CivId::Yamato => "+30% Villager speed, -25% Cavalry cost",
-            CivId::Choson => "+20 Infantry HP, +2 Tower range",
-            CivId::Roman => "-15% Building wood cost",
-            CivId::Carthage => "+20% Cavalry & Chariot HP",
-            CivId::Palmyra => "+50G start, 75F Vil (+1 arm, +25% gather)",
-            CivId::Macedonian => "+2 Line of Sight all units",
+            CivId::Egyptian => "Gold miners +0.2 rate +2 carry, Chariots HP x1.33, Priests +3 range",
+            CivId::Greek => "Phalanx & war boats +0.3 speed",
+            CivId::Babylonian => "Stone miners +0.2 rate +3 carry, Walls & towers HP x2",
+            CivId::Assyrian => "Villagers +0.2 speed, Archers reload 1.1",
+            CivId::Minoan => "Boats cost x0.7, Composite Bowman +2 range, Farms +60",
+            CivId::Hittite => "Archers +1 attack, Siege HP x2, War boats +4 range",
+            CivId::Phoenician => "Lumberjacks +0.2 rate +3 carry, Elephants cost x0.75",
+            CivId::Sumerian => "Villagers +15 HP, Farms +250, Siege reload 3.5",
+            CivId::Persian => "Hunters +0.3 rate +3 carry, Elephants +0.5 speed",
+            CivId::Shang => "Villagers cost 35, Walls HP x2",
+            CivId::Yamato => "Villagers +0.2 speed, Cavalry cost x0.75, Boats HP x1.3",
+            CivId::Choson => "Towers +2 range, Legion +80 HP, Priests cost x0.68",
+            CivId::Roman => "Buildings cost x0.85, Towers x0.5, Swordsmen reload 1.0",
+            CivId::Carthage => "Phalanx & elephants HP x1.25, Transports faster",
+            CivId::Palmyra => "Villagers +0.2 work rate, +1 armor, cost x1.5; free tribute",
+            CivId::Macedonian => "Most units +2 LOS, Phalanx +2 pierce armor, Siege cost x0.5",
         }
     }
 
     pub fn dat_civ_index(self) -> usize {
         self as usize
     }
-
-    pub fn bonus(self) -> CivBonus {
-        let mut b = CivBonus::default();
-        match self {
-            CivId::Egyptian => {
-                b.gold_gather_mult = 1.20;
-                b.chariot_hp_mult = 1.33;
-            }
-            CivId::Greek => {
-                b.infantry_speed_mult = 1.20;
-            }
-            CivId::Babylonian => {
-                b.stone_gather_mult = 1.30;
-                b.tower_hp_mult = 1.60;
-            }
-            CivId::Assyrian => {
-                b.villager_speed_mult = 1.30;
-                b.archer_reload_mult = 0.75;
-            }
-            CivId::Minoan => {
-                b.farm_food_bonus = 60.0;
-                b.archer_range_bonus = 1.0;
-            }
-            CivId::Hittite => {
-                b.ranged_attack_bonus = 1.0;
-            }
-            CivId::Phoenician => {
-                b.wood_gather_mult = 1.30;
-            }
-            CivId::Sumerian => {
-                b.villager_hp_bonus = 15.0;
-                b.farm_food_bonus = 125.0;
-            }
-            CivId::Persian => {
-                b.hunt_gather_mult = 1.30;
-            }
-            CivId::Shang => {
-                b.villager_food_cost = Some(35.0);
-            }
-            CivId::Yamato => {
-                b.villager_speed_mult = 1.30;
-                b.cavalry_cost_mult = 0.75;
-            }
-            CivId::Choson => {
-                b.infantry_hp_bonus = 20.0;
-                b.tower_range_bonus = 2.0;
-            }
-            CivId::Roman => {
-                b.building_wood_cost_mult = 0.85;
-            }
-            CivId::Carthage => {
-                b.cavalry_hp_mult = 1.20;
-                b.chariot_hp_mult = 1.20;
-            }
-            CivId::Palmyra => {
-                b.starting_gold_bonus = 50.0;
-                b.villager_food_cost = Some(75.0);
-                b.villager_armor_bonus = 1.0;
-                b.villager_work_mult = 1.25;
-            }
-            CivId::Macedonian => {
-                b.los_bonus = 2.0;
-            }
-        }
-        b
-    }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct CivBonus {
-    pub villager_food_cost: Option<f32>,
-    pub villager_speed_mult: f32,
-    pub villager_hp_bonus: f32,
-    pub villager_armor_bonus: f32,
-    pub villager_work_mult: f32,
-    pub wood_gather_mult: f32,
-    pub gold_gather_mult: f32,
-    pub stone_gather_mult: f32,
-    pub hunt_gather_mult: f32,
-    pub farm_food_bonus: f32,
-    pub building_wood_cost_mult: f32,
-    pub cavalry_cost_mult: f32,
-    pub cavalry_hp_mult: f32,
-    pub chariot_hp_mult: f32,
-    pub infantry_speed_mult: f32,
-    pub infantry_hp_bonus: f32,
-    pub archer_reload_mult: f32,
-    pub archer_range_bonus: f32,
-    pub ranged_attack_bonus: f32,
-    pub tower_hp_mult: f32,
-    pub tower_range_bonus: f32,
-    pub los_bonus: f32,
-    pub starting_gold_bonus: f32,
-}
-
-impl Default for CivBonus {
-    fn default() -> Self {
-        Self {
-            villager_food_cost: None,
-            villager_speed_mult: 1.0,
-            villager_hp_bonus: 0.0,
-            villager_armor_bonus: 0.0,
-            villager_work_mult: 1.0,
-            wood_gather_mult: 1.0,
-            gold_gather_mult: 1.0,
-            stone_gather_mult: 1.0,
-            hunt_gather_mult: 1.0,
-            farm_food_bonus: 0.0,
-            building_wood_cost_mult: 1.0,
-            cavalry_cost_mult: 1.0,
-            cavalry_hp_mult: 1.0,
-            chariot_hp_mult: 1.0,
-            infantry_speed_mult: 1.0,
-            infantry_hp_bonus: 0.0,
-            archer_reload_mult: 1.0,
-            archer_range_bonus: 0.0,
-            ranged_attack_bonus: 0.0,
-            tower_hp_mult: 1.0,
-            tower_range_bonus: 0.0,
-            los_bonus: 0.0,
-            starting_gold_bonus: 0.0,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CivChoice {
@@ -227,10 +105,17 @@ impl CivChoice {
         }
     }
 
-    pub fn resolve(self, rng: &mut ChaCha8Rng) -> CivId {
+    /// `TRIBE_Game::start_game` (`tribegam.cpp:2865`): a random civ is
+    /// `rand() * CIVILIZATION_COUNT / 0x7FFF + CIVILIZATION_FIRST` from the game RNG.
+    /// `rand() == 0x7FFF` gives 17 in the original (out of range); clamped here.
+    pub fn resolve(self, rand: &mut crate::sim::MsvcRand) -> CivId {
         match self {
             CivChoice::Fixed(c) => c,
-            CivChoice::Random => CivId::ALL[rng.gen_range(0..CivId::ALL.len())],
+            CivChoice::Random => {
+                let n = CivId::ALL.len() as i32;
+                let id = rand.rand() * n / crate::sim::MsvcRand::RAND_MAX + 1;
+                CivId::ALL[(id.clamp(1, n) - 1) as usize]
+            }
         }
     }
 }
@@ -257,6 +142,17 @@ impl MapType {
             MapType::Highland => "Highland (No Water)",
             MapType::Continental => "Continental",
             MapType::Inland => "Inland (Corner Lakes)",
+        }
+    }
+
+    /// Index into `DatFile::random_maps` (`TRIBE_Game::MapType`; the RMM reads
+    /// `maps[map_type]` by position, not by the stored `map_id`).
+    pub fn dat_index(self) -> usize {
+        match self {
+            MapType::Inland => 3,
+            MapType::Highland => 4,
+            MapType::Continental => 5,
+            MapType::HillCountry => 7,
         }
     }
 
@@ -299,7 +195,7 @@ impl MapSize {
             MapSize::Small => 96,
             MapSize::Medium => 120,
             MapSize::Large => 144,
-            MapSize::Huge => 180,
+            MapSize::Huge => 200, // TRIBE_MAP_DIMENSION_HUGE
         }
     }
 }
@@ -346,6 +242,10 @@ pub struct GameConfig {
     pub seed: u64,
     pub no_walls_or_towers: bool,
     pub bronze_age_combat_only: bool,
+    /// "Full tech tree": effect 210 instead of the civ effect (`tworld.cpp:797`). The
+    /// original then also skips the civ bonus.
+    #[serde(default)]
+    pub full_tech_tree: bool,
     /// Simulation-loop settings: step length, speed, unit-AI schedule.
     #[serde(default)]
     pub sim: crate::sim::SimConfig,
@@ -376,6 +276,7 @@ impl Default for GameConfig {
             seed: 42,
             no_walls_or_towers: false,
             bronze_age_combat_only: false,
+            full_tech_tree: false,
             sim: crate::sim::SimConfig::default(),
         }
     }

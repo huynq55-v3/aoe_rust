@@ -6,13 +6,14 @@ pub mod map;
 pub mod pathfinding;
 pub mod prof;
 pub mod sim;
+pub mod tech;
 pub mod types;
 pub mod world;
 
 pub use ai::ScriptedAi;
 pub use command::{Command, Observation, ObservedEntity};
 pub use config::{
-    CivBonus, CivChoice, CivId, GameConfig, MapSize, MapType, PlayerSlot, RevealMode,
+    CivChoice, CivId, GameConfig, MapSize, MapType, PlayerSlot, RevealMode,
 };
 pub use fog::{FogOfWar, FogState};
 pub use map::{TerrainKind, TileMap};
@@ -539,7 +540,7 @@ mod tests {
                 world.map.set_blocked(x, y, false);
             }
         }
-        world.entities.retain(|e| {
+        world.retain_entities(|e| {
             !(e.pos.x >= 34.0 && e.pos.x <= 46.0 && e.pos.y >= 36.0 && e.pos.y <= 44.0)
         });
         let idle_start = Vec2::new(40.0, 40.0);
@@ -590,7 +591,7 @@ mod tests {
                 world.map.set_blocked(x, y, false);
             }
         }
-        world.entities.retain(|e| {
+        world.retain_entities(|e| {
             !(e.pos.x >= 8.0 && e.pos.x <= 36.0 && e.pos.y >= 8.0 && e.pos.y <= 36.0)
         });
         let mut ids = Vec::new();

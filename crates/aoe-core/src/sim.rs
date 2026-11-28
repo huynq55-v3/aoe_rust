@@ -108,6 +108,17 @@ pub enum Notify {
     Attacked { attacker: crate::types::EntityId },
 }
 
+/// Maps a user seed (often 0, 1, 2, ...) to the 32-bit value passed to `srand`.
+/// MSVC `rand()` mixes small seeds poorly (the first output after `srand(0..1000)` is
+/// always < 0x0D00), while the original seeds from the clock or a previous `rand()`.
+/// SplitMix64 keeps runs reproducible per seed and spreads nearby seeds.
+pub fn srand_seed(seed: u64) -> u32 {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) as u32
+}
+
 /// Deterministic per-unit AI RNG seed, independent of the order units run AI in.
 pub fn ai_seed(world_seed: u64, world_time_ms: u32, unit_seq: u64) -> u32 {
     let mut h = world_seed ^ 0x9E37_79B9_7F4A_7C15;

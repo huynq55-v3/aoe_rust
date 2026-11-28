@@ -27,7 +27,11 @@ fn parse_args() -> CliArgs {
 
     let mut args = CliArgs {
         assets_dir: default_assets,
-        seed: 42,
+        // Like the original with no seed set (`random_game_seed == -1`): a new game every
+        // launch. Pass `--seed N` to replay one.
+        seed: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(42, |d| d.as_nanos() as u64),
         map_size: None,
         quick_start: false,
         verify_assets: false,
@@ -267,6 +271,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args();
     let mut config = GameConfig::default();
     config.seed = args.seed;
+    println!("game seed = {} (replay with --seed {})", config.seed, config.seed);
     if let Some(ms) = args.map_size {
         config.map_size = ms;
     }

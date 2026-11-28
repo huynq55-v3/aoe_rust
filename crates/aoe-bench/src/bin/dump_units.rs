@@ -94,6 +94,43 @@ fn action_name(a: i16) -> String {
     }
 }
 
+/// Master-object attribute index used by effect commands 0/4/5 (`*_Master_*::modify`).
+fn obj_attr_name(a: i16) -> String {
+    match a {
+        0 => "hp".into(),
+        1 => "los".into(),
+        2 => "garrison(obj_max)".into(),
+        3 => "radius_x".into(),
+        4 => "radius_y".into(),
+        5 => "speed".into(),
+        6 => "turn_speed".into(),
+        8 => "armor".into(),
+        9 => "attack".into(),
+        10 => "reload".into(),
+        11 => "hit%".into(),
+        12 => "range".into(),
+        13 => "work_rate".into(),
+        14 => "resource_amount".into(),
+        15 => "base_armor".into(),
+        16 => "missile".into(),
+        18 => "terrain_bonus".into(),
+        19 => "targetting".into(),
+        100 => "cost".into(),
+        101 => "pop/cost(101)".into(),
+        _ => format!("attr{a}"),
+    }
+}
+
+/// Armor/attack amounts pack `class << 8 | value`.
+fn effect_amount(attr: i16, amount: f32) -> String {
+    if matches!(attr, 8 | 9) {
+        let p = amount as i32;
+        format!("class {} {:+}", (p >> 8) & 0xff, (p & 0xff) as i8)
+    } else {
+        format!("{amount}")
+    }
+}
+
 fn pairs(v: &[(i16, i16)]) -> String {
     if v.is_empty() {
         return "-".into();
@@ -319,6 +356,59 @@ fn main() {
             dat.civs.iter().skip(1).map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
         )
         .unwrap();
+    }
+
+    // Civ bonus effects and techs.
+    let unit_name = |id: i16| lookup(id).map_or(format!("#{id}"), |u| format!("{} ({id})", u.name));
+    let describe = |c: &aoe_assets::DatEffectCommand| -> String {
+        let target = if c.a >= 0 { unit_name(c.a) } else { format!("class {} ({})", class_name(c.b), c.b) };
+        match c.command {
+            0 | 4 | 5 => {
+                let op = match c.command { 0 => "=", 4 => "+=", _ => "×=" };
+                format!("{target}: {} {op} {}", obj_attr_name(c.c), effect_amount(c.c, c.amount))
+            }
+            1 => format!("player {} {} {}", attr_name(c.a), if c.b == 0 { "=" } else { "+=" }, c.amount),
+            2 => format!("{} {}", if c.b != 0 { "bật" } else { "tắt" }, unit_name(c.a)),
+            3 => format!("nâng cấp {} → {}", unit_name(c.a), unit_name(c.b)),
+            101 => format!("tech cost (không dùng) a={} b={} c={} amount={}", c.a, c.b, c.c, c.amount),
+            102 => format!("tắt tech {}", c.amount as i32),
+            k => format!("lệnh {k}: a={} b={} c={} amount={}", c.a, c.b, c.c, c.amount),
+        }
+    };
+    writeln!(o, "\n## Bonus civ (effect `tribe_effect`)\n").unwrap();
+    writeln!(o, "Áp lúc bắt đầu game (`TRIBE_World::new_game`, `tworld.cpp:798`). Effect này gồm cả việc **tắt** tech/unit mà civ không có (cây tech).\n").unwrap();
+    for civ in dat.civs.iter().skip(1) {
+        let Some(e) = dat.effects.get(civ.tech_tree_id.max(0) as usize).filter(|_| civ.tech_tree_id >= 0) else { continue };
+        let bonus: Vec<String> = e.commands.iter().filter(|c| c.command != 102 && c.command != 2).map(describe).collect();
+        let disabled_techs: Vec<String> = e.commands.iter().filter(|c| c.command == 102)
+            .map(|c| dat.techs.get(c.amount as usize).map_or(format!("#{}", c.amount), |t| t.name.clone())).collect();
+        let disabled_units: Vec<String> = e.commands.iter().filter(|c| c.command == 2 && c.b == 0).map(|c| unit_name(c.a)).collect();
+        writeln!(o, "### {} — effect {} `{}`\n", civ.name, e.id, e.name).unwrap();
+        for b in &bonus {
+            writeln!(o, "- {b}").unwrap();
+        }
+        if !disabled_units.is_empty() {
+            writeln!(o, "- tắt unit: {}", disabled_units.join(", ")).unwrap();
+        }
+        if !disabled_techs.is_empty() {
+            writeln!(o, "- không có tech: {}", disabled_techs.join(", ")).unwrap();
+        }
+        writeln!(o).unwrap();
+    }
+    writeln!(o, "## Tech\n").unwrap();
+    writeln!(o, "| id | tên | nơi nghiên cứu | thời gian | giá | cần tech | effect |").unwrap();
+    writeln!(o, "|---|---|---|---|---|---|---|").unwrap();
+    for t in &dat.techs {
+        let cost: Vec<String> = t.costs.iter().filter(|c| c.2 != 0 && c.0 >= 0).map(|c| format!("{} {}", c.1, attr_name(c.0))).collect();
+        let req: Vec<String> = t.required_techs.iter().filter(|&&r| r >= 0).map(|r| r.to_string()).collect();
+        let eff = dat.effects.get(t.effect.max(0) as usize).filter(|_| t.effect >= 0);
+        let eff_s = eff.map_or("-".to_string(), |e| {
+            let cmds: Vec<String> = e.commands.iter().map(describe).collect();
+            format!("{}: {}", e.id, cmds.join("; "))
+        });
+        writeln!(o, "| {} | {} | {} | {} | {} | {} (cần {}) | {} |", t.id, t.name,
+            if t.location >= 0 { unit_name(t.location) } else { "-".into() }, t.research_time,
+            if cost.is_empty() { "-".into() } else { cost.join(", ") }, req.join(","), t.required_count, eff_s.replace('|', "/")).unwrap();
     }
 
     std::fs::write(&out_path, o).expect("write output");

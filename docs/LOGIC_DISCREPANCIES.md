@@ -337,6 +337,10 @@ nhân modifier từ tech/civ effect. Giá trị DAT (mọi civ như nhau):
 | Vàng (Miner 251) | 0.45 | 0.58 |
 | Cá (Fishing boat) | 0.40 / 0.60 (thuyền nâng cấp) | không có task riêng |
 
+> **ĐÃ SỬA (2026-11-28):** tốc độ = `work_rate × work_val1`, sức chở = `attribute_max_amount`
+> của master tương ứng sau effect (`VillagerWork`). Ruộng: tổng food = player attribute 36
+> (250, Sumerian 500, Minoan 310), tốc độ ≤ tốc độ sinh food của ruộng (0.4/s, `RGE_Action_Make`).
+
 Sức chở 10 (đúng). Rust đang khai thác **nhanh hơn gốc 13–73%**. Cần đọc `work_rate` và task từ DAT
 (parser đã đọc được) và bỏ hằng số. Bonus civ (`*_gather_mult`, `villager_work_mult`) phải chuyển
 sang effect.
@@ -467,7 +471,26 @@ sang effect.
 
 ## 8. Dữ liệu
 
-### 8.1 [P0] Bonus civ viết cứng
+### 8.1 [P0] Bonus civ viết cứng — **ĐÃ SỬA (2026-11-28)**
+
+> Trạng thái: `aoe-assets` đọc tuần tự toàn bộ DAT (random map → effect → civ → tech, tới byte
+> cuối). `aoe-core/src/tech.rs` (`PlayerTech`) giữ bản sao master object cho từng player và áp
+> `tribe_effect` theo đúng `RGE_Effects::do_effect` (lệnh 0/1/2/3/4/5/102, dispatch `modify*`
+> theo loại master, giữ cả các bug gốc). `World::stats_for(player)` thay `CivBonus` (đã xóa).
+> Damage tính theo `calculateDamage` (attack/armor theo class). Lên đời áp effect của tech đời
+> (nâng cấp building, scout +2 LOS) với giá và thời gian từ DAT (Tool 500F/120 s, Bronze
+> 800F/140 s, trước đây engine để 35 s / 45 s). Bảng bonus thật của 16 civ ở
+> `docs/UNIT_METADATA.md`. Test: `tests/civ_effects.rs`.
+>
+> Bonus hard-code cũ sai ở nhiều civ, ví dụ: Assyrian villager +0.2 tốc độ (cũ ×1.3), Greek +0.3
+> tốc độ cho phalanx và chiến thuyền (cũ bộ binh ×1.2), Palmyra villager giá ×1.5 và miễn phí
+> cống nạp (cũ +50 vàng), Macedonian +2 LOS chỉ cho một số class, cộng phalanx +2 giáp pierce
+> và siege giá ×0.5, Sumerian siege reload 3.5 (cũ không có).
+>
+> Còn lại: chưa có hệ thống nghiên cứu tech thường (chỉ có tech đời), chưa có Iron age, các
+> lệnh effect của "allowTrading"/"longCombat" (effect 105/100) chưa áp, `hit%` và hệ số địa hình
+> / độ cao trong damage chưa có.
+
 - **Rust:** `CivId::bonus()` (`config.rs:92`) là bảng tự viết. Nhiều giá trị nghi sai, ví dụ Greek
   "infantry +20%", Babylonian "tower +60% HP", Palmyra "75F villager". Mọi civ dùng chung chỉ số của
   civ index 1 trong DAT (`types.rs:541-545`).
@@ -553,6 +576,29 @@ còn rẻ hơn quét lại toàn bộ.
   tài nguyên (gazelle 6±3 × 10 nhóm, đá và vàng 6±2 cách 9 đến 15 ô, berry 5±2...) như
   `RGE_RMM_Controller::add_object_module` (`rmm_cntr.cpp:218`) là bản mặc định.
 - **Rust:** `TileMap::generate` (`map.rs:325`) là bộ sinh tự viết, dùng value noise.
+
+#### Kiểm tra chi tiết (2026-11-28)
+
+Bản gốc dùng `TRIBE_RMM_Database_Controller`. Script map nằm **trong DAT**, gồm 10 map
+(`DatFile::random_maps`, đọc được từ lần này). `RGE_RMM_Controller::add_object_module` chỉ là bản
+mặc định, không dùng cho game thường. Ánh xạ: `maps[map_type]` theo **vị trí trong mảng**
+(0 Small Islands, 1 Large Islands, 2 Coastal, 3 Inland, 4 Highland, 5 Continental,
+6 Mediterranean, 7 Hill Country, 8 Narrows), không theo trường `map_id`.
+
+| Phần | Gốc | Rust | Trạng thái |
+|---|---|---|---|
+| Seed | Không nhập seed thì `srand(rand())` / seed map = `rand()` (`tribegam.cpp:2853`, `map.cpp:1163`), mỗi trận khác nhau | Client luôn dùng seed 42 | **Đã sửa:** client lấy seed từ đồng hồ, in ra để replay bằng `--seed` |
+| Civ random | `rand()*16/0x7FFF + 1` từ RNG của game (`tribegam.cpp:2865`) | ChaCha8 theo seed, seed cố định nên luôn ra Sumerian | **Đã sửa:** dùng đúng công thức với `MsvcRand`. Seed người dùng được trộn SplitMix trước `srand`, vì `rand()` MSVC với seed nhỏ luôn ra Egyptian |
+| Vị trí người chơi | `calc_land_start` placement 2: random trong `[edge, size-edge)`, loại ô vuông giữa map `size/2 ± 0.9·r`, cách nhau ≥ `r = (size-2·edge)/√n` (×0.9 / ×0.8 khi nhiều người) | 2 người gán cứng: P1 `(18, size-21)` (góc 9 giờ), P2 góc đối diện. Từ 3 người: vòng tròn | **Đã sửa:** port `calc_land_start`, giữ bug quét lại từ land đầu và ghi đè land trước |
+| Kích thước | Huge 200 | 180 | **Đã sửa** |
+| Mọc đất (land) | `rmm_land`: mỗi player một land mọc từ gốc (`base_square_radius` 7, `land_avoidance_tiles` 8–10, % đất `grown_land_percent`), zone, mép map `map_edge_buffer` / fade | Không có | Chưa |
+| Terrain | `rmm_terr`: các cụm terrain theo % / clumps / spacing / base terrain (rừng 20%, sa mạc 3%...) | Value noise theo ngưỡng | Chưa |
+| Elevation | `rmm_elev` + cliff (`rmm_clif`), shallow (`rmm_shal`) | Value noise 0..3 | Chưa |
+| Object | `rmm_obj`: theo bảng DAT, mỗi entry đặt `number_of_groups` nhóm × `per_group ± variance` trong vành `[inner, outer]` quanh gốc land của từng player (`land_id` 1), hoặc toàn map (`land_id -1`), hoặc cách mọi player ≥ inner (`-2`). Ví dụ: TC 1, villager 3 tại 2–4, đá 2×7 tại 10–35, vàng 9 tại 14–18 và 9 tại 20–40, quả 7±1 tại 7–16 và 6±1 tại 18–40, hươu 6±2 tại 12–40, voi 2±1 tại 10–40, 5 loại cây × 2 tại 8–22, sư tử 6 nhóm cách người chơi ≥ 18 | Đặt theo góc lệch cố định quanh TC, khoảng cách tự chọn (quả 7.8–10.5, vàng 11.5–15.5...). Thêm mỏ tranh chấp giữa map và nhiều cụm tài nguyên trung lập **không có trong gốc** | Chưa |
+| Loại map | 9 loại (có đảo, ven biển, Địa Trung Hải, Narrows) | 4 loại tự định nghĩa | Chưa |
+
+Đề xuất: port nguyên RMM (`rmm_base/land/terr/elev/clif/shal/obj`, khoảng 4.700 dòng C) chạy trên
+dữ liệu `DatFile::random_maps` và `MsvcRand`. Như vậy map sinh ra khớp với game gốc theo seed.
 
 ### 10.2 [P2] Thiếu nội dung
 Chưa có: nước và tàu, cá, vách đá (cliff), tường, priest và convert, siege, ruins/artifact, trade,

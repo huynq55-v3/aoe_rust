@@ -1088,3 +1088,340 @@ Tốc độ khai thác cơ bản (work_val1 × work_rate, chưa có tech/civ bon
 ## So sánh giữa các civ
 
 Bảng unit của 16 civ (Egyptian, Greek, Babylonian, Assyrian, Minoan, Hittite, Phoenician, Sumerian, Persian, Shang, Yamato, Choson, Roman, Carthage, Palmyra, Macedonian) **giống hệt nhau** ở mọi trường so sánh (hp, los, speed, va chạm, tầm, reload, attack, armor, cost, train time, work_rate, search_radius, sức chở, task). Mọi khác biệt giữa civ đến từ effect.
+
+## Bonus civ (effect `tribe_effect`)
+
+Áp lúc bắt đầu game (`TRIBE_World::new_game`, `tworld.cpp:798`). Effect này gồm cả việc **tắt** tech/unit mà civ không có (cây tech).
+
+### Egyptian — effect 83 `A01`
+
+- Priest (125): range += 3
+- Priest (125): los += 3
+- Miner-Gold (251): resource_amount += 2
+- Miner-Gold (251): work_rate += 0.2
+- Soldier-Chariot1 (40): hp ×= 1.33
+- Soldier-Chariot2 (41): hp ×= 1.33
+- Soldier-Hvy_Chariot (339): hp ×= 1.33
+- Saint_Francis (394): range += 3
+- Saint_Francis (394): los += 3
+- không có tech: Horse Archer, Heavy Cavalry, Cavalry, Heavy Catapult, Balista, Coinage, Siege Craft, Bronze Shield, Phalanx, Long Sword, Broad Sword, Massive Catapult, Helepolis, Advanced Horse Archer, Legion, Cataphracts, Centurion, Naval Ram, Tower Shield, Armored Elephants, Iron Shield
+
+### Greek — effect 84 `A01`
+
+- class Phalanx (28): speed += 0.3
+- class WarBoat (22): speed += 0.3
+- không có tech: Improved bow, Chariot Archer, Horse Archer, Elephant Archer, Broad Sword, Chariot, War Elephant, Legion, Monotheism, Jihad, Advanced Horse Archer, Metalurgy, Cataphracts, Naval Ram, Camel, Armored Elephants, Heavy Chariots, Martyrdom, Composit bow, Long Sword
+
+### Babylonian — effect 82 `A01`
+
+- player attr35 += 0.75
+- Miner-Stone (124): work_rate += 0.2
+- Miner-Stone (124): resource_amount += 3
+- class Wall (27): hp ×= 2
+- Watch_Tower (79): hp ×= 2
+- Guard_Tower2 (278): hp ×= 2
+- Sentry_Tower (199): hp ×= 2
+- Guard_Tower (69): hp ×= 2
+- không có tech: Heavy Cavalry, War Elephant, Balista, Elephant Archer, Metalurgy, Trireme, Heavy Transport, Trireme with Catapult, Chain Mail - Cavalry, Chain Mail - Archers, Chain Mail - Soldiers, Phalanx, Juggernaught, Helepolis, Advanced Horse Archer, Cataphracts, Centurion, Iron Shield, Tower Shield
+
+### Assyrian — effect 81 `A01`
+
+- Soldier-Cavalry3_Arch (39): reload = 1.1
+- Soldier-Chariot2 (41): reload = 1.1
+- class Archer (0): reload = 1.1
+- class Civilian (4): speed += 0.2
+- Soldier-Cavalry4 (281): reload = 1.1
+- không có tech: Alchemy, Architecture, Bronze Shield, Trireme with Catapult, Heavy Transport, Elephant Archer, Improved bow, Phalanx, War Elephant, Engineering, Composit bow, Nobility, Aristocracy, Juggernaught, Advanced Horse Archer, Centurion, Chain Mail - Soldiers, Chain Mail - Archers, Chain Mail - Cavalry, Slinger, Iron Shield, Tower Shield, Armored Elephants, Heavy Chariots
+
+### Minoan — effect 86 `A01`
+
+- class WarBoat (22): cost ×= 0.7
+- class TradeBoat (2): cost ×= 0.7
+- class FishingBoat (21): cost ×= 0.7
+- class TransportBoat (20): cost ×= 0.7
+- Soldier-Archer3 (6): range += 2
+- Soldier-Archer3 (6): los += 2
+- player attr36 += 60
+- không có tech: Monotheism, Fanaticism, Armored Elephants, Astrology, Jihad, Heavy Cavalry, Heavy Chariots, Guard Tower, Horse Archer, Elephant Archer, Chariot Archer, Chariot, Fortifications, War Elephant, Afterlife, Mysticism, Catapult Tower, Advanced Horse Archer, Legion, Cataphracts, Naval Ram, Martyrdom
+
+### Hittite — effect 85 `A01`
+
+- class SiegeWeapon (13): hp ×= 2
+- class Archer (0): attack += class 3 +1
+- class ChariotArcher (23): attack += class 3 +1
+- class HorseArcher (36): attack += class 3 +1
+- class ElephantArcher (26): attack += class 3 +1
+- Boat-War2 (20): range += 4
+- Boat-War2 (20): los += 4
+- Boat-War1 (19): los += 4
+- Boat-War1 (19): range += 4
+- không có tech: Trireme with Catapult, Heavy Transport, Improved bow, Jihad, Balista, Helepolis, Long Sword, Juggernaught, Cataphracts, Heavy Cavalry, Afterlife, Monotheism, Fanaticism, Mysticism, Polytheism, Fishing Ship, Afterlife, Legion, Trireme, Slinger, Medicine, Martyrdom
+
+### Phoenician — effect 88 `A01`
+
+- Soldier-Elephant (46): cost ×= 0.75
+- Soldier-El_Archer (25): cost ×= 0.75
+- Soldier-Armor_Elephant (345): cost ×= 0.75
+- Boat-War4 (250): reload = 2.9
+- Lumberjack (123): work_rate += 0.2
+- Lumberjack (123): resource_amount += 3
+- Boat-War5 (277): reload = 2.9
+- không có tech: Architecture, Balista, Siege Craft, Heavy Catapult, Chain Mail - Soldiers, Chain Mail - Archers, Chain Mail - Cavalry, Metalurgy, Heavy Cavalry, Horse Archer, , Massive Catapult, Helepolis, Advanced Horse Archer, Cataphracts, Naval Ram
+
+### Sumerian — effect 90 `A01`
+
+- player attr36 += 250
+- class Civilian (4): hp += 15
+- class SiegeWeapon (13): reload = 3.5
+- không có tech: Craftmanship, Juggernaught, Improved bow, Coinage, Cataphracts, Heavy Transport, Trireme with Catapult, Legion, Composit bow, Elephant Archer, Balista, Cavalry, Jihad, Heavy Cavalry, Iron Shield, Afterlife, Monotheism, Fanaticism, Metalurgy, Astrology, Tower Shield, Armored Elephants, Helepolis
+
+### Persian — effect 87 `A01`
+
+- Hunter (122): work_rate += 0.3
+- Hunter (122): resource_amount += 3
+- Soldier-El_Archer (25): speed += 0.5
+- Boat-War3 (21): reload = 1.3
+- Soldier-Elephant (46): speed += 0.5
+- Soldier-Armor_Elephant (345): speed += 0.5
+- không có tech: Plow, Artisanship, Phalanx, Academy, Chariot, Chariot Archer, Stable+Bronze Age->Academy, Balista, Craftmanship, Siege Craft, Balistics, Artisanship, , Coinage, Catapult Tower, Massive Catapult, Helepolis, Wheel, Aristocracy, Naval Ram, Heavy Chariots
+
+### Shang — effect 89 `A01`
+
+- class Civilian (4): cost = 35
+- class Wall (27): hp ×= 2
+- không có tech: War Elephant, Siege Craft, Engineering, Elephant Archer, Alchemy, Trireme, Heavy Transport, Trireme with Catapult, Coinage, Phalanx, Aristocracy, Long Sword, Balistics, Catapult Tower, Juggernaught, Massive Catapult, Legion, Centurion, Armored Elephants
+
+### Yamato — effect 92 `A01`
+
+- Soldier-Cavalry1 (37): cost ×= 0.75
+- Soldier-Cavalry2 (38): cost ×= 0.75
+- Soldier-Cavalry3 (283): cost ×= 0.75
+- Soldier-Scout (299): cost ×= 0.75
+- Soldier-Cavalry3_Arch (39): cost ×= 0.75
+- Soldier-Cavalry4 (281): cost ×= 0.75
+- class TradeBoat (2): hp ×= 1.3
+- class TransportBoat (20): hp ×= 1.3
+- class WarBoat (22): hp ×= 1.3
+- class FishingBoat (21): hp ×= 1.33
+- class Civilian (4): speed += 0.2
+- không có tech: Mysticism, Monotheism, Fanaticism, Balista, Astrology, Jihad, Legion, Long Sword, Guard Tower, Fortifications, Heavy Catapult, Chariot Archer, Elephant Archer, Broad Sword, Chariot, Catapult Tower, Massive Catapult, Helepolis, Naval Ram, Medicine, Martyrdom, Tower Shield, Heavy Chariots, War Elephant, Camel
+
+### Choson — effect 91 `A01`
+
+- Priest (125): cost ×= 0.68
+- Guard_Tower (69): range += 2
+- Guard_Tower (69): los += 2
+- Sentry_Tower (199): los += 2
+- Sentry_Tower (199): range += 2
+- Watch_Tower (79): range += 2
+- Watch_Tower (79): los += 2
+- Guard_Tower2 (278): range += 2
+- Guard_Tower2 (278): los += 2
+- Soldier-Inf5 (77): hp += 80
+- Soldier-Inf6 (282): hp += 80
+- Saint_Francis (394): cost ×= 0.68
+- không có tech: Chariot Archer, Composit bow, Engineering, Elephant Archer, Chariot, War Elephant, Phalanx, Massive Catapult, Aristocracy, Trireme with Catapult, Nobility, Alchemy, Heavy Transport, Heavy Catapult, Juggernaught, Camel, Centurion, Chain Mail - Soldiers, Chain Mail - Archers, Chain Mail - Cavalry, Advanced Horse Archer, Iron Shield, Naval Ram, Tower Shield, Armored Elephants, Heavy Chariots
+
+### Roman — effect 208 `A01`
+
+- Watch_Tower (79): cost ×= 0.5
+- Sentry_Tower (199): cost ×= 0.5
+- Academy (0): cost ×= 0.85
+- Barracks1 (12): cost ×= 0.85
+- Barracks2 (132): cost ×= 0.85
+- Range1 (87): cost ×= 0.85
+- Siege_Workshop (49): cost ×= 0.85
+- Stable (101): cost ×= 0.85
+- Stable1 (86): cost ×= 0.85
+- Temple1 (104): cost ×= 0.85
+- Dock_1 (45): cost ×= 0.85
+- Dock_2 (133): cost ×= 0.85
+- Government_Center (82): cost ×= 0.85
+- Farm (50): cost ×= 0.85
+- Granary (68): cost ×= 0.85
+- House (70): cost ×= 0.85
+- House1 (154): cost ×= 0.85
+- Market1 (84): cost ×= 0.85
+- Market2 (116): cost ×= 0.85
+- Storage_Pit1 (103): cost ×= 0.85
+- Storage_Pit2 (105): cost ×= 0.85
+- Town_Center2 (71): cost ×= 0.85
+- Town_Center1 (109): cost ×= 0.85
+- Soldier-Inf3 (75): reload = 1
+- Soldier-Inf4 (76): reload = 1
+- Soldier-Inf5 (77): reload = 1
+- Soldier-Inf6 (282): reload = 1
+- không có tech: Naval Ram, Guard Tower, Afterlife, Astrology, Alchemy, Irrigation, War Elephant, Heavy Cavalry, Chariot Archer, Horse Archer, Elephant Archer, Composit bow, Catapult Tower, Cataphracts, Armored Elephants, Camel, Advanced Horse Archer
+
+### Carthage — effect 205 `A01`
+
+- Boat-Transport2 (18): speed += 0.75
+- Boat-War6 (360): attack += class 4 +6
+- class Phalanx (28): hp ×= 1.25
+- class WarElephant (24): hp ×= 1.25
+- class ElephantArcher (26): hp ×= 1.25
+- Boat-Transport1 (17): speed += 0.35
+- không có tech: Massive Catapult, Fortifications, Monotheism, Fanaticism, Astrology, Siege Craft, Chain Mail - Soldiers, Chain Mail - Archers, Chain Mail - Cavalry, Metalurgy, Chariot Archer, Chariot, Heavy Catapult, Composit bow, Cataphracts, Heavy Chariots, Trireme with Catapult, Juggernaught, Advanced Horse Archer, Legion
+
+### Palmyra — effect 207 `A01`
+
+- player attr46 = 0
+- class Civilian (4): cost ×= 1.5
+- Forager (120): work_rate += 0.2
+- Fisherman (119): work_rate += 0.2
+- Hunter (122): work_rate += 0.2
+- class Civilian (4): base_armor += 1
+- Lumberjack (123): work_rate += 0.2
+- Miner-Gold (251): work_rate += 0.2
+- Miner-Stone (124): work_rate += 0.2
+- Soldier-Camel (338): speed ×= 1.25
+- Farm (50): work_rate += 0.2
+- không có tech: Heavy Transport, Trireme with Catapult, Monotheism, Mysticism, Polytheism, Plow, Coinage, Irrigation, Juggernaught, Medicine, Aristocracy, Long Sword, Elephant Archer, Cataphracts, Helepolis, Engineering, Centurion, Legion, Martyrdom, Logistics, Tower Shield, Metalurgy, Craftmanship
+
+### Macedonian — effect 206 `A01`
+
+- class Phalanx (28): armor += class 3 +2
+- class Hero (25): los += 2
+- class TrainedLion (29): los += 2
+- class WarElephant (24): los += 2
+- class Infantry (6): los += 2
+- class Cavalry (12): los += 2
+- class Phalanx (28): los += 2
+- class Civilian (4): los += 2
+- class FishingBoat (21): los += 2
+- class TradeBoat (2): los += 2
+- class TransportBoat (20): los += 2
+- class SiegeWeapon (13): cost ×= 0.5
+- không có tech: Fortifications, Temple, Mysticism, Astrology, Polytheism, Wheel, Siege Craft, Craftmanship, Nobility, Engineering, Long Sword, Naval Ram, Chariot Archer, Chariot, Camel, Elephant Archer, Medicine, Martyrdom, Afterlife, Monotheism, Fanaticism, Jihad, Helepolis, Massive Catapult, Legion, Juggernaught, Market+Bronze Age->Temple, Heavy Chariots, Heavy Catapult
+
+## Tech
+
+| id | tên | nơi nghiên cứu | thời gian | giá | cần tech | effect |
+|---|---|---|---|---|---|---|
+| 0 | Dock | - | 2 | - |  (cần 0) | 0: bật Boat-Fishing1 (13); bật Boat-Trade1 (15) |
+| 1 | Light Transport | Dock_1 (45) | 0 | - | 101,0 (cần 2) | 1: bật Boat-Transport1 (17) |
+| 2 | Catapult Tower | Granary (68) | 150 | 1800 Food, 750 Stone | 15,106,103 (cần 3) | 120: player attr21 += 1; nâng cấp Watch_Tower (79) → Guard_Tower2 (278) |
+| 3 | Small War Ship | Dock_1 (45) | 0 | - | 101,0 (cần 2) | 3: bật Boat-War1 (19) |
+| 4 | Fishing Ship | Dock_1 (45) | 30 | 50 Food, 100 Wood | 0,102 (cần 2) | 4: nâng cấp Boat-Fishing1 (13) → Boat-Fishing2 (14); player attr21 += 1 |
+| 5 | Medium War Ship | Dock_1 (45) | 75 | 150 Food, 75 Wood | 0,102 (cần 2) | 5: nâng cấp Boat-War1 (19) → Boat-War2 (20); player attr21 += 1 |
+| 6 | Merchant Ship | Dock_1 (45) | 60 | 200 Food, 75 Wood | 0,102 (cần 2) | 6: nâng cấp Boat-Trade1 (15) → Boat-Trade2 (16); player attr21 += 1 |
+| 7 | Trireme | Dock_1 (45) | 100 | 250 Food, 100 Wood | 5,103 (cần 2) | 7: nâng cấp Boat-War1 (19) → Boat-War3 (21); player attr21 += 1 |
+| 8 | Heavy Transport | Dock_1 (45) | 75 | 150 Food, 125 Wood | 0,103 (cần 2) | 8: player attr21 += 1; nâng cấp Boat-Transport1 (17) → Boat-Transport2 (18) |
+| 9 | Trireme with Catapult | Dock_1 (45) | 100 | 300 Food, 100 Wood | 7,103 (cần 2) | 9: bật Boat-War4 (250); player attr21 += 1 |
+| 10 | Granary | - | 2 | - |  (cần 0) | 10:  |
+| 11 | Stone Wall | Granary (68) | 10 | 50 Food | 10,101 (cần 2) | 11: bật Wall_Small (72); player attr21 += 1 |
+| 12 | Sentry Tower | Granary (68) | 30 | 120 Food, 50 Stone | 102,16 (cần 2) | 16: nâng cấp Watch_Tower (79) → Sentry_Tower (199); player attr21 += 1 |
+| 13 | Medium Wall | Granary (68) | 60 | 180 Food, 100 Stone | 11,102 (cần 2) | 13: nâng cấp Wall_Small (72) → Wall_Med (117); player attr21 += 1 |
+| 14 | Fortifications | Granary (68) | 75 | 300 Food, 175 Stone | 13,103 (cần 2) | 14: nâng cấp Wall_Small (72) → Wall_Large (155); player attr21 += 1; nâng cấp Wall_Med (117) → Wall_Large (155) |
+| 15 | Guard Tower | Granary (68) | 75 | 300 Food, 100 Stone | 12,103 (cần 2) | 15: nâng cấp Watch_Tower (79) → Guard_Tower (69); player attr21 += 1 |
+| 16 | Watch Tower | Granary (68) | 10 | 50 Food | 10,101 (cần 2) | 12: bật Watch_Tower (79); player attr21 += 1 |
+| 17 | Temple | - | 2 | - |  (cần 0) | 17: bật Priest (125) |
+| 18 | Afterlife | Temple1 (104) | 75 | 275 Gold | 17,103 (cần 2) | 18: Priest (125): range += 3; Priest (125): los += 3; player attr21 += 1; Saint_Francis (394): range += 3; Saint_Francis (394): los += 3 |
+| 19 | Monotheism | Temple1 (104) | 75 | 350 Gold | 17,103 (cần 2) | 19: player attr28 = 1; player attr21 += 1; player attr27 = 1 |
+| 20 | Fanaticism | Temple1 (104) | 60 | 150 Gold | 17,103 (cần 2) | 20: player attr35 += 1.5; player attr21 += 1 |
+| 21 | Mysticism | Temple1 (104) | 50 | 120 Gold | 17,102 (cần 2) | 21: Priest (125): hp ×= 2; player attr21 += 1; Saint_Francis (394): hp ×= 2 |
+| 22 | Astrology | Temple1 (104) | 50 | 150 Gold | 17,102 (cần 2) | 22: Priest (125): work_rate += 0.3; player attr21 += 1; Saint_Francis (394): work_rate += 0.3 |
+| 23 | Jihad | Temple1 (104) | 60 | 120 Gold | 17,103 (cần 2) | 23: Man (83): attack += class 4 +7; class Civilian (4): resource_amount += -8; class Civilian (4): hp += 40; player attr21 += 1; class Civilian (4): speed += 0.3 |
+| 24 | Polytheism | Temple1 (104) | 50 | 120 Gold | 17,102 (cần 2) | 24: Priest (125): speed ×= 1.4; player attr21 += 1; Saint_Francis (394): speed ×= 1.4 |
+| 25 | Juggernaught | Dock_1 (45) | 180 | 2000 Food, 900 Wood | 9,35,103 (cần 3) | 121: player attr21 += 1; nâng cấp Boat-War4 (250) → Boat-War5 (277) |
+| 26 | Market | - | 2 | - |  (cần 0) | 26: Government_Center (82): attr-1 += 0; bật Farm (50) |
+| 27 | Helepolis | Siege_Workshop (49) | 150 | 1500 Food, 1000 Wood | 58,110,103 (cần 3) | 125: player attr21 += 1; nâng cấp Soldier-Balista (11) → Soldier-Balista2 (279) |
+| 28 | Wheel | Market1 (84) | 75 | 175 Food, 75 Wood | 26,102 (cần 2) | 28: class Civilian (4): speed += 0.7; player attr21 += 1 |
+| 29 |  | Academy (0) | 0 | - | 0,0,0,0 (cần 0) | 0: bật Boat-Fishing1 (13); bật Boat-Trade1 (15) |
+| 30 | Coinage | Market1 (84) | 60 | 200 Food, 100 Gold | 108,103 (cần 2) | 30: player attr47 += 0.25; player attr21 += 1; player attr46 = 0 |
+| 31 | Plow | Market1 (84) | 75 | 250 Food, 75 Wood | 81,102 (cần 2) | 31: player attr36 += 75; player attr21 += 1 |
+| 32 | Artisanship | Market1 (84) | 80 | 170 Food, 150 Wood | 107,102 (cần 2) | 32: player attr21 += 1; Soldier-Archer1 (4): range += 1; Soldier-Archer2 (5): range += 1; Soldier-Archer3 (6): range += 1; class ElephantArcher (26): range += 1; class HorseArcher (36): range += 1; class ChariotArcher (23): range += 1; Soldier-Archer1 (4): los += 1; Soldier-Archer2 (5): los += 1; Soldier-Archer3 (6): los += 1; class ? (-1): los += 1; class ? (-1): los += 1; class ? (-1): los += 1; Lumberjack (123): resource_amount += 2; Lumberjack (123): work_rate += 0.2; Watch_Tower (79): los += 1; Sentry_Tower (199): range += 1; Sentry_Tower (199): los += 1; Guard_Tower (69): range += 1; Guard_Tower (69): los += 1; Watch_Tower (79): range += 1; Guard_Tower2 (278): range += 1; Guard_Tower2 (278): los += 1; Boat-War1 (19): range += 1; Boat-War2 (20): range += 1; Boat-War3 (21): range += 1; Boat-War1 (19): los += 1; Boat-War2 (20): los += 1; Boat-War3 (21): los += 1 |
+| 33 | Government | - | 2 | - |  (cần 0) | 33:  |
+| 34 | Nobility | Government_Center (82) | 70 | 175 Food, 120 Gold | 33,102 (cần 2) | 34: class Cavalry (12): hp ×= 1.15; class Chariot (35): hp ×= 1.15; class HorseArcher (36): hp ×= 1.15; class ChariotArcher (23): hp ×= 1.15; player attr21 += 1 |
+| 35 | Engineering | Government_Center (82) | 70 | 200 Food, 100 Wood | 33,103 (cần 2) | 35: class SiegeWeapon (13): range += 2; class SiegeWeapon (13): los += 2; Boat-War5 (277): range += 2; Boat-War5 (277): los += 2; Boat-War4 (250): range += 2; Boat-War4 (250): los += 2; player attr21 += 1 |
+| 36 | Massive Catapult | Siege_Workshop (49) | 150 | 1800 Food, 900 Wood | 54,111,103 (cần 3) | 122: player attr21 += 1; nâng cấp Soldier-Catapult1 (35) → Soldier-Catapult3 (280) |
+| 37 | Alchemy | Government_Center (82) | 100 | 250 Food, 200 Gold | 33,103 (cần 2) | 37: class Archer (0): attack += class 3 +1; Soldier-Catapult1 (35): attack += class 4 +1; nâng cấp Missle-Arrow (9) → Missle-Arrow-Fire (206); nâng cấp Missle-Bolt (204) → Missle-Bolt-Fire (205); nâng cấp Missle-Catapult_Stone (34) → Missle-Catapult_Stone_F (329); Soldier-Chariot2 (41): attack += class 3 +1; Soldier-Cavalry3_Arch (39): attack += class 3 +1; Sentry_Tower (199): attack += class 3 +1; Soldier-El_Archer (25): attack += class 3 +1; player attr21 += 1; Soldier-Balista (11): attack += class 3 +1; class WarBoat (22): attack += class 3 +1; Soldier-Cavalry4 (281): attack += class 3 +1; Soldier-Balista2 (279): attack += class 3 +1; Soldier-Slinger (347): attack += class 3 +1; Soldier-Catapult2 (36): attack += class 4 +1; Soldier-Catapult3 (280): attack += class 4 +1; Soldier-Balista (11): attack += class 3 +1; Soldier-Balista2 (279): attack += class 3 +1; Boat-War4 (250): attack += class 6 +1; Boat-War5 (277): attack += class 6 +1; Watch_Tower (79): attack += class 3 +1; Guard_Tower (69): attack += class 3 +1; Guard_Tower2 (278): attack += class 3 +1; Boat-War6 (360): attack += class 4 +6 |
+| 38 | Advanced Horse Archer | Range1 (87) | 150 | 1750 Food, 800 Gold | 60,49,103 (cần 3) | 124: player attr21 += 1; nâng cấp Soldier-Cavalry3_Arch (39) → Soldier-Cavalry4 (281) |
+| 39 | Storage Pit | - | 2 | - |  (cần 0) | 39:  |
+| 40 | Leather Armor - Soldiers | Storage_Pit1 (103) | 30 | 75 Food | 39,101 (cần 2) | 40: player attr21 += 1; class Infantry (6): armor += class 4 +2; class Phalanx (28): armor += class 4 +2 |
+| 41 | Leather Armor - Archers | Storage_Pit1 (103) | 30 | 100 Food | 39,101 (cần 2) | 41: player attr21 += 1; Soldier-Archer1 (4): armor += class 4 +2; class HorseArcher (36): armor += class 4 +2; class ChariotArcher (23): armor += class 4 +2; class ElephantArcher (26): armor += class 4 +2; Soldier-Archer2 (5): armor += class 4 +2; Soldier-Archer3 (6): armor += class 4 +2 |
+| 42 | Leather Armor Mounted | Storage_Pit1 (103) | 30 | 125 Food | 39,101 (cần 2) | 42: player attr21 += 1; class Cavalry (12): armor += class 4 +2; class Chariot (35): armor += class 4 +2; class WarElephant (24): armor += class 4 +2 |
+| 43 | Scale Armor - Soldiers | Storage_Pit1 (103) | 60 | 100 Food, 50 Gold | 40,102 (cần 2) | 43: player attr21 += 1; class Phalanx (28): armor += class 4 +2; class Infantry (6): armor += class 4 +2 |
+| 44 | Scale Armor - Archers | Storage_Pit1 (103) | 60 | 125 Food, 50 Gold | 41,102 (cần 2) | 44: player attr21 += 1; Soldier-Archer1 (4): armor += class 4 +2; class ChariotArcher (23): armor += class 4 +2; class HorseArcher (36): armor += class 4 +2; class ElephantArcher (26): armor += class 4 +2; Soldier-Archer2 (5): armor += class 4 +2; Soldier-Archer3 (6): armor += class 4 +2 |
+| 45 | Scale Armor - Cavalry | Storage_Pit1 (103) | 60 | 150 Food, 50 Gold | 42,102 (cần 2) | 45: player attr21 += 1; class Cavalry (12): armor += class 4 +2; class Chariot (35): armor += class 4 +2; class WarElephant (24): armor += class 4 +2 |
+| 46 | Tool Working | Storage_Pit1 (103) | 40 | 100 Food | 101,39 (cần 2) | 46: player attr21 += 1; class Chariot (35): attack += class 4 +2; class WarElephant (24): attack += class 4 +0; class Infantry (6): attack += class 4 +2; class Cavalry (12): attack += class 4 +2; class Phalanx (28): attack += class 4 +2 |
+| 47 | Bronze Shield | Storage_Pit1 (103) | 50 | 150 Food, 180 Gold | 102,39 (cần 2) | 47: player attr21 += 1; class Infantry (6): armor += class 3 +1; class Phalanx (28): armor += class 3 +1; class Slinger (39): armor += class 3 +1 |
+| 48 | Chain Mail - Soldiers | Storage_Pit1 (103) | 75 | 125 Food, 100 Gold | 43,103 (cần 2) | 48: player attr21 += 1; class Infantry (6): armor += class 4 +2; class Phalanx (28): armor += class 4 +2 |
+| 49 | Chain Mail - Archers | Storage_Pit1 (103) | 75 | 150 Food, 100 Gold | 44,103 (cần 2) | 49: player attr21 += 1; Soldier-Archer1 (4): armor += class 4 +2; Soldier-Archer2 (5): armor += class 4 +2; Soldier-Archer3 (6): armor += class 4 +2; class ChariotArcher (23): armor += class 4 +2; class ElephantArcher (26): armor += class 4 +2; class HorseArcher (36): armor += class 4 +2 |
+| 50 | Chain Mail - Cavalry | Storage_Pit1 (103) | 75 | 175 Food, 100 Gold | 45,103 (cần 2) | 50: player attr21 += 1; class Chariot (35): armor += class 4 +2; class Cavalry (12): armor += class 4 +2; class WarElephant (24): armor += class 4 +2 |
+| 51 | Metal Working | Storage_Pit1 (103) | 75 | 200 Food, 120 Gold | 46,102 (cần 2) | 51: player attr21 += 1; class Chariot (35): attack += class 4 +2; class WarElephant (24): attack += class 4 +0; class Infantry (6): attack += class 4 +2; class Cavalry (12): attack += class 4 +2; class Phalanx (28): attack += class 4 +2 |
+| 52 | Metalurgy | Storage_Pit1 (103) | 100 | 300 Food, 180 Gold | 51,103 (cần 2) | 52: player attr21 += 1; class Infantry (6): attack += class 4 +3; class Phalanx (28): attack += class 4 +3; class Cavalry (12): attack += class 4 +3; class Chariot (35): attack += class 4 +3; class WarElephant (24): attack += class 4 +0 |
+| 53 | Siege Workshop | - | 2 | - |  (cần 0) | 53: bật Soldier-Catapult1 (35) |
+| 54 | Heavy Catapult | Siege_Workshop (49) | 100 | 300 Food, 250 Wood | 53,103 (cần 2) | 54: nâng cấp Soldier-Catapult1 (35) → Soldier-Catapult2 (36); player attr21 += 1 |
+| 55 | Archery Range | - | 2 | - |  (cần 0) | 55: bật Soldier-Archer1 (4) |
+| 56 | Improved bow | Range1 (87) | 60 | 140 Food, 80 Wood | 55,102 (cần 2) | 56: bật Soldier-Archer2 (5); player attr21 += 1 |
+| 57 | Composit bow | Range1 (87) | 100 | 180 Food, 100 Wood | 56,102 (cần 2) | 57: nâng cấp Soldier-Archer2 (5) → Soldier-Archer3 (6); player attr21 += 1 |
+| 58 | Balista | Siege_Workshop (49) | 0 | - | 53,103 (cần 2) | 58: bật Soldier-Balista (11) |
+| 59 | Chariot Archer | Range1 (87) | 0 | - | 55,102,28 (cần 3) | 59: bật Soldier-Chariot2 (41) |
+| 60 | Horse Archer | Range1 (87) | 0 | - | 55,103 (cần 2) | 60: bật Soldier-Cavalry3_Arch (39) |
+| 61 | Elephant Archer | Range1 (87) | 0 | - | 55,103 (cần 2) | 61: bật Soldier-El_Archer (25) |
+| 62 | Barracks | - | 2 | - |  (cần 0) | 62: bật Soldier-Inf1 (73) |
+| 63 | Axe | Barracks1 (12) | 40 | 100 Food | 62,101 (cần 2) | 63: nâng cấp Soldier-Inf1 (73) → Soldier-Inf2 (74); player attr21 += 1 |
+| 64 | Short Sword | Barracks1 (12) | 50 | 120 Food, 50 Gold | 63,102 (cần 2) | 64: bật Soldier-Inf3 (75); player attr21 += 1 |
+| 65 | Broad Sword | Barracks1 (12) | 80 | 140 Food, 50 Gold | 64,102 (cần 2) | 65: nâng cấp Soldier-Inf3 (75) → Soldier-Inf4 (76); player attr21 += 1 |
+| 66 | Long Sword | Barracks1 (12) | 90 | 160 Food, 50 Gold | 65,103 (cần 2) | 66: nâng cấp Soldier-Inf3 (75) → Soldier-Inf5 (77); player attr21 += 1 |
+| 67 | Stable | - | 2 | - |  (cần 0) | 67: bật Soldier-Scout (299) |
+| 68 | Chariot | Stable (101) | 0 | - | 67,102,28 (cần 3) | 68: bật Soldier-Chariot1 (40) |
+| 69 | Cavalry | Stable (101) | 0 | - | 67,102 (cần 2) | 69: bật Soldier-Cavalry1 (37) |
+| 70 | War Elephant | Stable (101) | 0 | - | 67,103 (cần 2) | 70: bật Soldier-Elephant (46) |
+| 71 | Heavy Cavalry | Stable (101) | 90 | 350 Food, 125 Gold | 67,103 (cần 2) | 71: nâng cấp Soldier-Cavalry1 (37) → Soldier-Cavalry2 (38); player attr21 += 1 |
+| 72 | Academy | - | 2 | - |  (cần 0) | 72: bật Soldier-Phal1 (93) |
+| 73 | Phalanx | Academy (0) | 90 | 300 Food, 100 Gold | 72,103 (cần 2) | 73: nâng cấp Soldier-Phal1 (93) → Soldier-Phal2 (94) |
+| 74 | A01, B01, F01, I01 ->Tool Age | - | 0 | - | 0,10,39,62 (cần 2) | - |
+| 75 | D01, H01, J01 -> Bronze Age | - | 0 | - | 26,55,67 (cần 2) | - |
+| 76 | B3, C1,D1 -> Iron Age | - | 0 | - | 17,33,53,72 (cần 2) | - |
+| 77 | Legion | Barracks1 (12) | 150 | 1400 Food, 600 Gold | 66,20,103 (cần 3) | 123: player attr21 += 1; nâng cấp Soldier-Inf3 (75) → Soldier-Inf6 (282) |
+| 78 | Cataphracts | Stable (101) | 150 | 2000 Food, 850 Gold | 71,52,103 (cần 3) | 126: player attr21 += 1; nâng cấp Soldier-Cavalry1 (37) → Soldier-Cavalry3 (283) |
+| 79 | Centurion | Academy (0) | 150 | 1800 Food, 700 Gold | 73,113,103 (cần 3) | 25: player attr21 += 1; nâng cấp Soldier-Phal1 (93) → Soldier-Phal3 (291) |
+| 80 | Irrigation | Market1 (84) | 100 | 300 Food, 100 Wood | 31,103 (cần 2) | 38: player attr36 += 75; player attr21 += 1 |
+| 81 | Domestication | Market1 (84) | 40 | 200 Food, 50 Wood | 26,101 (cần 2) | 36: player attr36 += 75; player attr21 += 1 |
+| 82 |  | Academy (0) | 0 | - | 0,0,0,0 (cần 0) | 0: bật Boat-Fishing1 (13); bật Boat-Trade1 (15) |
+| 83 |  | Academy (0) | 0 | - | 0,0,0,0 (cần 0) | 0: bật Boat-Fishing1 (13); bật Boat-Trade1 (15) |
+| 84 |  | Academy (0) | 0 | - | 0,0,0,0 (cần 0) | 0: bật Boat-Fishing1 (13); bật Boat-Trade1 (15) |
+| 85 |  | Academy (0) | 0 | - | 0,0,0,0 (cần 0) | 0: bật Boat-Fishing1 (13); bật Boat-Trade1 (15) |
+| 86 |  | Academy (0) | 0 | - | 0,0,0,0 (cần 0) | 0: bật Boat-Fishing1 (13); bật Boat-Trade1 (15) |
+| 87 |  | Academy (0) | 0 | - | 0,0,0,0 (cần 0) | 0: bật Boat-Fishing1 (13); bật Boat-Trade1 (15) |
+| 88 | TC -> Granary | - | 0 | - | 105 (cần 1) | 103: bật Granary (68) |
+| 89 | TC -> Storage Pit | - | 0 | - | 105 (cần 1) | 104: bật Storage_Pit1 (103) |
+| 90 | TC -> Dock | - | 0 | - | 105 (cần 1) | 102: bật Dock_1 (45) |
+| 91 | TC -> Barracks | - | 0 | - | 105 (cần 1) | 101: bật Barracks1 (12) |
+| 92 | Stable+Bronze Age->Academy | - | 0 | - | 102,67 (cần 2) | 74: bật Academy (0) |
+| 93 | Market+Bronze Age->Govt | - | 0 | - | 102,26 (cần 2) | 76: bật Government_Center (82) |
+| 94 | Granary+Tool Age->Market | - | 0 | - | 101,10 (cần 2) | 77: bật Market1 (84) |
+| 95 | Barracks+Tool Age->Range | - | 0 | - | 101,62 (cần 2) | 75: bật Range1 (87) |
+| 96 | Range+Bronze Age->Siege Wkshp | - | 0 | - | 102,55 (cần 2) | 78: bật Siege_Workshop (49) |
+| 97 | Barracks+Tool Age->Stable | - | 0 | - | 101,62 (cần 2) | 79: bật Stable (101) |
+| 98 | Market+Bronze Age->Temple | - | 0 | - | 102,26 (cần 2) | 80: bật Temple1 (104) |
+| 99 |  | Academy (0) | 0 | - | 0,0,0,0 (cần 0) | 0: bật Boat-Fishing1 (13); bật Boat-Trade1 (15) |
+| 100 | Stone Age | - | 0 | - |  (cần 0) | 94: player attr6 = 1; Town_Center1 (109): attr17 = 1; bật Man (83); bật House (70); player attr30 += 8 |
+| 101 | Tool Age | Town_Center1 (109) | 120 | 500 Food | 74,100 (cần 2) | 95: player attr6 = 2; Town_Center1 (109): attr17 = 2; nâng cấp House (70) → House1 (154); player attr21 += 1; player attr30 += 8; Soldier-Scout (299): los += 2 |
+| 102 | Bronze Age | Town_Center1 (109) | 140 | 800 Food | 75,101 (cần 2) | 96: player attr6 = 3; nâng cấp Dock_1 (45) → Dock_2 (133); nâng cấp Market1 (84) → Market2 (116); nâng cấp Town_Center1 (109) → Town_Center2 (71); nâng cấp Barracks1 (12) → Barracks2 (132); House (70): attr17 = 1; nâng cấp Storage_Pit1 (103) → Storage_Pit2 (105); nâng cấp Stable (101) → Stable1 (86); player attr21 += 1; player attr30 += 8; Soldier-Scout (299): los += 2 |
+| 103 | Iron Age | Town_Center1 (109) | 160 | 1000 Food, 800 Gold | 76,102 (cần 2) | 97: player attr6 = 4; Town_Center1 (109): attr17 = 2; Temple1 (104): attr17 = 1; Range1 (87): attr17 = 1; Government_Center (82): attr17 = 1; Dock_1 (45): attr17 = 1; Market1 (84): attr17 = 1; Storage_Pit1 (103): attr17 = 1; Range1 (87): attr17 = 1; House (70): attr17 = 2; player attr21 += 1; Barracks1 (12): attr17 = 1; Granary (68): attr17 = 1; player attr30 += 8; Soldier-Scout (299): los += 2; nâng cấp Man (83) → Man2 (293) |
+| 104 |  | Academy (0) | 0 | - | 0,0,0,0 (cần 0) | 0: bật Boat-Fishing1 (13); bật Boat-Trade1 (15) |
+| 105 | Granary, Storage Pit, Barracks | - | 0 | - |  (cần 0) | 99:  |
+| 106 | Balistics | Government_Center (82) | 60 | 200 Food, 50 Gold | 33,103 (cần 2) | 117: Missle-Arrow (9): targetting = 1; Missle-Bolt (204): targetting = 1; Missle-Bolt-Fire (205): targetting = 1; Missle-Arrow-Fire (206): targetting = 1; Missile-Nuke (249): targetting = 1; Missle-Boat_Stone (368): targetting = 1; player attr21 += 1; Missile-Sling_Bullet (361): targetting = 1; Missle-Catapult_Stone (34): targetting = 1; Missle-Catapult_Stone_F (329): targetting = 1 |
+| 107 | Wood Working | Market1 (84) | 60 | 120 Food, 75 Wood | 26,101 (cần 2) | 106: Lumberjack (123): resource_amount += 2; Lumberjack (123): work_rate += 0.2; Soldier-Archer1 (4): range += 1; Soldier-Archer1 (4): los += 1; Soldier-Archer2 (5): range += 1; Soldier-Archer2 (5): los += 1; Soldier-Archer3 (6): range += 1; Soldier-Archer3 (6): los += 1; class HorseArcher (36): range += 1; class HorseArcher (36): los += 1; class ChariotArcher (23): range += 1; class ChariotArcher (23): los += 1; class ElephantArcher (26): range += 1; class ElephantArcher (26): los += 1; Watch_Tower (79): los += 1; Watch_Tower (79): range += 1; Sentry_Tower (199): range += 1; Sentry_Tower (199): los += 1; Guard_Tower (69): range += 1; Guard_Tower (69): los += 1; Guard_Tower2 (278): los += 1; Guard_Tower2 (278): range += 1; Boat-War1 (19): range += 1; Boat-War2 (20): range += 1; Boat-War3 (21): range += 1; Boat-War1 (19): los += 1; Boat-War2 (20): los += 1; Boat-War3 (21): los += 1; player attr21 += 1 |
+| 108 | Gold Mining | Market1 (84) | 50 | 120 Food, 100 Wood | 26,101 (cần 2) | 107: Miner-Gold (251): resource_amount += 3; Miner-Gold (251): work_rate += 0.3; player attr21 += 1 |
+| 109 | Stone Mining | Market1 (84) | 30 | 100 Food, 50 Stone | 26,101 (cần 2) | 108: Miner-Stone (124): resource_amount += 3; Miner-Stone (124): work_rate += 0.3; player attr21 += 1; Soldier-Slinger (347): range += 1; Soldier-Slinger (347): attack += class 3 +1; Soldier-Slinger (347): los += 1 |
+| 110 | Craftmanship | Market1 (84) | 100 | 240 Food, 200 Wood | 32,103 (cần 2) | 109: player attr21 += 1; Soldier-Archer1 (4): range += 1; class HorseArcher (36): range += 1; class ChariotArcher (23): range += 1; class ElephantArcher (26): range += 1; class HorseArcher (36): los += 1; class ChariotArcher (23): los += 1; class ElephantArcher (26): los += 1; Soldier-Archer2 (5): range += 1; Soldier-Archer2 (5): los += 1; Soldier-Archer3 (6): range += 1; Soldier-Archer3 (6): los += 1; Soldier-Archer1 (4): los += 1; Lumberjack (123): resource_amount += 2; Lumberjack (123): work_rate += 0.2; Sentry_Tower (199): los += 1; Sentry_Tower (199): range += 1; Guard_Tower (69): los += 1; Guard_Tower (69): range += 1; Watch_Tower (79): range += 1; Watch_Tower (79): los += 1; Guard_Tower2 (278): los += 1; Guard_Tower2 (278): range += 1; Boat-War1 (19): range += 1; Boat-War2 (20): range += 1; Boat-War3 (21): range += 1; Boat-War1 (19): los += 1; Boat-War2 (20): los += 1; Boat-War3 (21): los += 1 |
+| 111 | Siege Craft | Market1 (84) | 60 | 190 Food, 100 Stone | 109,103 (cần 2) | 110: class Civilian (4): attack += class 10 -106; Miner-Stone (124): resource_amount += 3; Miner-Stone (124): work_rate += 0.3; player attr21 += 1; Soldier-Slinger (347): attack += class 3 +1; Soldier-Slinger (347): range += 1; Soldier-Slinger (347): los += 1 |
+| 112 | Architecture | Government_Center (82) | 50 | 150 Food, 175 Wood | 33,102 (cần 2) | 111: Builder (118): work_rate ×= 1.5; player attr21 += 1; class Building (3): hp ×= 1.2; class Wall (27): hp ×= 1.2; class ? (-1): attr-1 ×= 0 |
+| 113 | Aristocracy | Government_Center (82) | 60 | 175 Food, 150 Gold | 33,103 (cần 2) | 112: player attr21 += 1; class Phalanx (28): speed += 0.25 |
+| 114 | Writing | Government_Center (82) | 60 | 200 Food, 75 Gold | 33,102 (cần 2) | 113: player attr50 += 1; player attr21 += 1 |
+| 115 | shadow gb->tc | - | 0 | - | 33 (cần 1) | 118: bật Town_Center1 (109) |
+| 116 | shadow gb->wonder | - | 0 | - | 103 (cần 1) | 119: bật Wonder (276) |
+| 117 | Iron Shield | Storage_Pit1 (103) | 75 | 200 Food, 320 Gold | 103,47 (cần 2) | 115: player attr21 += 1; class Infantry (6): armor += class 3 +1; class Phalanx (28): armor += class 3 +1; class Slinger (39): armor += class 3 +1 |
+| 118 | Naval Ram | - | 0 | - | 0,103,5 (cần 3) | 202: bật Boat-War6 (360) |
+| 119 | Medicine | Temple1 (104) | 50 | 150 Gold | 17,103 (cần 2) | 211: player attr21 += 1; player attr56 = 3; player attr56 = 3 |
+| 120 | Martyrdom | Temple1 (104) | 100 | 600 Gold | 17,103 (cần 2) | 212: player attr21 += 1; player attr57 = 1 |
+| 121 | Logistics | Government_Center (82) | 60 | 180 Food, 100 Gold | 33,102 (cần 2) | 200: player attr21 += 1; class Infantry (6): pop/cost(101) = -0.5; class Slinger (39): pop/cost(101) = -0.5 |
+| 122 | Tower Shield | Storage_Pit1 (103) | 100 | 250 Food, 400 Gold | 103,47,117 (cần 3) | 213: player attr21 += 1; class Infantry (6): armor += class 3 +1; class Slinger (39): armor += class 3 +1; class Phalanx (28): armor += class 3 +1 |
+| 123 | Slinger | - | 0 | - | 101 (cần 1) | 201: bật Soldier-Slinger (347) |
+| 124 | Camel | - | 0 | - | 102 (cần 1) | 209: bật Soldier-Camel (338) |
+| 125 | Armored Elephants | Stable (101) | 150 | 1000 Food, 1200 Gold | 67,70,103,117 (cần 4) | 203: player attr21 += 1; nâng cấp Soldier-Elephant (46) → Soldier-Armor_Elephant (345) |
+| 126 | Heavy Chariots | Stable (101) | 150 | 800 Gold, 1200 Wood | 67,68,103,34 (cần 4) | 204: player attr21 += 1; nâng cấp Soldier-Chariot1 (40) → Soldier-Hvy_Chariot (339) |

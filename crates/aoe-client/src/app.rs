@@ -448,7 +448,7 @@ impl AoeApp {
             ));
             return;
         }
-        let cost = self.world.stats.effective_cost(p.civ, kind);
+        let cost = self.world.unit_cost(p.id, kind);
         if !p.resources.can_afford(cost) {
             self.set_notice(format!("Not enough resources for {}", kind.display_name()));
             return;
@@ -2203,7 +2203,7 @@ impl AoeApp {
                         if has_villagers {
                             egui::Grid::new("build_grid").spacing([6.0, 6.0]).show(ui, |ui| {
                                 for (i, &bkind) in UnitKind::buildable_list().iter().enumerate() {
-                                    let c = self.world.stats.effective_cost(p1.civ, bkind);
+                                    let c = self.world.unit_cost(p1.id, bkind);
                                     let hk = build_hotkey_label(bkind);
                                     let check = self.world.can_build(PlayerId::PLAYER1, bkind);
                                     let locked_age = p1.age < bkind.required_age();
@@ -2245,7 +2245,7 @@ impl AoeApp {
                             if bld.is_completed() {
                                 ui.horizontal_wrapped(|ui| {
                                     for &ukind in UnitKind::trainable_at(bld.kind) {
-                                        let c = self.world.stats.effective_cost(p1.civ, ukind);
+                                        let c = self.world.unit_cost(p1.id, ukind);
                                         let locked = p1.age < ukind.required_age();
                                         let hk = if ukind == UnitKind::Villager { " [C]" } else { "" };
                                         let label = if locked {
@@ -2277,7 +2277,9 @@ impl AoeApp {
                                         let lbl = format!(
                                             "Advance: {} [U]\n{}F",
                                             next_age.display_name(),
-                                            p1.age.advance_food_cost() as i32
+                                            self.world
+                                                .age_advance_cost(PlayerId::PLAYER1)
+                                                .map_or(0, |(c, _)| c.food as i32)
                                         );
                                         let btn = ui.add_enabled(can.is_ok(), egui::Button::new(lbl));
                                         if let Err(reason) = can {

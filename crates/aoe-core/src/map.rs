@@ -3,6 +3,7 @@ use crate::types::{PlayerId, UnitKind};
 use glam::Vec2;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use crate::sim::MsvcRand;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -322,9 +323,13 @@ impl TileMap {
     }
 
     /// Generates an authentic Rise of Rome map (`HillCountry` zero-water default, `1..=8` players).
+    /// `map_seed`: `RGE_Map::map_generate2` seed (`srand(seed)` before the RMM runs).
+    /// `placement_edge`: the DAT map's `land_placement_edge` (10 on every RoR land map).
     pub fn generate(
         config: &GameConfig,
         num_tree_variants: usize,
+        map_seed: u32,
+        placement_edge: i32,
     ) -> (Self, Vec<SpawnSpec>, Vec<Vec2>) {
         let size = config.map_size.tiles();
         let mut map = Self::new(size, size);
@@ -332,29 +337,15 @@ impl TileMap {
         let variants = num_tree_variants.max(1);
         let num_players = config.players.len().clamp(1, 8);
 
-        // Compute balanced TC spawn tile top-left corners
-        let mut tc_tiles: Vec<(i32, i32)> = Vec::with_capacity(num_players);
-        if num_players == 1 {
-            let cx = (size as i32 / 2) - 2;
-            tc_tiles.push((cx, cx));
-        } else if num_players == 2 {
-            tc_tiles.push((18, size as i32 - 21));
-            tc_tiles.push((size as i32 - 21, 18));
-        } else {
-            let center = size as f32 * 0.5;
-            let radius = size as f32 * 0.34;
-            let start_ang = rng.gen_range(0.0..std::f32::consts::TAU);
-            for i in 0..num_players {
-                let ang = start_ang + (i as f32) * (std::f32::consts::TAU / num_players as f32);
-                let tx = (center + ang.cos() * radius - 1.5)
-                    .round()
-                    .clamp(14.0, size as f32 - 17.0) as i32;
-                let ty = (center + ang.sin() * radius - 1.5)
-                    .round()
-                    .clamp(14.0, size as f32 - 17.0) as i32;
-                tc_tiles.push((tx, ty));
-            }
-        }
+        // Player land origins (`calc_land_start`, placement type 2); the TC stands on the
+        // origin (RMM object TC: land radius 0..1). TC tile = top-left of its 3x3 footprint.
+        let mut rand = MsvcRand::new(map_seed);
+        let origins =
+            calc_land_start(&mut rand, size as i32, size as i32, placement_edge, num_players);
+        let tc_tiles: Vec<(i32, i32)> = origins
+            .iter()
+            .map(|&(x, y)| ((x - 1).clamp(1, size as i32 - 4), (y - 1).clamp(1, size as i32 - 4)))
+            .collect();
         let player_centers: Vec<Vec2> = tc_tiles
             .iter()
             .map(|&(tx, ty)| Vec2::new(tx as f32 + 1.5, ty as f32 + 1.5))
@@ -730,7 +721,7 @@ impl TileMap {
             };
             let rem = target_forest_tiles.saturating_sub(forest_tiles_placed);
             let avg = (rem / clumps_left).max(45);
-            let min_c = (avg * 7 / 10).max(32);
+            let min_c = (avg * 7 / 10).clamp(32, 147);
             let max_c = (avg * 14 / 10).max(min_c + 8).min(155);
             let want = rng.gen_range(min_c..=max_c);
             let cid = next_clump_id;
@@ -873,6 +864,66 @@ impl TileMap {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// `RGE_RMM_Database_Controller::calc_land_start` for `placement_type == 2` (every player
+/// land in the RoR DAT): random origins outside a central box, at least `radius2` apart.
+/// Keeps the original's quirks: the distance scan always restarts at the first land, and a
+/// clash with the land placed just before moves *that* land to the rejected point.
+pub fn calc_land_start(rand: &mut MsvcRand, width: i32, height: i32, edge: i32, n: usize) -> Vec<(i32, i32)> {
+    let _logged = rand.rand(); // `int random = debug_rand(...)` (logged only)
+    let mut radius2 = (width - edge * 2) as f32 / (n.max(1) as f32).sqrt();
+    if n > 3 && n < 7 {
+        radius2 *= 0.9;
+    } else if n >= 7 {
+        radius2 *= 0.8;
+    }
+    let bound_square = radius2 * radius2;
+    let mut min_x = ((width / 2) as f32 - radius2 * 0.9) as i32;
+    let mut min_y = ((height / 2) as f32 - radius2 * 0.9) as i32;
+    let mut max_x = ((width / 2) as f32 + radius2 * 0.9) as i32;
+    let mut max_y = ((height / 2) as f32 + radius2 * 0.9) as i32;
+    if min_x <= edge {
+        min_x = edge + 1;
+    }
+    if min_y <= edge {
+        min_y = edge + 1;
+    }
+    if max_x >= width - edge - 1 {
+        max_x = width - edge - 2;
+    }
+    if max_y >= height - edge - 1 {
+        max_y = height - edge - 2;
+    }
+    let mut lands = vec![(0i32, 0i32); n];
+    for index in 0..n {
+        // The original loops until it succeeds; cap it so a crowded map cannot hang.
+        for attempt in 0..200_000 {
+            let x = rand.rand() * (width - edge * 2) / 0x7fff + edge;
+            let y = rand.rand() * (height - edge * 2) / 0x7fff + edge;
+            let mut not_done = false;
+            if x > min_x && x < max_x && y > min_y && y < max_y {
+                not_done = true;
+            } else {
+                for index2 in 0..index {
+                    let (px, py) = lands[index2];
+                    let (dx, dy) = ((x - px).abs(), (y - py).abs());
+                    if ((dx * dx + dy * dy) as f32) <= bound_square {
+                        if index2 == index - 1 {
+                            lands[index - 1] = (x, y);
+                        }
+                        not_done = true;
+                        break;
+                    }
+                }
+            }
+            if !not_done || attempt == 199_999 {
+                lands[index] = (x, y);
+                break;
+            }
+        }
+    }
+    lands
+}
+
 fn can_place_forest_tile(
     map: &TileMap,
     occupied_gaia: &[bool],

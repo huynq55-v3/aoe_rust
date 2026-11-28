@@ -77,6 +77,125 @@ pub struct DatTask {
     pub state_building: u8,
 }
 
+/// One `RGE_Effect_Command` (`effects.cpp` load order). Meaning of the fields depends on
+/// `command` (see `RGE_Effects::do_effect` / `TRIBE_Effects::do_effect`):
+/// - 0 set, 4 add, 5 multiply a master-object attribute: `a` = unit id (or -1), `b` = class
+///   (used when `a < 0`), `c` = attribute index, `amount` = value.
+/// - 1 player resource/attribute: `a` = attribute, `b` = 0 set / 1 add.
+/// - 2 enable/disable unit: `a` = unit id, `b` = on/off.
+/// - 3 upgrade unit: copy master `b` into `a`.
+/// - 101 tech cost (no-op in the shipped game), 102 disable tech `amount`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DatEffectCommand {
+    pub command: u8,
+    pub a: i16,
+    pub b: i16,
+    pub c: i16,
+    pub amount: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatEffect {
+    pub id: usize,
+    pub name: String,
+    pub commands: Vec<DatEffectCommand>,
+}
+
+/// One research (`Tech_Tree` in `tech.cpp`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatTech {
+    pub id: usize,
+    pub name: String,
+    pub required_techs: [i16; 4],
+    /// (resource, amount, used flag).
+    pub costs: [(i16, i16, u8); 3],
+    pub required_count: i16,
+    /// Building that researches it (-1: none, e.g. civ/age effects).
+    pub location: i16,
+    pub string_id: i16,
+    pub string_id2: i16,
+    /// Research time in seconds.
+    pub research_time: i16,
+    /// Index into `DatFile::effects`.
+    pub effect: i16,
+    pub track: i16,
+    pub icon: i16,
+    pub button_location: u8,
+}
+
+/// `RGE_Land_Data_Entry` (`rmm_dbct.h`, 0x2C bytes with MSVC padding).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DatRmmLand {
+    pub land_id: i32,
+    pub terrain_type: u8,
+    pub land_avoidance_tiles: i32,
+    pub base_square_radius: i32,
+    pub zone: u8,
+    pub placement_type: u8,
+    pub x: i32,
+    pub y: i32,
+    pub amount_of_land_used_percent: u8,
+    pub by_player_flag: u8,
+    pub radius: i32,
+    pub fade: i32,
+    pub clumpiness_factor: i32,
+}
+
+/// `RGE_Terrain_Data_Entry`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DatRmmTerrain {
+    pub terrain_percent: i32,
+    pub terrain_type: i32,
+    pub clumps: i32,
+    pub spacing: i32,
+    pub base_terrain_type: i32,
+    pub clumpiness_factor: i32,
+}
+
+/// `RGE_Object_Data_Entry` (0x2C bytes).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DatRmmObject {
+    pub obj_id: i32,
+    pub terrain: i32,
+    pub group_flag: u8,
+    pub scale_flag: u8,
+    pub object_number_per_group: i32,
+    pub object_number_variance: i32,
+    pub number_of_groups: i32,
+    pub group_area: i32,
+    pub player_id: i32,
+    pub land_id: i32,
+    pub land_inner_radius: i32,
+    pub land_outer_radius: i32,
+}
+
+/// `RGE_Elevation_Data_Entry`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DatRmmElevation {
+    pub elevation_percent: i32,
+    pub elevation: i32,
+    pub clumps: i32,
+    pub spacing: i32,
+    pub base_terrain_type: i32,
+    pub base_elevation_type: i32,
+}
+
+/// One random-map script from the DAT (`RGE_Map_Data_Entry` + its lists).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatRandomMap {
+    pub map_id: i32,
+    pub map_edge_buffer: [i32; 4],
+    pub map_edge_fade: i32,
+    pub land_placement_edge: i32,
+    pub base_terrain: i32,
+    pub grown_land_percent: i32,
+    pub land_data_id: i32,
+    pub lands: Vec<DatRmmLand>,
+    pub terrains: Vec<DatRmmTerrain>,
+    pub objects: Vec<DatRmmObject>,
+    pub elevations: Vec<DatRmmElevation>,
+}
+
 /// `RGE_Master_Static_Object` fields not in `DatUnit`'s top level (`m_s_obj.cpp` setup).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DatStaticExt {
@@ -240,6 +359,8 @@ pub struct DatCiv {
     pub icon_set: u8,
     pub tech_tree_id: i16,
     pub starting_resources: [f32; 4],
+    /// Every player attribute (`RGE_Master_Player::attributes`), index = `PLAYER_ATTRIBUTE_*`.
+    pub attributes: Vec<f32>,
     pub units: HashMap<i16, DatUnit>,
 }
 
@@ -248,7 +369,10 @@ pub struct DatFile {
     pub version: String,
     pub graphics: HashMap<u16, DatGraphic>,
     pub terrains: Vec<DatTerrain>,
+    pub random_maps: Vec<DatRandomMap>,
+    pub effects: Vec<DatEffect>,
     pub civs: Vec<DatCiv>,
+    pub techs: Vec<DatTech>,
 }
 
 impl DatFile {
@@ -395,14 +519,12 @@ impl DatFile {
             }
         }
 
-        // Locate the Civilization table cleanly at `"Gaia\0"` (after TerrainBlock).
-        let gaia_offset = find_subslice(&data[terrain_block_pos..], b"Gaia\0")
-            .ok_or("Could not locate Gaia civilization table in empires.dat")?
-            + terrain_block_pos;
-        if gaia_offset < 3 {
-            return Err("Invalid Gaia offset in empires.dat".to_string());
-        }
-        r.pos = gaia_offset - 3;
+        // `RGE_Map::RGE_Map(int)`: the map header is read as one 36304-byte block, then
+        // the random-map database (`RGE_RMM_Database_Controller(int)`), then effects
+        // (`RGE_Effects(int)`), master players (civs) and techs (`TRIBE_Tech(int)`).
+        r.pos = terrain_block_pos + 36304;
+        let random_maps = parse_random_maps(&mut r)?;
+        let effects = parse_effects(&mut r)?;
         let num_civs = r.read_u16()? as usize;
 
         let mut civs = Vec::with_capacity(num_civs);
@@ -412,11 +534,13 @@ impl DatFile {
             let res_count = r.read_u16()? as usize;
             let tech_tree_id = r.read_i16()?;
             let mut starting_resources = [0.0f32; 4];
+            let mut attributes = Vec::with_capacity(res_count);
             for ri in 0..res_count {
                 let v = r.read_f32()?;
                 if ri < 4 {
                     starting_resources[ri] = v;
                 }
+                attributes.push(v);
             }
             let icon_set = r.read_u8()?;
             let unit_count = r.read_u16()? as usize;
@@ -439,17 +563,220 @@ impl DatFile {
                 icon_set,
                 tech_tree_id,
                 starting_resources,
+                attributes,
                 units,
             });
+        }
+
+        let techs = parse_techs(&mut r)?;
+        if r.pos != data.len() {
+            return Err(format!(
+                "empires.dat: {} trailing bytes after the tech table",
+                data.len() - r.pos
+            ));
         }
 
         Ok(Self {
             version,
             graphics,
             terrains,
+            random_maps,
+            effects,
             civs,
+            techs,
         })
     }
+}
+
+fn parse_random_maps(r: &mut Reader<'_>) -> Result<Vec<DatRandomMap>, String> {
+    let map_num = r.read_i32()?.max(0) as usize;
+    r.skip(4)?; // pointer
+    // RGE_Map_Data_Entry[map_num] (0x48 each): ids and list counts; the lists follow.
+    let mut headers = Vec::with_capacity(map_num);
+    for _ in 0..map_num {
+        let start = r.pos;
+        let map_id = r.read_i32()?;
+        r.pos = start + 0x48;
+        headers.push(map_id);
+    }
+    let mut maps = Vec::with_capacity(map_num);
+    for map_id in headers {
+        let mut edge = [0i32; 4];
+        for e in &mut edge {
+            *e = r.read_i32()?;
+        }
+        let map_edge_fade = r.read_i32()?;
+        let land_placement_edge = r.read_i32()?;
+        let base_terrain = r.read_i32()?;
+        let grown_land_percent = r.read_i32()?;
+        let land_data_id = r.read_i32()?;
+        let land_num = r.read_i32()?.max(0) as usize;
+        r.skip(4)?;
+        let mut lands = Vec::with_capacity(land_num);
+        for _ in 0..land_num {
+            let s = r.pos;
+            let land_id = r.read_i32()?;
+            let terrain_type = r.read_u8()?;
+            r.pos = s + 8;
+            let land_avoidance_tiles = r.read_i32()?;
+            let base_square_radius = r.read_i32()?;
+            let zone = r.read_u8()?;
+            let placement_type = r.read_u8()?;
+            r.pos = s + 20;
+            let x = r.read_i32()?;
+            let y = r.read_i32()?;
+            let amount_of_land_used_percent = r.read_u8()?;
+            let by_player_flag = r.read_u8()?;
+            r.pos = s + 32;
+            let radius = r.read_i32()?;
+            let fade = r.read_i32()?;
+            let clumpiness_factor = r.read_i32()?;
+            lands.push(DatRmmLand {
+                land_id,
+                terrain_type,
+                land_avoidance_tiles,
+                base_square_radius,
+                zone,
+                placement_type,
+                x,
+                y,
+                amount_of_land_used_percent,
+                by_player_flag,
+                radius,
+                fade,
+                clumpiness_factor,
+            });
+        }
+        let terrain_num = r.read_i32()?.max(0) as usize;
+        r.skip(4)?;
+        let mut terrains = Vec::with_capacity(terrain_num);
+        for _ in 0..terrain_num {
+            terrains.push(DatRmmTerrain {
+                terrain_percent: r.read_i32()?,
+                terrain_type: r.read_i32()?,
+                clumps: r.read_i32()?,
+                spacing: r.read_i32()?,
+                base_terrain_type: r.read_i32()?,
+                clumpiness_factor: r.read_i32()?,
+            });
+        }
+        let object_num = r.read_i32()?.max(0) as usize;
+        r.skip(4)?;
+        let mut objects = Vec::with_capacity(object_num);
+        for _ in 0..object_num {
+            let s = r.pos;
+            let obj_id = r.read_i32()?;
+            let terrain = r.read_i32()?;
+            let group_flag = r.read_u8()?;
+            let scale_flag = r.read_u8()?;
+            r.pos = s + 12;
+            objects.push(DatRmmObject {
+                obj_id,
+                terrain,
+                group_flag,
+                scale_flag,
+                object_number_per_group: r.read_i32()?,
+                object_number_variance: r.read_i32()?,
+                number_of_groups: r.read_i32()?,
+                group_area: r.read_i32()?,
+                player_id: r.read_i32()?,
+                land_id: r.read_i32()?,
+                land_inner_radius: r.read_i32()?,
+                land_outer_radius: r.read_i32()?,
+            });
+        }
+        let elevation_num = r.read_i32()?.max(0) as usize;
+        r.skip(4)?;
+        let mut elevations = Vec::with_capacity(elevation_num);
+        for _ in 0..elevation_num {
+            elevations.push(DatRmmElevation {
+                elevation_percent: r.read_i32()?,
+                elevation: r.read_i32()?,
+                clumps: r.read_i32()?,
+                spacing: r.read_i32()?,
+                base_terrain_type: r.read_i32()?,
+                base_elevation_type: r.read_i32()?,
+            });
+        }
+        maps.push(DatRandomMap {
+            map_id,
+            map_edge_buffer: edge,
+            map_edge_fade,
+            land_placement_edge,
+            base_terrain,
+            grown_land_percent,
+            land_data_id,
+            lands,
+            terrains,
+            objects,
+            elevations,
+        });
+    }
+    Ok(maps)
+}
+
+fn parse_effects(r: &mut Reader<'_>) -> Result<Vec<DatEffect>, String> {
+    let n = r.read_i32()?.max(0) as usize;
+    let mut effects = Vec::with_capacity(n);
+    for id in 0..n {
+        let name = r.read_cstr(31)?;
+        let cnt = r.read_i16()?.max(0) as usize;
+        let mut commands = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            commands.push(DatEffectCommand {
+                command: r.read_u8()?,
+                a: r.read_i16()?,
+                b: r.read_i16()?,
+                c: r.read_i16()?,
+                amount: r.read_f32()?,
+            });
+        }
+        effects.push(DatEffect { id, name, commands });
+    }
+    Ok(effects)
+}
+
+fn parse_techs(r: &mut Reader<'_>) -> Result<Vec<DatTech>, String> {
+    let n = r.read_i16()?.max(0) as usize;
+    let mut techs = Vec::with_capacity(n);
+    for id in 0..n {
+        let mut required_techs = [0i16; 4];
+        for t in &mut required_techs {
+            *t = r.read_i16()?;
+        }
+        let mut costs = [(0i16, 0i16, 0u8); 3];
+        for c in &mut costs {
+            *c = (r.read_i16()?, r.read_i16()?, r.read_u8()?);
+        }
+        let required_count = r.read_i16()?;
+        let location = r.read_i16()?;
+        let string_id = r.read_i16()?;
+        let string_id2 = r.read_i16()?;
+        let research_time = r.read_i16()?;
+        let effect = r.read_i16()?;
+        let track = r.read_i16()?;
+        let icon = r.read_i16()?;
+        let button_location = r.read_u8()?;
+        r.skip(12)?; // help string, help page, hotkey
+        let name_len = r.read_i16()?.max(0) as usize;
+        let name = r.read_cstr(name_len)?;
+        techs.push(DatTech {
+            id,
+            name,
+            required_techs,
+            costs,
+            required_count,
+            location,
+            string_id,
+            string_id2,
+            research_time,
+            effect,
+            track,
+            icon,
+            button_location,
+        });
+    }
+    Ok(techs)
 }
 
 fn parse_unit(r: &mut Reader<'_>) -> Result<DatUnit, String> {
@@ -723,10 +1050,6 @@ fn parse_unit(r: &mut Reader<'_>) -> Result<DatUnit, String> {
     })
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -819,5 +1142,26 @@ mod tests {
         let compressed = enc.finish().unwrap();
         let err = DatFile::from_compressed_bytes(&compressed).unwrap_err();
         assert!(err.contains("Unsupported DAT version"));
+    }
+
+    /// Full sequential parse of the installed RoR DAT (skipped when the file is absent).
+    #[test]
+    fn parses_installed_dat_to_the_end() {
+        let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join("AOE1/data2/empires.dat");
+        if !path.exists() {
+            return;
+        }
+        let dat = DatFile::load_file(&path).unwrap();
+        assert_eq!(dat.civs[0].name, "Gaia");
+        assert!(!dat.random_maps.is_empty());
+        assert!(!dat.effects.is_empty());
+        assert!(!dat.techs.is_empty());
+        for t in &dat.techs {
+            assert!(t.effect < dat.effects.len() as i16, "{t:?}");
+        }
+        for c in &dat.civs {
+            assert!(c.tech_tree_id < dat.effects.len() as i16);
+        }
     }
 }

@@ -7,7 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub use dat::{
-    DatBuildingExt, DatCiv, DatCombatExt, DatCost, DatFile, DatGraphic, DatMissileExt,
+    DatBuildingExt, DatCiv, DatCombatExt, DatCost, DatEffect, DatEffectCommand, DatFile,
+    DatGraphic, DatMissileExt, DatRandomMap, DatRmmElevation, DatRmmLand, DatRmmObject,
+    DatRmmTerrain, DatTech,
     DatMovingExt, DatStaticExt, DatTask, DatTerrain, DatUnit, ElevationGraphic, GraphicDelta,
 };
 pub use drs::DrsArchive;

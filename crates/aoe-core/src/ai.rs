@@ -101,7 +101,7 @@ impl ScriptedAi {
         {
             if villagers.len() < self.target_villagers
                 && p.pop < p.pop_cap
-                && res.can_afford(world.stats.effective_cost(p.civ, UnitKind::Villager))
+                && res.can_afford(world.unit_cost(p.id, UnitKind::Villager))
             {
                 cmds.push((
                     self.player,
@@ -204,10 +204,10 @@ impl ScriptedAi {
                 && world.entity(br).is_some_and(|b| b.train_queue.len() < 2)
             {
                 let unit = if p.age >= Age::Tool
-                    && res.can_afford(world.stats.effective_cost(p.civ, UnitKind::Axeman))
+                    && res.can_afford(world.unit_cost(p.id, UnitKind::Axeman))
                 {
                     Some(UnitKind::Axeman)
-                } else if res.can_afford(world.stats.effective_cost(p.civ, UnitKind::Clubman)) {
+                } else if res.can_afford(world.unit_cost(p.id, UnitKind::Clubman)) {
                     Some(UnitKind::Clubman)
                 } else {
                     None
@@ -226,10 +226,10 @@ impl ScriptedAi {
                 && world.entity(ar).is_some_and(|b| b.train_queue.len() < 2)
             {
                 let unit = if p.age >= Age::Bronze
-                    && res.can_afford(world.stats.effective_cost(p.civ, UnitKind::ChariotArcher))
+                    && res.can_afford(world.unit_cost(p.id, UnitKind::ChariotArcher))
                 {
                     Some(UnitKind::ChariotArcher)
-                } else if res.can_afford(world.stats.effective_cost(p.civ, UnitKind::Bowman)) {
+                } else if res.can_afford(world.unit_cost(p.id, UnitKind::Bowman)) {
                     Some(UnitKind::Bowman)
                 } else {
                     None
@@ -246,7 +246,7 @@ impl ScriptedAi {
             }
             if let Some(&st_id) = stables.first()
                 && world.entity(st_id).is_some_and(|b| b.train_queue.len() < 2)
-                && res.can_afford(world.stats.effective_cost(p.civ, UnitKind::Scout))
+                && res.can_afford(world.unit_cost(p.id, UnitKind::Scout))
                 && p.age == Age::Tool
             {
                 cmds.push((

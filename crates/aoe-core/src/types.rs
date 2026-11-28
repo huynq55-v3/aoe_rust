@@ -530,6 +530,102 @@ pub struct UnitStatsTable {
     pub tree_variant_graphics: Vec<i16>,
     pub felled_tree_graphic: i16,
     civ_buildings: HashMap<(u8, UnitKind, bool), i16>, // (civ_id, kind, is_tool_or_higher) -> graphic_id
+    /// Villager work rates from the task masters (after effects for a player's table).
+    pub work: VillagerWork,
+}
+
+/// Gathering and building rates of the villager task masters: `work_rate × task.work_val1`
+/// per second (`act_gath.cpp` state 7) and carry capacity (`attribute_max_amount`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkRate {
+    pub rate: f32,
+    pub capacity: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VillagerWork {
+    pub forage: WorkRate,
+    pub hunt: WorkRate,
+    pub wood: WorkRate,
+    pub stone: WorkRate,
+    pub gold: WorkRate,
+    pub farm: WorkRate,
+    /// Builder (118) `work_rate`; build progress speed multiplier.
+    pub build: f32,
+    /// Farm (50) production rate (`RGE_Action_Make`): a farm makes food at this rate into a
+    /// small stock the farmer takes from, so the farmer never gathers faster than this.
+    pub farm_make_rate: f32,
+    /// `PLAYER_ATTRIBUTE` 36: food a farm yields in total.
+    pub farm_food: f32,
+}
+
+impl Default for VillagerWork {
+    /// Values of the RoR DAT (all civs) before effects.
+    fn default() -> Self {
+        let w = |rate| WorkRate { rate, capacity: 10.0 };
+        Self {
+            forage: w(0.45),
+            hunt: w(0.45),
+            wood: w(0.55),
+            stone: w(0.45),
+            gold: w(0.45),
+            farm: w(0.45),
+            build: 1.0,
+            farm_make_rate: 0.4,
+            farm_food: 250.0,
+        }
+    }
+}
+
+impl VillagerWork {
+    /// Reads the task masters of `units` (a civ table or a player's effect-modified copy).
+    pub fn from_masters(units: &HashMap<i16, aoe_assets::DatUnit>, farm_food: Option<f32>) -> Self {
+        let mut w = Self::default();
+        let read = |id: i16, action: &[i16], fallback: WorkRate| -> WorkRate {
+            let Some(u) = units.get(&id) else { return fallback };
+            let val1 = u
+                .tasks
+                .iter()
+                .find(|t| action.contains(&t.action_type) && t.attribute_types[0] >= 0)
+                .map_or(1.0, |t| t.work_val1);
+            WorkRate {
+                rate: u.moving_ext.work_rate * val1,
+                capacity: if u.resource_capacity > 0 { u.resource_capacity as f32 } else { fallback.capacity },
+            }
+        };
+        w.forage = read(120, &[5], w.forage);
+        w.hunt = read(122, &[110, 5], w.hunt);
+        w.wood = read(123, &[110, 5], w.wood);
+        w.stone = read(124, &[5], w.stone);
+        w.gold = read(251, &[5], w.gold);
+        w.farm = read(259, &[5], w.farm);
+        if let Some(b) = units.get(&118) {
+            w.build = b.moving_ext.work_rate;
+        }
+        if let Some(f) = units.get(&50) {
+            let val1 = f.tasks.iter().find(|t| t.action_type == 21).map_or(1.0, |t| t.work_val1);
+            w.farm_make_rate = f.moving_ext.work_rate * val1;
+        }
+        if let Some(ff) = farm_food {
+            w.farm_food = ff;
+        }
+        w
+    }
+
+    pub fn for_resource(&self, res: ResourceType, from_hunt: bool, from_farm: bool) -> WorkRate {
+        if from_hunt {
+            return self.hunt;
+        }
+        if from_farm {
+            return WorkRate { rate: self.farm.rate.min(self.farm_make_rate), capacity: self.farm.capacity };
+        }
+        match res {
+            ResourceType::Food => self.forage,
+            ResourceType::Wood => self.wood,
+            ResourceType::Stone => self.stone,
+            ResourceType::Gold => self.gold,
+        }
+    }
 }
 
 impl UnitStatsTable {
@@ -546,62 +642,7 @@ impl UnitStatsTable {
                 if let Some(civ) = dat.civs.get(civ_idx)
                     && let Some(u) = civ.units.get(&kind.dat_id())
                 {
-                    if u.hp > 0 {
-                        st.max_hp = u.hp as f32;
-                    }
-                    if u.speed > 0.0 {
-                        st.speed = u.speed;
-                    }
-                    if u.los > 0.0 {
-                        st.los = u.los;
-                    }
-                    if u.max_range > 0.0 {
-                        st.range = u.max_range;
-                    }
-                    if u.reload_time > 0.0 {
-                        st.reload_time = u.reload_time;
-                    }
-                    if u.standing_graphic >= 0 {
-                        st.standing_graphic = u.standing_graphic;
-                    }
-                    if u.walking_graphic >= 0 {
-                        st.walking_graphic = u.walking_graphic;
-                    }
-                    if u.running_graphic >= 0 {
-                        st.running_graphic = u.running_graphic;
-                    }
-                    if u.attack_graphic >= 0 {
-                        st.attack_graphic = u.attack_graphic;
-                    }
-                    if u.dying_graphic >= 0 {
-                        st.dying_graphic = u.dying_graphic;
-                    }
-                    if u.construction_graphic >= 0 {
-                        st.construction_graphic = u.construction_graphic;
-                    }
-                    let dat_atk = u
-                        .attacks
-                        .iter()
-                        .filter(|&&(cls, val)| (cls == 3 || cls == 4 || cls == 12) && val > 0)
-                        .map(|&(_, val)| val as f32)
-                        .max_by(|a, b| a.total_cmp(b));
-                    if let Some(a) = dat_atk {
-                        st.attack = st.attack.max(a);
-                    }
-                    if !kind.is_building() && u.train_time > 0 {
-                        st.train_time_sec = u.train_time as f32;
-                    }
-                    if (kind.is_gaia_resource() || kind.is_wildlife())
-                        && u.resource_storages[0].amount > 0.0
-                    {
-                        st.initial_resource = u.resource_storages[0].amount;
-                    }
-                    let parsed_cost = parse_dat_cost(u);
-                    if parsed_cost.food + parsed_cost.wood + parsed_cost.gold + parsed_cost.stone
-                        > 0.0
-                    {
-                        st.cost = parsed_cost;
-                    }
+                    apply_dat_unit(&mut st, u, kind);
                 }
             }
             entries.push(st);
@@ -710,13 +751,36 @@ impl UnitStatsTable {
             }
         }
 
+        let work = dat
+            .and_then(|d| d.civs.get(1))
+            .map_or_else(VillagerWork::default, |c| {
+                VillagerWork::from_masters(&c.units, c.attributes.get(crate::tech::attr::FARM_FOOD).copied())
+            });
+
         Self {
             entries,
             villager_roles,
             tree_variant_graphics,
             felled_tree_graphic,
             civ_buildings,
+            work,
         }
+    }
+
+    /// This table with a player's effect-modified masters applied (civ bonus, techs).
+    /// Gaia resources and wildlife keep the Gaia values.
+    pub fn for_player(&self, tech: &crate::tech::PlayerTech) -> Self {
+        let mut t = self.clone();
+        for (i, kind) in UnitKind::ALL.iter().copied().enumerate() {
+            if kind.is_gaia_resource() || kind.is_wildlife() {
+                continue;
+            }
+            if let Some(u) = tech.master(kind.dat_id()) {
+                apply_dat_unit(&mut t.entries[i], u, kind);
+            }
+        }
+        t.work = VillagerWork::from_masters(&tech.masters, Some(tech.attribute(crate::tech::attr::FARM_FOOD)));
+        t
     }
 
     pub fn get(&self, kind: UnitKind) -> &UnitStats {
@@ -748,41 +812,9 @@ impl UnitStatsTable {
         self.get(kind).standing_graphic
     }
 
-    /// Computes effective training/building cost including civilization bonuses.
-    pub fn effective_cost(&self, civ: CivId, kind: UnitKind) -> Resources {
-        let mut c = self.get(kind).cost;
-        let b = civ.bonus();
-        if kind == UnitKind::Villager
-            && let Some(fc) = b.villager_food_cost
-        {
-            c.food = fc;
-        }
-        if kind.is_building() {
-            c.wood = (c.wood * b.building_wood_cost_mult).round();
-        }
-        if kind.is_cavalry() {
-            c.food = (c.food * b.cavalry_cost_mult).round();
-            c.gold = (c.gold * b.cavalry_cost_mult).round();
-        }
-        c
-    }
-
-    pub fn effective_max_hp(&self, civ: CivId, kind: UnitKind) -> f32 {
-        let base = self.get(kind).max_hp;
-        let b = civ.bonus();
-        if kind == UnitKind::Villager {
-            base + b.villager_hp_bonus
-        } else if kind.is_infantry() {
-            base + b.infantry_hp_bonus
-        } else if kind.is_cavalry() {
-            (base * b.cavalry_hp_mult).round()
-        } else if kind.is_chariot() {
-            (base * b.chariot_hp_mult).round()
-        } else if kind == UnitKind::WatchTower {
-            (base * b.tower_hp_mult).round()
-        } else {
-            base
-        }
+    /// Training/building cost (from this table; use the player's table for civ effects).
+    pub fn cost(&self, kind: UnitKind) -> Resources {
+        self.get(kind).cost
     }
 }
 
@@ -844,6 +876,66 @@ fn fallback_villager_role(role: VillagerRole) -> VillagerTaskGraphics {
             carrying: 829,
             dying: 149,
         },
+    }
+}
+
+/// Copies the DAT master `u`'s values into `st` (`kind`'s stats).
+fn apply_dat_unit(st: &mut UnitStats, u: &aoe_assets::DatUnit, kind: UnitKind) {
+    if u.hp > 0 {
+        st.max_hp = u.hp as f32;
+    }
+    if u.speed > 0.0 {
+        st.speed = u.speed;
+    }
+    if u.los > 0.0 {
+        st.los = u.los;
+    }
+    if u.max_range > 0.0 {
+        st.range = u.max_range;
+    }
+    if u.reload_time > 0.0 {
+        st.reload_time = u.reload_time;
+    }
+    if u.standing_graphic >= 0 {
+        st.standing_graphic = u.standing_graphic;
+    }
+    if u.walking_graphic >= 0 {
+        st.walking_graphic = u.walking_graphic;
+    }
+    if u.running_graphic >= 0 {
+        st.running_graphic = u.running_graphic;
+    }
+    if u.attack_graphic >= 0 {
+        st.attack_graphic = u.attack_graphic;
+    }
+    if u.dying_graphic >= 0 {
+        st.dying_graphic = u.dying_graphic;
+    }
+    if u.construction_graphic >= 0 {
+        st.construction_graphic = u.construction_graphic;
+    }
+    let dat_atk = u
+        .attacks
+        .iter()
+        .filter(|&&(cls, val)| (cls == 3 || cls == 4 || cls == 12) && val > 0)
+        .map(|&(_, val)| val as f32)
+        .max_by(|a, b| a.total_cmp(b));
+    if let Some(a) = dat_atk {
+        st.attack = a;
+    }
+    if !kind.is_building() && u.train_time > 0 {
+        st.train_time_sec = u.train_time as f32;
+    }
+    if (kind.is_gaia_resource() || kind.is_wildlife())
+        && u.resource_storages[0].amount > 0.0
+    {
+        st.initial_resource = u.resource_storages[0].amount;
+    }
+    let parsed_cost = parse_dat_cost(u);
+    if parsed_cost.food + parsed_cost.wood + parsed_cost.gold + parsed_cost.stone
+        > 0.0
+    {
+        st.cost = parsed_cost;
     }
 }
 

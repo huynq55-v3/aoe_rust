@@ -10,7 +10,9 @@ use crate::types::{
     VillagerRole,
 };
 use crate::sim::{AiSchedule, MsvcRand, Notify, SimClock, ai_seed};
-use aoe_assets::DatFile;
+use crate::tech::PlayerTech;
+use aoe_assets::{DatEffect, DatFile, DatTech};
+use std::sync::Arc;
 use glam::Vec2;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -149,6 +151,10 @@ pub struct Projectile {
     pub target_pos: Vec2,
     pub target_entity: Option<EntityId>,
     pub damage: f32,
+    /// Launcher's master id: `RGE_Action_Missile` calls the launcher's `do_attack`, so the
+    /// hit uses the launcher's weapons (owner's current master).
+    #[serde(default = "no_master")]
+    pub src_master: i16,
     pub speed: f32,
     pub progress: f32,
     pub arc_height: f32,
@@ -186,8 +192,7 @@ impl PlayerState {
     }
 
     fn new(id: PlayerId, is_human: bool, civ: CivId, color_idx: u8, team: u8) -> Self {
-        let mut resources = Resources::starting();
-        resources.gold += civ.bonus().starting_gold_bonus;
+        let resources = Resources::starting();
         Self {
             id,
             is_human,
@@ -209,7 +214,16 @@ pub struct World {
     pub config: GameConfig,
     pub map: TileMap,
     pub fog: FogOfWar,
+    /// Base stats (DAT civ 1 / Gaia, no effects). Gameplay reads `stats_for(owner)`.
     pub stats: UnitStatsTable,
+    /// Per-player master objects with effects applied (empty without a DAT).
+    pub tech: Vec<PlayerTech>,
+    /// Per-player stats derived from `tech` (index = player id; 0 = Gaia).
+    pub pstats: Vec<UnitStatsTable>,
+    /// DAT effect and tech tables (shared, read-only).
+    effects: Arc<Vec<DatEffect>>,
+    /// DAT techs (`TRIBE_Tech`).
+    techs: Arc<Vec<DatTech>>,
     pub players: Vec<PlayerState>, // 0 = Gaia, 1..=N = active players
     pub entities: Vec<Entity>,
     pub projectiles: Vec<Projectile>,
@@ -267,6 +281,8 @@ struct PendingDmg {
     target: EntityId,
     attacker: EntityId,
     amount: f32,
+    /// Attacker's master id (weapons are read from the owner's master at hit time).
+    src_master: i16,
 }
 
 /// Missile fired by an object's update, created right after it.
@@ -278,6 +294,11 @@ struct PendingProj {
     target_id: EntityId,
     damage: f32,
     slp_id: u32,
+    src_master: i16,
+}
+
+fn no_master() -> i16 {
+    -1
 }
 
 #[derive(Clone, Copy)]
@@ -289,18 +310,35 @@ enum ObjRef {
 impl World {
     pub fn new(config: GameConfig, dat: Option<&DatFile>) -> Self {
         let stats = UnitStatsTable::from_dat(dat);
-        let (map, spawns, player_spawns) =
-            TileMap::generate(&config, stats.tree_variant_graphics.len());
         let num_players = config.players.len().clamp(1, 8);
+        // `TRIBE_Game::start_game`: srand(game seed), random civs from that stream; with no
+        // explicit map seed `map_generate2` takes `rand()` as the map seed.
+        let mut game_rand = MsvcRand::new(crate::sim::srand_seed(config.seed));
+        let civs: Vec<CivId> = config
+            .players
+            .iter()
+            .take(num_players)
+            .map(|slot| slot.civ.resolve(&mut game_rand))
+            .collect();
+        let map_seed = game_rand.rand() as u32;
+        let placement_edge = dat
+            .and_then(|d| d.random_maps.get(config.map_type.dat_index()))
+            .map_or(10, |m| m.land_placement_edge);
+        let (map, spawns, player_spawns) = TileMap::generate(
+            &config,
+            stats.tree_variant_graphics.len(),
+            map_seed,
+            placement_edge,
+        );
         let fog = FogOfWar::new(map.width, map.height, num_players, config.reveal_mode);
         let spatial = SpatialGrid::new(map.width, map.height);
 
         let config_seed = config.seed;
-        let mut rng = ChaCha8Rng::seed_from_u64(config.seed ^ 0xA0E1_C100_5EED);
+        let rng = ChaCha8Rng::seed_from_u64(config.seed ^ 0xA0E1_C100_5EED);
         let mut players = Vec::with_capacity(num_players + 1);
         players.push(PlayerState::gaia());
         for (i, slot) in config.players.iter().take(num_players).enumerate() {
-            let civ = slot.civ.resolve(&mut rng);
+            let civ = civs[i];
             players.push(PlayerState::new(
                 PlayerId((i + 1) as u8),
                 slot.is_human,
@@ -308,6 +346,30 @@ impl World {
                 slot.color_idx,
                 slot.team,
             ));
+        }
+
+        // `RGE_Player::RGE_Player` copies the civ's master table; `TRIBE_World::new_game`
+        // then applies the civ effect (`tribe_effect`) to every non-Gaia player
+        // (`tworld.cpp:798`), or effect 210 with "full tech tree".
+        let mut tech = Vec::new();
+        let mut pstats = Vec::with_capacity(players.len());
+        let mut effects = Vec::new();
+        let mut techs = Vec::new();
+        if let Some(dat) = dat {
+            effects = dat.effects.clone();
+            techs = dat.techs.clone();
+            for p in &players {
+                let civ_idx = if p.id.is_gaia() { 0 } else { p.civ.dat_civ_index() };
+                let mut t = PlayerTech::new(dat, civ_idx);
+                if !p.id.is_gaia() {
+                    let eff = if config.full_tech_tree { 210 } else { dat.civs[civ_idx.min(dat.civs.len() - 1)].tech_tree_id };
+                    t.do_effect(&dat.effects, eff);
+                }
+                pstats.push(if p.id.is_gaia() { stats.clone() } else { stats.for_player(&t) });
+                tech.push(t);
+            }
+        } else {
+            pstats = vec![stats.clone(); players.len()];
         }
 
         let first_team = players.get(1).map(|p| p.team).unwrap_or(1);
@@ -322,6 +384,10 @@ impl World {
             map,
             fog,
             stats,
+            tech,
+            pstats,
+            effects: Arc::new(effects),
+            techs: Arc::new(techs),
             players,
             entities: Vec::with_capacity(spawns.len() + 64),
             projectiles: Vec::new(),
@@ -387,6 +453,97 @@ impl World {
             * 0.001
     }
 
+    /// Stats of `owner`'s units (civ effects and researched techs applied).
+    pub fn stats_for(&self, owner: PlayerId) -> &UnitStatsTable {
+        self.pstats.get(owner.0 as usize).unwrap_or(&self.stats)
+    }
+
+    /// Training/building cost for `owner`.
+    pub fn unit_cost(&self, owner: PlayerId, kind: UnitKind) -> Resources {
+        self.stats_for(owner).cost(kind)
+    }
+
+    /// Master id of an entity's current master (`RGE_Static_Object::master_obj`).
+    fn master_id(e: &Entity) -> i16 {
+        if e.kind == UnitKind::Villager {
+            match e.villager_role {
+                VillagerRole::Miner if e.carry_type == Some(ResourceType::Gold) => 251,
+                r => r.dat_id(),
+            }
+        } else {
+            e.kind.dat_id()
+        }
+    }
+
+    /// Applies DAT effect `effect_id` to `owner` (`RGE_Effects::do_effect`): updates the
+    /// player's masters and stats, then rescales live objects' HP keeping their HP ratio
+    /// (`RGE_Static_Object::modify*` / `copy_obj`).
+    pub fn do_effect(&mut self, owner: PlayerId, effect_id: i16) {
+        let pi = owner.0 as usize;
+        if pi >= self.tech.len() {
+            return;
+        }
+        let effects = Arc::clone(&self.effects);
+        self.tech[pi].do_effect(&effects, effect_id);
+        let new_stats = self.stats.for_player(&self.tech[pi]);
+        for e in self.entities.iter_mut().filter(|e| e.owner == owner && !e.is_dying()) {
+            let old_max = e.max_hp;
+            let new_max = new_stats.get(e.kind).max_hp;
+            if old_max > 0.0 && new_max != old_max {
+                e.hp = ((e.hp * new_max / old_max) as i32 as f32).max(1.0);
+                e.max_hp = new_max;
+            }
+        }
+        self.pstats[pi] = new_stats;
+    }
+
+    /// DAT tech that advances `owner` to `age` (player attributes 25 / 23 / 24 hold the
+    /// Tool / Bronze / Iron age tech ids).
+    fn age_tech(&self, owner: PlayerId, age: Age) -> Option<&DatTech> {
+        let t = self.tech.get(owner.0 as usize)?;
+        let slot = match age {
+            Age::Tool => crate::tech::attr::TOOL_AGE_TECH,
+            Age::Bronze => crate::tech::attr::BRONZE_AGE_TECH,
+            // The engine has no Iron age yet (`IRON_AGE_TECH` = attribute 24).
+            Age::Stone => return None,
+        };
+        self.techs.get(t.attribute(slot) as usize)
+    }
+
+    /// Cost and research time (s) of advancing `owner` from its current age.
+    pub fn age_advance_cost(&self, owner: PlayerId) -> Option<(Resources, f32)> {
+        let cur = self.player(owner).age;
+        let next = cur.next()?;
+        if let Some(t) = self.age_tech(owner, next) {
+            let mut c = Resources::default();
+            for &(res, amount, used) in &t.costs {
+                if used == 0 {
+                    continue;
+                }
+                let a = amount as f32;
+                match res {
+                    0 => c.food += a,
+                    1 => c.wood += a,
+                    2 => c.stone += a,
+                    3 => c.gold += a,
+                    _ => {}
+                }
+            }
+            return Some((c, t.research_time as f32));
+        }
+        Some((
+            Resources { food: cur.advance_food_cost(), ..Default::default() },
+            cur.research_ticks() as f32 / crate::types::TICK_RATE,
+        ))
+    }
+
+    /// Age reached: run the age tech's effect (building upgrades, scout LOS, ...).
+    fn on_age_reached(&mut self, owner: PlayerId, age: Age) {
+        if let Some(effect) = self.age_tech(owner, age).map(|t| t.effect) {
+            self.do_effect(owner, effect);
+        }
+    }
+
     pub fn num_players(&self) -> usize {
         self.players.len().saturating_sub(1)
     }
@@ -429,12 +586,7 @@ impl World {
         let id = EntityId(self.next_entity_id);
         self.next_entity_id += 1;
 
-        let max_hp = if owner.is_gaia() {
-            self.stats.get(kind).max_hp
-        } else {
-            let civ = self.player(owner).civ;
-            self.stats.effective_max_hp(civ, kind)
-        };
+        let max_hp = self.stats_for(owner).get(kind).max_hp;
         let initial_hp = if kind.is_building() && build_progress < 1.0 {
             (max_hp * 0.1).max(10.0)
         } else {
@@ -442,7 +594,8 @@ impl World {
         };
         let mut initial_res = self.stats.get(kind).initial_resource;
         if kind == UnitKind::Farm && !owner.is_gaia() {
-            initial_res += self.player(owner).civ.bonus().farm_food_bonus;
+            // Player attribute 36 (250, +civ effects), `RGE_Action_Make`.
+            initial_res = self.stats_for(owner).work.farm_food;
         } else if kind == UnitKind::Tree && variant < 5 {
             // Forest trees hold 40 wood, open/straggler trees hold 75 wood
             initial_res = 40.0;
@@ -522,7 +675,7 @@ impl World {
                 return Err("Requires Market");
             }
         }
-        let cost = self.stats.effective_cost(p.civ, kind);
+        let cost = self.unit_cost(p.id, kind);
         if !p.resources.can_afford(cost) {
             return Err("Not enough resources");
         }
@@ -537,8 +690,8 @@ impl World {
         if p.researching_age.is_some() {
             return Err("Age advance already in progress");
         }
-        let cost = p.age.advance_food_cost();
-        if p.resources.food < cost {
+        let (cost, _) = self.age_advance_cost(player).unwrap_or_default();
+        if !p.resources.can_afford(cost) {
             return Err("Need more Food to advance age");
         }
         let qual_count = self
@@ -755,7 +908,7 @@ impl World {
             && kind.is_military()
             && (!self.config.bronze_age_combat_only || self.player(owner).age >= Age::Bronze)
         {
-            let los = self.stats.get(kind).los + self.player(owner).civ.bonus().los_bonus;
+            let los = self.stats_for(owner).get(kind).los;
             let pos = self.entities[idx].pos;
             if let Some(enemy_id) = self.find_nearest_enemy(owner, pos, los, nearby_buf) {
                 self.entities[idx].state = EntityState::AttackUnit(enemy_id);
@@ -972,8 +1125,7 @@ impl World {
                 if !self.map.can_place_building(*tile, fp) {
                     return;
                 }
-                let civ = self.player(player).civ;
-                let cost = self.stats.effective_cost(civ, *kind);
+                let cost = self.unit_cost(player, *kind);
                 self.player_mut(player).resources.spend(cost);
                 self.map.set_building_footprint(*tile, fp, *kind, true);
                 if *kind != UnitKind::Farm {
@@ -1055,8 +1207,8 @@ impl World {
                 if p.age < kind.required_age() {
                     return;
                 }
-                let cost = self.stats.effective_cost(p.civ, *kind);
-                let total_sec = self.stats.get(*kind).train_time_sec;
+                let cost = self.unit_cost(p.id, *kind);
+                let total_sec = self.stats_for(player).get(*kind).train_time_sec;
                 if !self.player_mut(player).resources.spend(cost) {
                     return;
                 }
@@ -1082,11 +1234,9 @@ impl World {
                 let Ok(next_age) = self.can_advance_age(player) else {
                     return;
                 };
-                let cur_age = self.player(player).age;
-                let food_cost = cur_age.advance_food_cost();
-                let total_sec = (cur_age.research_ticks() as f32) / crate::types::TICK_RATE;
+                let (cost, total_sec) = self.age_advance_cost(player).unwrap_or_default();
                 let p = self.player_mut(player);
-                p.resources.food -= food_cost;
+                p.resources.spend(cost);
                 p.researching_age = Some(next_age);
                 self.entities[b_idx].train_queue.push_back(TrainJob {
                     kind: TrainJobKind::AdvanceAge(next_age),
@@ -1148,10 +1298,14 @@ impl World {
                 if front.remaining_sec <= 0.0 {
                     b.train_queue.pop_front();
                     let p = &mut self.players[pidx];
-                    if p.age < next_age {
+                    let reached = p.age < next_age;
+                    if reached {
                         p.age = next_age;
                     }
                     p.researching_age = None;
+                    if reached {
+                        self.on_age_reached(owner, next_age);
+                    }
                 }
             }
             TrainJobKind::Unit(ukind) => {
@@ -1363,10 +1517,10 @@ impl World {
     fn update_entity(&mut self, idx: usize, nearby_buf: &mut Vec<usize>, push_impulses: &mut [Vec2]) {
         let dt = self.clock.dt;
         {
-            let stats = &self.stats;
+            let (pstats, base) = (&self.pstats, &self.stats);
             let e = &mut self.entities[idx];
             if e.kind.is_mobile() && !e.is_dying() && !e.is_carcass && e.vel.length_squared() > 0.02 {
-                let speed = stats.get(e.kind).speed.max(0.5);
+                let speed = pstats.get(e.owner.0 as usize).unwrap_or(base).get(e.kind).speed.max(0.5);
                 let ratio = (e.vel.length() / speed).clamp(0.4, 1.35);
                 e.anim_time += dt * ratio;
             } else {
@@ -1396,6 +1550,7 @@ impl World {
             self.entities[idx].death_timer += dt;
             return;
         }
+        let src_master = Self::master_id(&self.entities[idx]);
         // Carcass: still a resource while meat remains; rots by the master's decay rate
         // (`RGE_Static_Object::update`, DYING/DEAD branch).
         if self.entities[idx].is_carcass {
@@ -1424,10 +1579,9 @@ impl World {
             if self.config.bronze_age_combat_only && self.player(owner).age < Age::Bronze {
                 return;
             }
-            let st = self.stats.get(kind);
-            let bonus = self.player(owner).civ.bonus();
-            let range = st.range + bonus.tower_range_bonus;
-            let atk = st.attack + bonus.ranged_attack_bonus;
+            let st = self.stats_for(owner).get(kind).clone();
+            let range = st.range;
+            let atk = st.attack;
             let pos = self.entities[idx].pos;
             self.spatial.query_radius(pos, range + 1.5, nearby_buf);
             let mut best: Option<(EntityId, Vec2, f32)> = None;
@@ -1454,6 +1608,7 @@ impl World {
                     target_id: tid,
                     damage: atk,
                     slp_id: st.projectile_slp,
+                    src_master,
                 });
             }
             return;
@@ -1493,8 +1648,7 @@ impl World {
             EntityState::AttackMove(goal) => {
                 let allow_pvp = !self.config.bronze_age_combat_only
                     || self.player(owner).age >= Age::Bronze;
-                let bonus = self.player(owner).civ.bonus();
-                let los = self.stats.get(kind).los + bonus.los_bonus;
+                let los = self.stats_for(owner).get(kind).los;
                 let pos = self.entities[idx].pos;
                 let enemy_opt = if allow_pvp {
                     self.find_nearest_enemy(owner, pos, los, nearby_buf)
@@ -1503,7 +1657,7 @@ impl World {
                 };
                 if let Some(enemy_id) = enemy_opt {
                     let tpos = self.entity(enemy_id).map(|e| e.pos).unwrap_or(pos);
-                    let st = self.stats.get(kind).clone();
+                    let st = self.stats_for(owner).get(kind).clone();
                     let t_rad = self
                         .entity(enemy_id)
                         .map(|e| self.stats.get(e.kind).radius)
@@ -1532,12 +1686,14 @@ impl World {
                                     target_id: enemy_id,
                                     damage: eff_atk,
                                     slp_id: st.projectile_slp,
+                                    src_master,
                                 });
                             } else {
                                 damages.push(PendingDmg {
                                     target: enemy_id,
                                     attacker: e.id,
                                     amount: eff_atk,
+                                    src_master,
                                 });
                             }
                         }
@@ -1580,7 +1736,7 @@ impl World {
 
                 let tpos = self.entities[t_idx].pos;
                 let t_rad = self.stats.get(self.entities[t_idx].kind).radius;
-                let st = self.stats.get(kind).clone();
+                let st = self.stats_for(owner).get(kind).clone();
                 let (eff_range, eff_reload, eff_atk) =
                     self.effective_combat_params(owner, kind, &st);
                 let pos = self.entities[idx].pos;
@@ -1606,12 +1762,14 @@ impl World {
                                 target_id,
                                 damage: eff_atk,
                                 slp_id: st.projectile_slp,
+                                src_master,
                             });
                         } else {
                             damages.push(PendingDmg {
                                 target: target_id,
                                 attacker: e.id,
                                 amount: eff_atk,
+                                src_master,
                             });
                         }
                     }
@@ -1699,6 +1857,7 @@ impl World {
                                     target_id: target,
                                     damage: 4.5,
                                     slp_id: 243,
+                                    src_master: VillagerRole::Hunter.dat_id(),
                                 });
                             }
                         } else {
@@ -1743,12 +1902,12 @@ impl World {
                             move_angle_toward(e.facing_angle, tgt_ang, 18.0 * self.clock.dt);
                         brake_vel(&mut e.vel, dt);
                         e.villager_role = role_for_target(t_kind);
-                        let bonus = self.player(owner).civ.bonus();
+                        let work = self.stats_for(owner).work;
 
                         // Standing Tree must be felled before wood can be gathered
                         if t_kind == UnitKind::Tree && !t_is_felled {
                             self.entities[idx].villager_action = VillagerAction::Proceeding;
-                            self.entities[t_idx].hp -= 6.5 * bonus.villager_work_mult * self.clock.dt;
+                            self.entities[t_idx].hp -= 6.5 * self.clock.dt;
                             if self.entities[t_idx].hp <= 0.0 {
                                 self.entities[t_idx].hp = 0.0;
                                 self.entities[t_idx].is_felled = true;
@@ -1777,19 +1936,12 @@ impl World {
                         self.entities[idx].carry_type = Some(res_type);
                         self.entities[idx].carry_from_hunt = from_hunt;
 
-                        let cap = 10.0;
+                        // Task master's `work_rate × work_val1` and `attribute_max_amount`
+                        // (after civ effects), `RGE_Action_Gather` state 7.
+                        let wr = work.for_resource(res_type, from_hunt, t_kind == UnitKind::Farm);
+                        let cap = wr.capacity;
                         let need = (cap - self.entities[idx].carry_amount).max(0.0);
-                        let base_rate = if from_hunt {
-                            0.78 * bonus.hunt_gather_mult
-                        } else {
-                            match res_type {
-                                ResourceType::Wood => 0.62 * bonus.wood_gather_mult,
-                                ResourceType::Gold => 0.58 * bonus.gold_gather_mult,
-                                ResourceType::Stone => 0.55 * bonus.stone_gather_mult,
-                                ResourceType::Food => 0.60,
-                            }
-                        };
-                        let rate = base_rate * bonus.villager_work_mult * self.clock.dt;
+                        let rate = wr.rate * self.clock.dt;
                         let avail = self.entities[t_idx].resource_left;
                         let taken = rate.min(need).min(avail);
                         self.entities[t_idx].resource_left -= taken;
@@ -2028,8 +2180,8 @@ impl World {
                     brake_vel(&mut e.vel, dt);
                     e.villager_role = VillagerRole::Builder;
                     e.villager_action = VillagerAction::Proceeding;
-                    let work_mult = self.player(owner).civ.bonus().villager_work_mult;
-                    let btime = self.stats.get(bkind).build_time_sec.max(4.0);
+                    let work_mult = self.stats_for(owner).work.build;
+                    let btime = self.stats_for(owner).get(bkind).build_time_sec.max(4.0);
                     if self.entities[b_idx].build_progress < 1.0 {
                         let delta = (self.clock.dt * work_mult) / btime;
                         let next_p = (self.entities[b_idx].build_progress + delta).min(1.0);
@@ -2137,7 +2289,7 @@ impl World {
 
     fn flush_combat(&mut self, damages: Vec<PendingDmg>, projectiles: Vec<PendingProj>) {
         for d in damages {
-            self.apply_damage(d.target, Some(d.attacker), d.amount);
+            self.apply_damage(d.target, Some(d.attacker), d.amount, d.src_master);
         }
         for p in projectiles {
             let pid = self.next_proj_id;
@@ -2157,6 +2309,7 @@ impl World {
                 target_pos: p.target_pos,
                 target_entity: Some(p.target_id),
                 damage: p.damage,
+                src_master: p.src_master,
                 speed: 14.0,
                 progress: 0.0,
                 arc_height: (dist * 0.12).clamp(0.15, 1.1),
@@ -2167,30 +2320,12 @@ impl World {
 
     fn effective_combat_params(
         &self,
-        owner: PlayerId,
-        kind: UnitKind,
+        _owner: PlayerId,
+        _kind: UnitKind,
         st: &crate::types::UnitStats,
     ) -> (f32, f32, f32) {
-        if owner.is_gaia() {
-            return (st.range, st.reload_time, st.attack);
-        }
-        let b = self.player(owner).civ.bonus();
-        let range = if kind.is_archer() {
-            st.range + b.archer_range_bonus
-        } else {
-            st.range
-        };
-        let reload = if kind.is_archer() {
-            st.reload_time * b.archer_reload_mult
-        } else {
-            st.reload_time
-        };
-        let atk = if st.is_ranged {
-            st.attack + b.ranged_attack_bonus
-        } else {
-            st.attack
-        };
-        (range, reload, atk)
+        // `st` is the owner's table, so civ effects are already in it.
+        (st.range, st.reload_time, st.attack)
     }
 
     fn is_farm_claimed_by_other(&self, farm_id: EntityId, self_vil: EntityId) -> bool {
@@ -2257,12 +2392,43 @@ impl World {
         if pr.progress >= 1.0
             && let Some(id) = pr.target_entity
         {
-            let (attacker, dmg) = (pr.attacker, pr.damage);
-            self.apply_damage(id, attacker, dmg);
+            let (attacker, dmg, src) = (pr.attacker, pr.damage, pr.src_master);
+            self.apply_damage(id, attacker, dmg, src);
         }
     }
 
-    fn apply_damage(&mut self, target_id: EntityId, attacker_id: Option<EntityId>, raw_damage: f32) {
+    /// `RGE_Combat_Object::calculateDamage`: for each weapon `(class, value)` of the
+    /// attacker, subtract the target's armor of that class (or `base_armor`), keep positive
+    /// parts. Terrain (`defense_terrain_bonus`) and height (`calc_attack_modifier`)
+    /// multipliers are 1 here (the engine has no elevation). `None` without DAT masters.
+    fn calc_damage(&self, src_owner: PlayerId, src_master: i16, t_idx: usize) -> Option<f32> {
+        let at = self.tech.get(src_owner.0 as usize)?.master(src_master)?;
+        let t = &self.entities[t_idx];
+        let tt = self.tech.get(t.owner.0 as usize)?.master(Self::master_id(t))?;
+        let base = tt.combat_ext.base_armor as i32;
+        let mut total = 0.0f32;
+        for &(class, value) in &at.attacks {
+            let mut armor = base;
+            for a in &tt.armors {
+                if a.0 == class {
+                    armor = a.1 as i32;
+                }
+            }
+            let d = (value as i32 - armor) as f32;
+            if d > 0.0 {
+                total += d;
+            }
+        }
+        Some(total)
+    }
+
+    fn apply_damage(
+        &mut self,
+        target_id: EntityId,
+        attacker_id: Option<EntityId>,
+        raw_damage: f32,
+        src_master: i16,
+    ) {
         let Some(t_idx) = self.entity_index(target_id) else {
             return;
         };
@@ -2271,11 +2437,15 @@ impl World {
         }
         let tk = self.entities[t_idx].kind;
         let t_owner = self.entities[t_idx].owner;
-        let mut armor = self.stats.get(tk).armor;
-        if tk == UnitKind::Villager && !t_owner.is_gaia() {
-            armor += self.player(t_owner).civ.bonus().villager_armor_bonus;
-        }
-        let dmg = (raw_damage - armor).max(1.0);
+        let src_owner = attacker_id
+            .and_then(|a| self.entity(a))
+            .map(|a| a.owner);
+        let dmg = src_owner
+            .and_then(|o| self.calc_damage(o, src_master, t_idx))
+            .unwrap_or_else(|| raw_damage - self.stats_for(t_owner).get(tk).armor)
+            // `TRIBE_Combat_Object::damage`: every hit takes at least 1 HP.
+            .max(1.0);
+        let _ = t_owner;
         self.entities[t_idx].hp -= dmg;
         self.entities[t_idx].hit_flash = 1.0;
 
@@ -2440,14 +2610,9 @@ impl World {
         let e = &self.entities[idx];
         let kind = e.kind;
         let owner = e.owner;
-        let mut speed = self.stats.get(kind).speed;
+        let mut speed = self.stats_for(owner).get(kind).speed;
         if !owner.is_gaia() {
-            let b = self.player(owner).civ.bonus();
-            if kind == UnitKind::Villager {
-                speed *= b.villager_speed_mult;
-            } else if kind.is_infantry() {
-                speed *= b.infantry_speed_mult;
-            }
+            // Civ speed effects are already in the owner's table.
         } else if kind == UnitKind::Gazelle && e.flee_cooldown > 0.0 {
             speed *= 1.45;
         } else if kind == UnitKind::Lion && e.wildlife_aggro.is_some() {
@@ -2990,6 +3155,15 @@ impl World {
         }
     }
 
+    /// Removes entities for which `keep` is false and rebuilds the id index (scenario setup).
+    pub fn retain_entities(&mut self, keep: impl FnMut(&Entity) -> bool) {
+        self.entities.retain(keep);
+        self.id_to_index.clear();
+        for (i, e) in self.entities.iter().enumerate() {
+            self.id_to_index.insert(e.id, i);
+        }
+    }
+
     fn recompute_pop_and_caps(&mut self) {
         for p in &mut self.players {
             p.pop = 0;
@@ -3018,10 +3192,10 @@ impl World {
         for pi in 1..=n {
             let pid = PlayerId(pi as u8);
             self.fog.begin_frame(pid, self.config.reveal_mode);
-            let los_bonus = self.player(pid).civ.bonus().los_bonus;
+            let st = self.pstats.get(pi).unwrap_or(&self.stats);
             for e in &self.entities {
                 if e.owner == pid && !e.is_dying() {
-                    let los = self.stats.get(e.kind).los + los_bonus;
+                    let los = st.get(e.kind).los;
                     self.fog.reveal_circle(pid, e.pos, los);
                 }
             }
