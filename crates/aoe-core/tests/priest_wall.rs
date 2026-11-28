@@ -199,3 +199,65 @@ fn only_villagers_get_meat_from_a_kill() {
     assert!(carcass_food(&dat, UnitKind::Villager) > 0.0, "a hunter's kill keeps its food");
     assert_eq!(carcass_food(&dat, UnitKind::Clubman), 0.0, "a soldier's kill has no food");
 }
+
+#[test]
+fn lion_attacks_and_elephant_strikes_back() {
+    let Some(dat) = dat() else { return };
+    // Lion next to a villager attacks on its own.
+    let mut w = world(&dat, false);
+    let at = tc_pos(&w) + Vec2::new(0.0, 8.0);
+    let v = unit(&mut w, P1, UnitKind::Villager, at);
+    let lion = w.spawn_entity(PlayerId::GAIA, UnitKind::Lion, at + Vec2::new(2.0, 0.0), 0, 1.0, ((at.x + 2.0) as i32, at.y as i32));
+    let hp = w.entity(v).unwrap().hp;
+    for _ in 0..20 * 20 {
+        w.step(&[]);
+    }
+    assert!(w.entity(v).is_none_or(|e| e.hp < hp), "the lion bit the villager");
+    let _ = lion;
+
+    // An elephant hit by a clubman fights back; the clubman answers a lion too.
+    let mut w = world(&dat, false);
+    let c = unit(&mut w, P1, UnitKind::Clubman, at);
+    let el = w.spawn_entity(PlayerId::GAIA, UnitKind::Elephant, at + Vec2::new(2.0, 0.0), 0, 1.0, ((at.x + 2.0) as i32, at.y as i32));
+    let hp = w.entity(c).unwrap().hp;
+    w.step(&[(P1, Command::AttackUnit { units: vec![c], target: el })]);
+    for _ in 0..20 * 20 {
+        w.step(&[]);
+    }
+    assert!(w.entity(c).is_none_or(|e| e.hp < hp), "the elephant struck back");
+
+    let mut w = world(&dat, false);
+    let c = unit(&mut w, P1, UnitKind::Clubman, at);
+    let lion = w.spawn_entity(PlayerId::GAIA, UnitKind::Lion, at + Vec2::new(2.0, 0.0), 0, 1.0, ((at.x + 2.0) as i32, at.y as i32));
+    let lhp = w.entity(lion).unwrap().hp;
+    for _ in 0..20 * 20 {
+        w.step(&[]);
+    }
+    assert!(w.entity(lion).is_none_or(|e| e.hp < lhp || e.is_carcass), "the clubman fought the lion");
+}
+
+#[test]
+fn four_priests_roll_separately_and_all_lose_faith() {
+    let Some(dat) = dat() else { return };
+    let mut w = world(&dat, false);
+    let at = tc_pos(&w) + Vec2::new(10.0, 6.0);
+    let priests: Vec<EntityId> = (0..4)
+        .map(|i| unit(&mut w, P1, UnitKind::Priest, at + Vec2::new(0.0, i as f32 * 0.7)))
+        .collect();
+    let enemy = unit(&mut w, P2, UnitKind::Clubman, at + Vec2::new(4.0, 1.0));
+    w.step(&[(P1, Command::AttackUnit { units: priests.clone(), target: enemy })]);
+    for _ in 0..20 * 120 {
+        let i = w.entity_index(enemy).unwrap();
+        w.entities[i].state = EntityState::Idle;
+        w.step(&[]);
+        if w.entity(enemy).unwrap().owner == P1 {
+            break;
+        }
+    }
+    assert_eq!(w.entity(enemy).unwrap().owner, P1);
+    w.step(&[]);
+    for p in &priests {
+        let f = w.entity(*p).unwrap().faith;
+        assert!(f < 5.0, "every priest on the target loses its faith (tact_cnv.cpp:226), got {f}");
+    }
+}

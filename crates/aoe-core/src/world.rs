@@ -3010,8 +3010,10 @@ impl World {
                     return;
                 };
                 let t_owner = self.entities[t_idx].owner;
+                // A player's unit drops a target that became its own or an ally's (converted).
+                // Gaia (lions, elephants) and attacks on Gaia animals are not diplomacy.
                 if !self.entities[t_idx].is_alive_combat_target()
-                    || (!t_owner.is_gaia() && !self.is_hostile(owner, t_owner))
+                    || (!owner.is_gaia() && !t_owner.is_gaia() && !self.is_hostile(owner, t_owner))
                 {
                     self.stop_moving(idx);
                     self.entities[idx].state = EntityState::Idle;
@@ -4025,8 +4027,10 @@ impl World {
             }
         } else if self.entities[t_idx].is_idle()
             && tk.is_military()
-            // Splash from an own or allied blast is not an enemy to chase.
-            && self.entity(atk_id).is_some_and(|a| self.is_hostile(self.entities[t_idx].owner, a.owner))
+            // Splash from an own or allied blast is not an enemy to chase; a Gaia animal is.
+            && self
+                .entity(atk_id)
+                .is_some_and(|a| a.owner.is_gaia() || self.is_hostile(self.entities[t_idx].owner, a.owner))
         {
             let eff_range = self
                 .stats_for(self.entities[t_idx].owner)

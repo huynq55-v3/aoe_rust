@@ -864,3 +864,15 @@ Ported from `tech.cpp` (`TRIBE_Player_Tech`), `do_command_research`, `TRIBE_Acti
 - A kill by any other unit sets the carcass food to 0, so the carcass rots away at once and
   gives no meat.
 - `area_attack` empties every victim it kills, whoever the attacker.
+
+## Gaia attacks fixed (2026-11-28)
+
+- Bug fixed: the priest work added a check that dropped targets which were no longer
+  hostile. `is_hostile` is false whenever one side is Gaia, so lions and elephants stopped
+  attacking at once. A unit bitten by a lion also no longer fought back.
+- The check now applies only between two players. A Gaia attacker is always answered.
+- Several priests on one target each run their own `TRIBE_Action_Convert`: one roll each
+  every 3 s. With 4 priests the chance per 3 s is 1 − 0.7⁴ ≈ 76%.
+- When one priest succeeds, the target becomes an ally for the others. Every priest still in
+  state 4, 6 or 7 on it loses its faith (`tact_cnv.cpp:226`). One conversion by 4 priests
+  costs all 4 their 100 faith.
