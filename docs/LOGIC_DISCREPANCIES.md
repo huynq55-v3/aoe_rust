@@ -1253,3 +1253,31 @@ doppelgangers.
   - `Stop` on a building refunds the whole queue.
 - **Kept as an engine check:** `Train` must name a unit trained at that building (the
   original queue command does not check, `@bug`).
+
+## 2026-11-29 — gathering rates (item 8)
+
+- **`attribute_type2` modifier (act_gath.cpp state 7).**
+  - `give = work_val1 × work_rate × dt`, capped by what the target holds. The gatherer gets
+    `give × attributes[attribute_type2]`, up to `capacity × modifier`; the target loses
+    only `give`.
+  - In the DAT only the gold miner (251) has one: attribute 47, which effect A01 raises by
+    0.25. With it, a gold miner gathers 1.25× as fast and carries 12.5.
+  - Before, Rust ignored the modifier (`WorkRate::modifier`, read per player from the
+    task).
+- **Measured in the simulation** (`tests/gather_rates.rs`: one villager, the drop site 1 or
+  4 tiles from the resource, timed between drop-offs):
+
+  | | drop site 1 tile away | drop site 4 tiles away | ceiling (`0.45 × 60`) |
+  |---|---|---|---|
+  | berries | 26.2/min | 21.1/min | 27.0/min |
+  | gold | 26.6/min | 21.6/min | 27.0/min |
+  | stone | 26.6/min | 21.6/min | 27.0/min |
+  | gold with attribute 47 = 1.25 | 33.3/min | | |
+
+  The cycle is `capacity / rate + 2 × distance / 1.1` (villager speed). The 3 extra tiles
+  each way add about 5.3 s per trip (theory: 5.45 s).
+- **Unchanged:**
+  - Drop-off at `distance_to_object ≤ 1.0`, and the 3 s retry timer.
+  - A partial load is carried home when the target runs out.
+  - The full float amount is banked (`add_attribute_num`).
+  - Woodcutting is covered in `gather_rules.rs`.

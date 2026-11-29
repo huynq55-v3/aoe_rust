@@ -791,6 +791,9 @@ pub struct UnitStatsTable {
 pub struct WorkRate {
     pub rate: f32,
     pub capacity: f32,
+    /// The player attribute named by the task's `attribute_type2` (gold miners: 47), or 1:
+    /// it multiplies what the gatherer gets and its capacity, not what the target loses.
+    pub modifier: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -817,7 +820,7 @@ pub struct VillagerWork {
 impl Default for VillagerWork {
     /// Values of the RoR DAT (all civs) before effects.
     fn default() -> Self {
-        let w = |rate| WorkRate { rate, capacity: 10.0 };
+        let w = |rate| WorkRate { rate, capacity: 10.0, modifier: 1.0 };
         Self {
             forage: w(0.45),
             hunt: w(0.45),
@@ -844,20 +847,23 @@ impl Default for VillagerWork {
 
 impl VillagerWork {
     /// Reads the task masters of `units` (a civ table or a player's effect-modified copy).
-    pub fn from_masters(units: &HashMap<i16, aoe_assets::DatUnit>, farm_food: Option<f32>) -> Self {
+    pub fn from_masters(units: &HashMap<i16, aoe_assets::DatUnit>, attrs: &[f32]) -> Self {
         let mut w = Self::default();
         let read = |id: i16, action: &[i16], fallback: WorkRate| -> WorkRate {
             let Some(u) = units.get(&id) else { return fallback };
-            let val1 = u
-                .tasks
-                .iter()
-                .find(|t| action.contains(&t.action_type) && t.attribute_types[0] >= 0)
-                .map_or(1.0, |t| t.work_val1);
+            let task = u.tasks.iter().find(|t| action.contains(&t.action_type) && t.attribute_types[0] >= 0);
+            let val1 = task.map_or(1.0, |t| t.work_val1);
+            let modifier = match task.map_or(-1, |t| t.attribute_types[1]) {
+                a if a >= 0 => attrs.get(a as usize).copied().unwrap_or(1.0),
+                _ => 1.0,
+            };
             WorkRate {
                 rate: u.moving_ext.work_rate * val1,
                 capacity: if u.resource_capacity > 0 { u.resource_capacity as f32 } else { fallback.capacity },
+                modifier,
             }
         };
+        let farm_food = attrs.get(crate::tech::attr::FARM_FOOD).copied();
         w.forage = read(120, &[5], w.forage);
         w.hunt = read(122, &[110, 5], w.hunt);
         w.wood = read(123, &[110, 5], w.wood);
@@ -898,7 +904,7 @@ impl VillagerWork {
             return self.hunt;
         }
         if from_farm {
-            return WorkRate { rate: self.farm.rate.min(self.farm_make_rate), capacity: self.farm.capacity };
+            return WorkRate { rate: self.farm.rate.min(self.farm_make_rate), ..self.farm };
         }
         match res {
             ResourceType::Food => self.forage,
@@ -1076,7 +1082,7 @@ impl UnitStatsTable {
         let work = dat
             .and_then(|d| d.civs.get(1))
             .map_or_else(VillagerWork::default, |c| {
-                VillagerWork::from_masters(&c.units, c.attributes.get(crate::tech::attr::FARM_FOOD).copied())
+                VillagerWork::from_masters(&c.units, &c.attributes)
             });
 
         Self {
@@ -1106,7 +1112,7 @@ impl UnitStatsTable {
                 apply_dat_unit(&mut t.entries[i], u, kind);
             }
         }
-        t.work = VillagerWork::from_masters(&tech.masters, Some(tech.attribute(crate::tech::attr::FARM_FOOD)));
+        t.work = VillagerWork::from_masters(&tech.masters, &tech.attributes);
         t
     }
 

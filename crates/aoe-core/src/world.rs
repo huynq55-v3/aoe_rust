@@ -785,7 +785,7 @@ impl World {
 
     /// After the player's masters changed: rebuild its stats, rescale live objects' HP
     /// and read the current age (attribute 6).
-    fn refresh_player_masters(&mut self, owner: PlayerId) {
+    pub fn refresh_player_masters(&mut self, owner: PlayerId) {
         let pi = owner.0 as usize;
         if pi >= self.tech.len() {
             return;
@@ -3885,14 +3885,22 @@ impl World {
                         self.entities[idx].carry_from_hunt = from_hunt;
 
                         // Task master's `work_rate × work_val1` and `attribute_max_amount`
+                        // State 7: `give = work_val1 × work_rate × dt` (at most what the
+                        // target holds); the gatherer gets `give × modifier` up to
+                        // `capacity × modifier`, the target loses the matching `give`.
                         let wr = work.for_resource(res_type, from_hunt, t_kind == UnitKind::Farm);
-                        let cap = wr.capacity;
-                        let need = (cap - self.entities[idx].carry_amount).max(0.0);
-                        let rate = wr.rate * dt;
-                        let avail = self.entities[t_idx].resource_left;
-                        let taken = rate.min(need).min(avail);
-                        self.entities[t_idx].resource_left -= taken;
-                        self.entities[idx].carry_amount += taken;
+                        let m = wr.modifier;
+                        let cap = wr.capacity * m;
+                        let mut give = (wr.rate * dt).min(self.entities[t_idx].resource_left);
+                        let mut got = m * give;
+                        let room = cap - self.entities[idx].carry_amount;
+                        if got > room {
+                            let excess = got - room;
+                            got -= excess;
+                            give -= excess / m;
+                        }
+                        self.entities[t_idx].resource_left -= give;
+                        self.entities[idx].carry_amount += got;
 
                         // `attribute_amount_held <= g_gather_positive_amount_threshold` (0).
                         let depleted = self.entities[t_idx].resource_left <= 0.0;
