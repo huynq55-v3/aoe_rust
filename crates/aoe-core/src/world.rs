@@ -191,6 +191,9 @@ pub struct Entity {
     /// saw this object's tile at its last update.
     #[serde(default)]
     pub vis_unified: u16,
+    /// Attack-move: the enemy it last went for (a change is a new attack, with its flare).
+    #[serde(default)]
+    pub am_target: Option<EntityId>,
     /// The line of sight this object has added to its player's map.
     #[serde(default)]
     pub sight: crate::fog::SightArea,
@@ -975,10 +978,8 @@ impl World {
             return out;
         }
         if let Some(b) = self.entity(building) {
-            if b.train_queue.iter().any(|j| matches!(j.kind, TrainJobKind::Research(_))) {
+            if b.train_queue.iter().any(|j| !matches!(j.kind, TrainJobKind::Unit(_))) {
                 out.push("the building is researching".into());
-            } else if b.train_queue.len() >= 8 {
-                out.push("the queue is full".into());
             }
         }
         out.extend(self.shortfall(player, self.unit_cost(player, kind)));
@@ -1005,7 +1006,7 @@ impl World {
         if let Some(b) = self.entity(building) {
             if !b.is_completed() {
                 out.push("the building is not finished".into());
-            } else if !b.train_queue.is_empty() {
+            } else if b.train_queue.iter().any(|j| !matches!(j.kind, TrainJobKind::Unit(_))) {
                 out.push("the building is busy".into());
             }
         }
@@ -1337,6 +1338,7 @@ impl World {
             ai: crate::sim::UnitAi::default(),
             vis_unified: 0,
             sight: Default::default(),
+            am_target: None,
             artifact_timer: 3.0,
             capture_flag: owner.is_gaia() && kind.is_artifact(),
             seen_mask: 0,
@@ -3366,6 +3368,11 @@ impl World {
                     None
                 };
                 if let Some(enemy_id) = enemy_opt {
+                    if self.entities[idx].am_target != Some(enemy_id) {
+                        // A new target: `TRIBE_Combat_Object::attack` (flare for a missile unit).
+                        self.entities[idx].am_target = Some(enemy_id);
+                        self.attack_flare(idx, enemy_id);
+                    }
                     let e_idx = self.entity_index(enemy_id).unwrap();
                     let tpos = self.entities[e_idx].pos;
                     let t_rad = self.stats.get(self.entities[e_idx].kind).radius;

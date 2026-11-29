@@ -2620,10 +2620,30 @@ impl AoeApp {
                                         let hk = if ukind == UnitKind::Villager { " [C]" } else { "" };
                                         let reasons = self.world.train_reasons(PlayerId::PLAYER1, bld.id, ukind);
                                         let name = self.kind_label(PlayerId::PLAYER1, ukind);
-                                        let tip = button_text(&format!("{name}{hk}"), &format_cost(c), &reasons);
+                                        let queued = bld
+                                            .train_queue
+                                            .iter()
+                                            .filter(|j| matches!(j.kind, aoe_core::TrainJobKind::Unit(k) if k == ukind))
+                                            .count();
+                                        let q = if queued > 0 { format!(" — {queued} queued, right click removes one") } else { String::new() };
+                                        let tip = button_text(&format!("{name}{hk}{q}"), &format_cost(c), &reasons);
                                         let t = self.unit_icon(&ctx, PlayerId::PLAYER1, ukind);
-                                        if icons::button(ui, t.as_ref(), &name, B, reasons.is_empty(), false, &tip).clicked() {
+                                        // `command_train(id, right_btn ? -1 : 1)`.
+                                        let r = icons::button(ui, t.as_ref(), &name, B, reasons.is_empty() || queued > 0, false, &tip);
+                                        if r.clicked() {
                                             self.try_queue_train(bld.id, ukind);
+                                        } else if r.secondary_clicked() && queued > 0 {
+                                            self.pending_commands
+                                                .push((PlayerId::PLAYER1, Command::Untrain { building: bld.id, kind: ukind }));
+                                        }
+                                        if queued > 0 {
+                                            ui.painter().text(
+                                                r.rect.right_bottom() - egui::vec2(3.0, 2.0),
+                                                egui::Align2::RIGHT_BOTTOM,
+                                                queued.to_string(),
+                                                egui::FontId::proportional(13.0),
+                                                egui::Color32::WHITE,
+                                            );
                                         }
                                     }
                                     // `setup_buttons`: the techs this building can research now

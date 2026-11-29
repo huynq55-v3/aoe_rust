@@ -1328,3 +1328,14 @@ every civ.
   | Carthage | 107 | 20 | 16 |
   | Palmyra | 104 | 23 | 17 |
   | Macedonian | 98 | 29 | 13 |
+
+## 2026-11-29 — untrain button, attack-move flares
+
+- **Client.** A right click on a unit button removes one queued unit
+  (`command_train(id, right_btn ? -1 : 1)` → `Command::Untrain`). The button shows how many
+  are queued.
+- **Train and research reasons.** The "queue is full" reason (cap 8) is gone. A building
+  counts as busy only while it researches.
+- **Attack-move (engine command).** Each time a unit goes for a new enemy, that is a new
+  attack (`TRIBE_Combat_Object::attack`): a missile unit gives the target's owner a flare.
+  Wildlife never makes one, since no animal has a missile.
