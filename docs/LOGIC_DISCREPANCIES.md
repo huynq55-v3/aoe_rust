@@ -1281,3 +1281,50 @@ doppelgangers.
   - A partial load is carried home when the target runs out.
   - The full float amount is banked (`add_attribute_num`).
   - Woodcutting is covered in `gather_rules.rs`.
+
+## 2026-11-29 — tech trees of the 16 civilizations (item 10)
+
+Checked against the decomp. No change was needed; `tests/civ_tech_trees.rs` now covers
+every civ.
+
+- **Start (`TRIBE_World::new_game`).**
+  - `TRIBE_Player_Tech` runs `check_for_new_tech` first. After the map is generated, the
+    civ effect (`tribe_effect`) is applied, or effect 210 with "full tech tree".
+  - Rust applies the effect before spawning the start objects. The result is the same,
+    because the original rescales live objects' HP by the same ratio
+    (`modify_tobj` → `RGE_Static_Object::modify`).
+  - The lobby options "no trading" (effect 105) and "long combat" (effect 100) do not
+    exist here.
+- **Effect dispatch.**
+  - The TRIBE pass runs first: only command 102 does anything (`tech_abling(id, 0)`; a
+    done tech stays done).
+  - Then commands 0–5 run. Command 6 has no case in the original and 101 is a no-op;
+    Rust matches.
+- **Every civ, all techs researched until nothing opens:**
+  - every tech the civ effect does not turn off ends done;
+  - the turned-off techs stay off, except tech 29, the zeroed row done by the first
+    `check_for_new_tech` before the effect (the original `@bug`, kept);
+  - units turned off by command 2 are never turned on.
+- **Techs that stay closed** all have a prerequisite the civ turns off:
+  - Babylonian and Yamato: Armored Elephants;
+  - Hittite: Composite Bow (no Improved Bow);
+  - Persian: Centurion and Irrigation (no Phalanx, Aristocracy or Plow).
+
+  | civ | techs done | techs off | trainable units |
+  |---|---|---|---|
+  | Egyptian | 106 | 21 | 15 |
+  | Greek | 107 | 20 | 11 |
+  | Babylonian | 107 | 19 | 15 |
+  | Assyrian | 103 | 24 | 14 |
+  | Minoan | 105 | 22 | 13 |
+  | Hittite | 105 | 22 | 15 |
+  | Phoenician | 112 | 16 | 16 |
+  | Sumerian | 104 | 23 | 14 |
+  | Persian | 106 | 21 | 14 |
+  | Shang | 108 | 19 | 16 |
+  | Yamato | 101 | 25 | 12 |
+  | Choson | 101 | 26 | 13 |
+  | Roman | 110 | 17 | 13 |
+  | Carthage | 107 | 20 | 16 |
+  | Palmyra | 104 | 23 | 17 |
+  | Macedonian | 98 | 29 | 13 |
