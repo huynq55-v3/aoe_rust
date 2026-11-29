@@ -60,5 +60,10 @@ pub struct Observation {
     pub own_entities: Vec<ObservedEntity>,
     pub visible_enemies: Vec<ObservedEntity>,
     pub known_resources: Vec<ObservedEntity>,
+    /// Fog ghosts (`RGE_Doppleganger_Object`): objects as last seen, on explored tiles the
+    /// player does not see now — enemy buildings it lost sight of, resources used up
+    /// out of its sight.
+    #[serde(default)]
+    pub remembered: Vec<ObservedEntity>,
     pub fog: Vec<FogState>,
 }

@@ -267,14 +267,7 @@ impl World {
     /// The players that see `(x, y)` now (the low bits of `unified_map_offsets`). The AI's
     /// sight is real line of sight even when the map is shown all visible.
     fn sight_mask(&self, x: i32, y: i32) -> u16 {
-        let fog = self.ai_sight.as_ref().unwrap_or(&self.fog);
-        let mut mask = 0u16;
-        for p in 1..self.players.len().min(16) {
-            if fog.state_at(PlayerId(p as u8), x, y) == FogState::Visible {
-                mask |= 1 << p;
-            }
-        }
-        mask
+        self.fog.seen_bits(x, y)
     }
 
     /// `visibleStatus` with `mutualVisibleMask`: the player or an ally sees the tile.

@@ -1135,3 +1135,63 @@ modules for the player's objects. Wildlife keeps its own AI.
   - neutral diplomacy.
 - **Cost:** about 10% fewer ticks/s in the bench, mostly from `canPath` in
   `bestUnitToAttack`.
+
+## 2026-11-29 — line of sight and fog ghosts (item 12)
+
+`fog.rs` now ports `RGE_Visible_Map` and the unified visible map. The new
+`world/sight.rs` ports each object's `explore_terrain` / `unexplore_terrain` and the
+doppelgangers.
+
+- **Viewer counts.**
+  - Each player keeps a count of the objects seeing each tile: `0xFF` unexplored, `0`
+    explored, `n` viewers, capped at 249.
+  - An object adds its shape when it enters a tile and removes that same shape when it
+    leaves (`Entity::sight`). Sight changes right after the object's own update, and in one
+    pass at the end of the step that catches spawns, conversions, completion and LOS
+    upgrades.
+  - Before, sight was a circle of radius `los` redrawn every 3 ticks.
+- **Shape.**
+  - `NormalLOS[(int) los]` around the object's tile, capped at 16 (`visible.cpp`).
+  - A foundation and a dying object see only their footprint rectangle (`explore_type` 1,
+    `master radius - 0.01`). A unit is seen from the tick it is created.
+- **Unified map.**
+  - Per tile: bit `p` while player `p` sees it, bit `16 + p` once explored.
+  - A player's view goes through its mutual masks (`update_mutual_allies`). With the
+    allied-LOS attribute (50, Writing) it also sees its allies' tiles. This is one-way: the
+    ally needs Writing too to see the player's tiles.
+  - The unit AI's visible-unit records and artifact capture read the raw bits, as in the
+    original.
+- **AllVisible mode is display only.** `fog` always holds real sight, explored everywhere
+  as with `explore_all`. `observe()` and the client show everything; logic call sites keep
+  their own AllVisible checks. The separate `ai_sight` is gone.
+- **Fog display rules (`RGE_Object_List::draw`).** Another player's object on an explored
+  tile that is not seen is shown according to its master's `fog_flag`:
+  - 1 (animals, mines, bushes, artifacts, Wonder): always;
+  - 2 (trees): while standing;
+  - 4 (stumps): always;
+  - 0: never.
+
+  `observe()` and the client used to show every building and every Gaia object on
+  explored tiles. As a result, an enemy building placed in the fog leaked to the player,
+  and a building destroyed in the fog vanished.
+- **Ghosts (`Doppleganger_Creator` / `Doppleganger_Object`).** They appear in
+  `Observation::remembered` as a snapshot taken when the ghost was made.
+  - Every building is checked at its centre tile. When a player that saw that tile stops
+    seeing it, it gets a ghost.
+  - The check ends when the building dies. A ghost made before that stays after the
+    building is destroyed.
+  - A felled tree (`create_doppleganger_on_death` 2) gives ghosts to the players that
+    explored but do not see it, and is checked from then on.
+  - A mine, bush or fish removed out of sight (flag 1) leaves a ghost
+    (`remove_visible_resource`).
+  - A ghost goes when its viewer, or an ally sharing sight, sees its tile change to seen.
+  - The check keeps the owner from its creation, so a converted building gives ghosts for
+    the old owner's view (the original bug).
+- **Client.** The client draws a remembered building as it is now. Ghosts of buildings
+  that no longer exist are not drawn.
+- **Not ported:**
+  - Gaia's own sight map (nothing reads it);
+  - `nonMutualVisibleMask` / `CantSeeBits` (one-way ally sight seen by a third player);
+  - `VR_List` new-tile processing.
+- **Cost:** about 10% fewer ticks/s in the eco bench. `observe()` builds the player's grid
+  from the unified map (≈12–26 µs, was ≈7).

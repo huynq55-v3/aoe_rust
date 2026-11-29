@@ -645,15 +645,15 @@ impl AoeApp {
         if e.owner == PlayerId::PLAYER1 {
             return true;
         }
-        let fog = self
-            .world
-            .fog
-            .state_at(PlayerId::PLAYER1, e.pos.x as i32, e.pos.y as i32);
-        match fog {
-            FogState::Visible => true,
-            FogState::Explored => e.kind.is_building() || e.kind.is_gaia_resource(),
-            FogState::Unexplored => false,
-        }
+        self.shown_in_fog(e)
+    }
+
+    /// What player 1 sees of another player's object: by its `fog_flag` on explored tiles,
+    /// and a building it remembers (a fog ghost) drawn as it is now.
+    fn shown_in_fog(&self, e: &Entity) -> bool {
+        self.reveal_map
+            || self.world.entity_shown_to(PlayerId::PLAYER1, e)
+            || (e.kind.is_building() && self.world.has_ghost(PlayerId::PLAYER1, e.id))
     }
 
     fn handle_edge_scroll(&mut self, ctx: &egui::Context, viewport: Rect, frame_dt: f32) {
@@ -1526,11 +1526,7 @@ impl AoeApp {
                     .fog
                     .state_at(PlayerId::PLAYER1, pos.x as i32, pos.y as i32)
             };
-            let visible = match fog {
-                FogState::Visible => true,
-                FogState::Explored => e.kind.is_building() || e.kind.is_gaia_resource(),
-                FogState::Unexplored => false,
-            };
+            let visible = e.owner == PlayerId::PLAYER1 || self.shown_in_fog(e);
             if visible {
                 let depth = pos.x
                     + pos.y
@@ -2025,16 +2021,7 @@ impl AoeApp {
                 if e.is_dying() || e.is_skeleton_corpse {
                     continue;
                 }
-                let tx = (e.pos.x as usize).min(map_w - 1);
-                let ty = (e.pos.y as usize).min(map_h - 1);
-                let fog = if self.reveal_map || e.owner == PlayerId::PLAYER1 {
-                    FogState::Visible
-                } else {
-                    self.world.fog.state_at(PlayerId::PLAYER1, tx as i32, ty as i32)
-                };
-                let vis = fog == FogState::Visible
-                    || (fog == FogState::Explored
-                        && (e.kind.is_building() || e.kind.is_gaia_resource()));
+                let vis = e.owner == PlayerId::PLAYER1 || self.shown_in_fog(e);
                 if !vis {
                     continue;
                 }

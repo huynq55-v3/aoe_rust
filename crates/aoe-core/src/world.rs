@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
 
+mod sight;
 mod unit_ai;
+pub use sight::Ghost;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EntityState {
@@ -186,6 +188,9 @@ pub struct Entity {
     /// saw this object's tile at its last update.
     #[serde(default)]
     pub vis_unified: u16,
+    /// The line of sight this object has added to its player's map.
+    #[serde(default)]
+    pub sight: crate::fog::SightArea,
     /// `TRIBE_Action_Artifact` timer: the ownership check runs when it runs out (3 s).
     #[serde(default)]
     pub artifact_timer: f32,
@@ -450,8 +455,10 @@ pub struct World {
     rand: MsvcRand,
     /// `VisibleUnitManager`: what each player sees, by object group.
     vis_units: unit_ai::VisUnits,
-    /// Real line of sight for the unit AI when the map is shown all visible.
-    ai_sight: Option<FogOfWar>,
+    /// Fog ghosts (`RGE_Doppleganger_Object`) of every player.
+    pub ghosts: Vec<Ghost>,
+    /// `RGE_Doppleganger_Creator` entries of every player.
+    dop_checks: Vec<sight::DopCheck>,
     next_seq: u64,
 }
 
@@ -665,7 +672,8 @@ impl World {
             random_seed: (config_seed as u32) ^ 0x5EED,
             rand: MsvcRand::new(0),
             vis_units: Default::default(),
-            ai_sight: None,
+            ghosts: Vec::new(),
+            dop_checks: Vec::new(),
             next_seq: 0,
         };
 
@@ -686,7 +694,7 @@ impl World {
             world.refresh_player_masters(PlayerId(pi as u8));
         }
         world.recompute_pop_and_caps();
-        world.update_fog();
+        world.update_sight();
         world
     }
 
@@ -1317,6 +1325,7 @@ impl World {
             ai_scan_ms: 0,
             ai: crate::sim::UnitAi::default(),
             vis_unified: 0,
+            sight: Default::default(),
             artifact_timer: 3.0,
             capture_flag: owner.is_gaia() && kind.is_artifact(),
             seen_mask: 0,
@@ -1334,7 +1343,10 @@ impl World {
         if kind.is_building() {
             // `TRIBE_Building_Object` constructor.
             self.check_destructables(idx);
+            self.add_dop_check(idx);
         }
+        // `setup` → `new_location`: the object sees from its first tile.
+        self.sync_sight(idx);
         if kind.is_building() && build_progress >= 1.0 {
             self.on_building_completed(idx);
         }
@@ -2088,6 +2100,7 @@ impl World {
                 match obj {
                     ObjRef::Entity(idx) => {
                         self.update_entity(idx, &mut nearby_buf);
+                        self.sync_sight(idx);
                         self.update_vis_record(idx);
                         if inline_ai {
                             self.run_unit_ai(idx, ai_time, &mut nearby_buf);
@@ -2111,9 +2124,7 @@ impl World {
         self.prune_dead_and_rebuild_index();
         self.recompute_pop_and_caps();
 
-        if self.tick % 3 == 0 {
-            self.update_fog();
-        }
+        self.update_sight();
         self.update_artifacts();
         self.check_winner();
         self.check_artifact_victory();
@@ -3763,6 +3774,7 @@ impl World {
                                 if hp < 1.0 {
                                     self.entities[t_idx].hp = 0.0;
                                     self.entities[t_idx].is_felled = true;
+                                    self.sight_on_dying(t_idx);
                                 }
                             }
                             return;
@@ -5991,6 +6003,7 @@ impl World {
             if should_remove(&self.entities[idx]) {
                 removed_any = true;
                 self.remove_vis_records(idx);
+                self.drop_sight(idx);
                 let kind = self.entities[idx].kind;
                 let pos = self.entities[idx].pos;
                 let building_tile = self.entities[idx].building_tile;
@@ -6048,8 +6061,16 @@ impl World {
     }
 
     /// Removes entities for which `keep` is false and rebuilds the id index and ObstructionMap (scenario setup).
-    pub fn retain_entities(&mut self, keep: impl FnMut(&Entity) -> bool) {
-        self.entities.retain(keep);
+    pub fn retain_entities(&mut self, mut keep: impl FnMut(&Entity) -> bool) {
+        let flags: Vec<bool> = self.entities.iter().map(&mut keep).collect();
+        for (idx, &k) in flags.iter().enumerate() {
+            if !k {
+                let have = std::mem::take(&mut self.entities[idx].sight);
+                self.fog.unexplore(have);
+            }
+        }
+        let mut it = flags.into_iter();
+        self.entities.retain(|_| it.next().unwrap_or(true));
         self.id_to_index.clear();
         self.path_sys.obstruction.clear();
         for idx in 0..self.entities.len() {
@@ -6085,41 +6106,6 @@ impl World {
         }
     }
 
-    fn update_fog(&mut self) {
-        if self.config.reveal_mode == RevealMode::AllVisible {
-            // The map is shown all visible; the unit AI still sees by line of sight.
-            let n = self.num_players();
-            let mut sight = self
-                .ai_sight
-                .take()
-                .unwrap_or_else(|| FogOfWar::new(self.map.width, self.map.height, n, RevealMode::Normal));
-            for pi in 1..=n {
-                let pid = PlayerId(pi as u8);
-                sight.begin_frame(pid, RevealMode::Normal);
-                let st = self.pstats.get(pi).unwrap_or(&self.stats);
-                for e in &self.entities {
-                    if e.owner == pid && !e.is_dying() {
-                        sight.reveal_circle(pid, e.pos, st.get(e.kind).los);
-                    }
-                }
-            }
-            self.ai_sight = Some(sight);
-            return;
-        }
-        let n = self.num_players();
-        for pi in 1..=n {
-            let pid = PlayerId(pi as u8);
-            self.fog.begin_frame(pid, self.config.reveal_mode);
-            let st = self.pstats.get(pi).unwrap_or(&self.stats);
-            for e in &self.entities {
-                if e.owner == pid && !e.is_dying() {
-                    let los = st.get(e.kind).los;
-                    self.fog.reveal_circle(pid, e.pos, los);
-                }
-            }
-        }
-    }
-
     /// Artifact ownership (`RGE_Combat_Object::update` capture on first sight and
     /// `TRIBE_Action_Artifact`, `tact_art.cpp`).
     fn update_artifacts(&mut self) {
@@ -6133,11 +6119,9 @@ impl World {
             let (tx, ty) = (pos.x as i32, pos.y as i32);
             // Sight bits of the object's tile; the capture runs only when they change.
             let mut mask = 0u16;
+            let seen = self.fog.seen_bits(tx, ty);
             for pi in 1..=n {
-                let pid = PlayerId(pi as u8);
-                if self.config.reveal_mode == RevealMode::AllVisible
-                    || self.fog.state_at(pid, tx, ty) == FogState::Visible
-                {
+                if self.config.reveal_mode == RevealMode::AllVisible || seen & (1 << pi) != 0 {
                     mask |= 1 << pi;
                 }
             }
@@ -6345,39 +6329,26 @@ impl World {
         let mut visible_enemies = Vec::new();
         let mut known_resources = Vec::new();
 
-        for e in &self.entities {
+        for (i, e) in self.entities.iter().enumerate() {
             if e.is_dying() {
                 continue;
             }
-            let obs = ObservedEntity {
-                id: e.id,
-                owner: e.owner,
-                kind: e.kind,
-                pos: e.pos,
-                hp: e.hp,
-                max_hp: e.max_hp,
-                is_completed: e.is_completed(),
-                is_idle: e.is_idle(),
-                carry_type: e.carry_type,
-                carry_amount: e.carry_amount,
-                resource_left: e.resource_left,
-            };
             if e.owner == player {
-                own_entities.push(obs);
-            } else if e.owner.is_gaia() {
-                let fog_s = self.fog.state_at(player, e.pos.x as i32, e.pos.y as i32);
-                if fog_s != FogState::Unexplored {
-                    known_resources.push(obs);
-                }
-            } else {
-                let fog_s = self.fog.state_at(player, e.pos.x as i32, e.pos.y as i32);
-                if fog_s == FogState::Visible
-                    || (e.kind.is_building() && fog_s == FogState::Explored)
-                {
-                    visible_enemies.push(obs);
+                own_entities.push(self.observed(e));
+            } else if self.shown_to(player, i) {
+                if e.owner.is_gaia() {
+                    known_resources.push(self.observed(e));
+                } else {
+                    visible_enemies.push(self.observed(e));
                 }
             }
         }
+        let remembered = self.ghosts_seen_by(player).map(|g| g.obj.clone()).collect();
+        let fog = if self.config.reveal_mode == RevealMode::AllVisible {
+            vec![FogState::Visible; self.map.width * self.map.height]
+        } else {
+            self.fog.grid(player)
+        };
 
         Observation {
             tick: self.tick,
@@ -6390,7 +6361,8 @@ impl World {
             own_entities,
             visible_enemies,
             known_resources,
-            fog: self.fog.grid(player).to_vec(),
+            remembered,
+            fog,
         }
     }
 }
