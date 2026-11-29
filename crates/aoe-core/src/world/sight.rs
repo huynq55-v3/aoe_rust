@@ -24,7 +24,125 @@ pub(super) struct DopCheck {
     last: u32,
 }
 
+/// `MASTER_OBJECT_FLARE`.
+const MASTER_FLARE: i16 = 112;
+/// `MASTER_OBJECT_TOWN_CENTER1`.
+const MASTER_TOWN_CENTER: i16 = 109;
+
+/// A flare (`MASTER_OBJECT_FLARE`, hp 0, los 1): it sees `NormalLOS[1]` from its creation;
+/// on its first update it dies (footprint sight), on the next it is removed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Flare {
+    area: SightArea,
+    pos: Vec2,
+    age: u8,
+}
+
 impl World {
+    /// `make_new_object(MASTER_OBJECT_FLARE)` for `player` at `pos`.
+    pub(super) fn make_flare(&mut self, player: PlayerId, pos: Vec2) {
+        if player.is_gaia() || player.0 as usize >= self.players.len() {
+            return;
+        }
+        let los = self
+            .tech
+            .get(player.0 as usize)
+            .and_then(|t| t.master(MASTER_FLARE))
+            .map_or(1.0, |m| m.los) as i32;
+        let area = if los > 0 {
+            SightArea::Circle { player: player.0, x: pos.x as i32, y: pos.y as i32, r: los.min(16) as u8 }
+        } else {
+            SightArea::None
+        };
+        self.fog.explore(area);
+        self.flares.push(Flare { area, pos, age: 0 });
+    }
+
+    fn update_flares(&mut self) {
+        let mut flares = std::mem::take(&mut self.flares);
+        flares.retain_mut(|f| {
+            f.age += 1;
+            match f.age {
+                1 => true,
+                2 => {
+                    // DYING: the circle goes, the footprint rectangle comes.
+                    let SightArea::Circle { player, .. } = f.area else { return true };
+                    let (rx, ry) = self
+                        .tech
+                        .get(player as usize)
+                        .and_then(|t| t.master(MASTER_FLARE))
+                        .map_or((1.0, 1.0), |m| m.collision_size);
+                    self.fog.unexplore(f.area);
+                    f.area = SightArea::Rect {
+                        player,
+                        x1: (f.pos.x - rx) as i32,
+                        y1: (f.pos.y - ry) as i32,
+                        x2: (f.pos.x + rx - 0.01) as i32,
+                        y2: (f.pos.y + ry - 0.01) as i32,
+                    };
+                    self.fog.explore(f.area);
+                    true
+                }
+                _ => {
+                    self.fog.unexplore(f.area);
+                    false
+                }
+            }
+        });
+        self.flares = flares;
+    }
+
+    /// `TRIBE_Combat_Object::attack`: a unit with a missile starting an attack on a
+    /// player's object gives that player a flare where the attacker stands.
+    pub(super) fn attack_flare(&mut self, idx: usize, target: EntityId) {
+        let Some(t_owner) = self.entity(target).map(|t| t.owner) else { return };
+        if t_owner.is_gaia() {
+            return;
+        }
+        let e = &self.entities[idx];
+        let missile = self
+            .tech
+            .get(e.owner.0 as usize)
+            .and_then(|t| t.master(Self::master_id(e)))
+            .is_some_and(|m| m.combat_ext.missile_id >= 0);
+        if missile {
+            let pos = e.pos;
+            self.make_flare(t_owner, pos);
+        }
+    }
+
+    /// The allies part of `TRIBE_Player::random_start`: each ally explores (and at once
+    /// unexplores) the player's town center sight, so the area shows explored, and gets a
+    /// flare at the player's view location (the town center).
+    pub(super) fn reveal_start_to_allies(&mut self) {
+        let n = self.players.len();
+        for p in 1..n {
+            let pid = PlayerId(p as u8);
+            let Some(tc) = self
+                .entities
+                .iter()
+                .position(|e| e.owner == pid && Self::master_id(e) == MASTER_TOWN_CENTER)
+                .or_else(|| self.entities.iter().position(|e| e.owner == pid))
+            else {
+                continue;
+            };
+            let (pos, kind) = (self.entities[tc].pos, self.entities[tc].kind);
+            let los = self.stats_for(pid).get(kind).los as i32;
+            for i in 1..n {
+                let ally = PlayerId(i as u8);
+                if i == p || !self.is_ally(pid, ally) {
+                    continue;
+                }
+                if los > 0 {
+                    let area = SightArea::Circle { player: i as u8, x: pos.x as i32, y: pos.y as i32, r: los.min(16) as u8 };
+                    self.fog.explore(area);
+                    self.fog.unexplore(area);
+                }
+                self.make_flare(ally, pos);
+            }
+        }
+    }
+
     fn master_flags(&self, idx: usize) -> (u8, u8) {
         self.master_flags_of(&self.entities[idx])
     }
@@ -152,6 +270,7 @@ impl World {
             };
             self.fog.set_mutual(p, allies.into_iter());
         }
+        self.update_flares();
         for idx in 0..self.entities.len() {
             self.sync_sight(idx);
         }

@@ -158,3 +158,68 @@ fn a_mine_used_up_out_of_sight_is_remembered() {
     let o = w.observe(P1);
     assert!(o.remembered.iter().any(|e| e.id == mine && e.kind == UnitKind::GoldMine));
 }
+
+fn three_players(dat: &DatFile, reveal: RevealMode) -> World {
+    let mut cfg = GameConfig::default();
+    cfg.seed = 5;
+    cfg.map_size = MapSize::Small;
+    cfg.reveal_mode = reveal;
+    let mut third = cfg.players[1].clone();
+    third.team = 3;
+    cfg.players.push(third);
+    cfg.players[1].team = cfg.players[0].team;
+    World::new(cfg, Some(dat))
+}
+
+/// `TRIBE_Player::random_start`: allies start with each other's town center area explored,
+/// and the flare there makes them remember the town center (a fog ghost). The enemy gets
+/// nothing.
+#[test]
+fn allies_start_knowing_where_each_other_lives() {
+    let Some(dat) = dat() else { return };
+    let mut w = three_players(&dat, RevealMode::Normal);
+    let tc = |w: &World, p: u8| {
+        w.entities.iter().find(|e| e.owner == PlayerId(p) && e.kind == UnitKind::TownCenter).map(|e| (e.id, e.pos)).unwrap()
+    };
+    let (tc2, p2) = tc(&w, 2);
+    let (tc3, p3) = tc(&w, 3);
+    assert_eq!(w.fog.state_at(P1, p2.x as i32 + 5, p2.y as i32), FogState::Explored, "ally TC area explored");
+    assert_eq!(w.fog.state_at(P1, p3.x as i32, p3.y as i32), FogState::Unexplored, "enemy");
+    for _ in 0..3 {
+        w.step(&[]);
+    }
+    let o = w.observe(P1);
+    assert!(o.remembered.iter().any(|e| e.id == tc2), "ally TC remembered");
+    assert!(!o.remembered.iter().chain(&o.visible_enemies).any(|e| e.id == tc3));
+}
+
+/// With Writing the ally's explored area is shared too (`mutualExploredMask`).
+#[test]
+fn writing_shares_explored_tiles() {
+    let Some(dat) = dat() else { return };
+    let mut w = three_players(&dat, RevealMode::Normal);
+    let c = Vec2::new(w.map.width as f32 * 0.5, w.map.height as f32 * 0.5).floor() + Vec2::splat(0.5);
+    w.retain_entities(|e| e.pos.distance(c) >= 26.0);
+    let v = spawn(&mut w, P2, UnitKind::Villager, c);
+    w.step(&[]);
+    teleport(&mut w, v, c + Vec2::new(-14.0, 0.0));
+    w.step(&[]);
+    assert_eq!(at(&w, P1, c, 0, 0), FogState::Unexplored);
+    w.tech[1].attributes[50] = 1.0;
+    w.step(&[]);
+    assert_eq!(at(&w, P1, c, 0, 0), FogState::Explored, "the ally explored it");
+}
+
+/// `TRIBE_Combat_Object::attack`: an archer starting an attack gives the target's owner a
+/// flare, a glimpse of where the archer stands.
+#[test]
+fn an_archer_starting_an_attack_is_glimpsed_by_the_target() {
+    let Some(dat) = dat() else { return };
+    let (mut w, c) = arena(&dat, RevealMode::Normal);
+    let v = spawn(&mut w, P2, UnitKind::Villager, c);
+    let b = spawn(&mut w, P1, UnitKind::Bowman, c + Vec2::new(9.0, 0.0));
+    w.step(&[]);
+    assert_eq!(at(&w, P2, c, 9, 0), FogState::Unexplored);
+    w.step(&[(P1, aoe_core::Command::AttackUnit { units: vec![b], target: v })]);
+    assert_ne!(at(&w, P2, c, 9, 0), FogState::Unexplored, "the flare showed it");
+}

@@ -459,6 +459,8 @@ pub struct World {
     pub ghosts: Vec<Ghost>,
     /// `RGE_Doppleganger_Creator` entries of every player.
     dop_checks: Vec<sight::DopCheck>,
+    /// Flares in the game (`MASTER_OBJECT_FLARE`).
+    flares: Vec<sight::Flare>,
     next_seq: u64,
 }
 
@@ -674,6 +676,7 @@ impl World {
             vis_units: Default::default(),
             ghosts: Vec::new(),
             dop_checks: Vec::new(),
+            flares: Vec::new(),
             next_seq: 0,
         };
 
@@ -695,6 +698,7 @@ impl World {
         }
         world.recompute_pop_and_caps();
         world.update_sight();
+        world.reveal_start_to_allies();
         world
     }
 
@@ -1676,7 +1680,9 @@ impl World {
                 }
                 MoveOutcome::Arrived => {
                     self.stop_moving(idx);
-                    // State 7: `timer = work_val2`.
+                    // State 7: a flare for the target's owner; `timer = work_val2`.
+                    let ppos = self.entities[idx].pos;
+                    self.make_flare(t_owner, ppos);
                     let (_, v2, _, _) = self.priest_task(owner, 104);
                     let e = &mut self.entities[idx];
                     e.attack_engaged = true;
@@ -1693,6 +1699,8 @@ impl World {
         if self.entities[idx].action_timer > 0.0 {
             return;
         }
+        let ppos = self.entities[idx].pos;
+        self.make_flare(t_owner, ppos);
         let (v1, _, _, rate) = self.priest_task(owner, 104);
         let mut chance = self.rand.rand() as f32 * 3.051851e-05;
         // Resistance by the target's group: boats and priests 2, chariots 8; the
@@ -2424,6 +2432,7 @@ impl World {
                         continue;
                     }
                     let eff_range = self.stats_for(player).get(kind).range.max(0.4);
+                    self.attack_flare(idx, *target);
                     let e = &mut self.entities[idx];
                     e.state = EntityState::AttackUnit(*target);
                     e.stuck_ticks = 0;

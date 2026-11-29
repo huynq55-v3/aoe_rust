@@ -1195,3 +1195,28 @@ doppelgangers.
   - `VR_List` new-tile processing.
 - **Cost:** about 10% fewer ticks/s in the eco bench. `observe()` builds the player's grid
   from the unified map (≈12–26 µs, was ≈7).
+
+## 2026-11-29 — allies at the start, flares
+
+- **Writing** (attribute 50, set by the tech) shares both what the ally sees and what it
+  has explored: the mutual visible and explored masks (`update_mutual_allies`). This
+  sharing is in place since item 12; it now has a test for explored tiles.
+- **`TRIBE_Player::random_start`.** For each ally of a player:
+  - The town center's sight is explored and then unexplored for the ally, so its LOS
+    circle starts explored.
+  - The ally gets a flare at the town center. The flare sees the centre tile, so the dop
+    check gives the ally a fog ghost of the town center once the flare is gone.
+
+  As a result, allies start knowing where each other's town center is. Enemies learn
+  nothing.
+- **Flares (`MASTER_OBJECT_FLARE`, hp 0, los 1).** A flare sees `NormalLOS[1]` in the tick
+  it is made. The next tick it is dying and sees only its footprint (±1). The tick after,
+  it is removed. Flares are made:
+  - at the start (above);
+  - when a unit with a missile (`missile_id >= 0`) starts an attack on a player's object
+    (`TRIBE_Combat_Object::attack`), through the attack command or the unit AI (towers
+    included). The target's owner gets the flare where the attacker stands.
+  - when a priest begins converting and at each conversion roll (`TRIBE_Action_Convert`
+    state 7), for the target's owner at the priest's position.
+
+  Engine-only attack starts (attack-move, wildlife) make no flare.

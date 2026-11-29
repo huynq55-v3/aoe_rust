@@ -737,6 +737,7 @@ impl World {
             ai.last_target_set(Some(target), tpos);
             return true;
         }
+        self.attack_flare(idx, target);
         if module == AiModule::Tower {
             // A new `RGE_Action_Attack` (`target_x` -1: the first check measures range).
             self.entities[idx].action_pos = Vec2::new(-1.0, -1.0);
