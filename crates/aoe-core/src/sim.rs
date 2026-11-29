@@ -108,6 +108,75 @@ pub enum Notify {
     Attacked { attacker: crate::types::EntityId },
 }
 
+// `UnitAIModule` action and order ids (`stat_obj.h`).
+pub const AI_ACTION_ATTACK: i32 = 0x258;
+pub const AI_ACTION_BUILD: i32 = 0x25A;
+pub const AI_ACTION_HEAL: i32 = 0x25B;
+pub const AI_ACTION_CONVERT: i32 = 0x25C;
+pub const AI_ACTION_GATHER: i32 = 0x261;
+pub const AI_ACTION_MOVE: i32 = 0x262;
+pub const AI_ACTION_HUNT: i32 = 0x265;
+pub const AI_ACTION_REPAIR: i32 = 0x26A;
+pub const AI_ORDER_ATTACK: i32 = 0x2BC;
+pub const AI_ORDER_BUILD: i32 = 0x2BE;
+pub const AI_ORDER_HEAL: i32 = 0x2BF;
+pub const AI_ORDER_CONVERT: i32 = 0x2C0;
+pub const AI_ORDER_GATHER: i32 = 0x2C5;
+pub const AI_ORDER_MOVE: i32 = 0x2C6;
+pub const AI_ORDER_HUNT: i32 = 0x2C9;
+pub const AI_ORDER_REPAIR: i32 = 0x2CE;
+
+/// An order waiting in `UnitAIModule::orderQueueValue` (only the fields used here).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct QueuedOrder {
+    pub order: i32,
+    pub target: Option<crate::types::EntityId>,
+    pub pos: glam::Vec2,
+}
+
+/// `UnitAIModule` state of one object.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnitAi {
+    /// `currentOrderValue` (-1: none).
+    pub order: i32,
+    /// `lastOrderValue`.
+    pub last_order: i32,
+    /// `currentActionValue` (-1: none).
+    pub action: i32,
+    /// `currentTargetValue`.
+    pub target: Option<crate::types::EntityId>,
+    /// `currentTargetX/YValue`: where the target was when the order or attack began.
+    pub target_pos: glam::Vec2,
+    /// `idleTimerValue`, ms.
+    pub idle_timer: u32,
+    /// `adjustedIdleTimeoutValue`, ms (0: not rolled yet).
+    pub idle_timeout: u32,
+    /// `attackingUnitsValue`.
+    pub attackers: Vec<crate::types::EntityId>,
+    /// `orderQueueValue`.
+    pub queue: Vec<QueuedOrder>,
+    /// `stopAfterTargetKilledValue`.
+    #[serde(default)]
+    pub stop_after_kill: bool,
+}
+
+impl Default for UnitAi {
+    fn default() -> Self {
+        Self {
+            order: -1,
+            last_order: -1,
+            action: -1,
+            target: None,
+            target_pos: glam::Vec2::new(-1.0, -1.0),
+            idle_timer: 0,
+            idle_timeout: 0,
+            attackers: Vec::new(),
+            queue: Vec::new(),
+            stop_after_kill: false,
+        }
+    }
+}
+
 /// Maps a user seed (often 0, 1, 2, ...) to the 32-bit value passed to `srand`.
 /// MSVC `rand()` mixes small seeds poorly (the first output after `srand(0..1000)` is
 /// always < 0x0D00), while the original seeds from the clock or a previous `rand()`.

@@ -38,6 +38,23 @@ fn add_duel(mut w: World) -> (World, EntityId, EntityId) {
     (w, a, b)
 }
 
+/// Holds both units' idle search, steps until each player's visible-unit list has the
+/// other (the fog runs every third step), then lets the next idle check search.
+fn prime(w: &mut World, ids: &[EntityId]) {
+    for &id in ids {
+        w.entities.iter_mut().find(|e| e.id == id).unwrap().ai.idle_timeout = u32::MAX;
+    }
+    for _ in 0..7 {
+        w.step(&[]);
+    }
+}
+
+fn release(w: &mut World, ids: &[EntityId]) {
+    for &id in ids {
+        w.entities.iter_mut().find(|e| e.id == id).unwrap().ai.idle_timeout = 1;
+    }
+}
+
 fn attacking(w: &World, id: EntityId) -> bool {
     matches!(w.entity(id).map(|e| &e.state), Some(EntityState::AttackUnit(_)))
 }
@@ -57,11 +74,13 @@ fn clock_advances_in_integer_ms() {
 fn player_turn_runs_ai_only_for_the_player_whose_turn_it_is() {
     let mut w = World::new_skirmish(96, 96, 11, None);
     w.config.sim.ai_schedule = AiSchedule::PlayerTurn;
-    // players = [Gaia, P1, P2]; make the next step P2's turn, then add the units.
+    // players = [Gaia, P1, P2]; add the units, then make the next step P2's turn.
+    let (mut w, a, b) = add_duel(w);
+    prime(&mut w, &[a, b]);
     while w.player_turn != 2 {
         w.step(&[]);
     }
-    let (mut w, a, b) = add_duel(w);
+    release(&mut w, &[a, b]);
     w.step(&[]); // turn 2: only P2 reacts
     assert!(attacking(&w, b), "P2 unit should acquire a target on P2's turn");
     assert!(!attacking(&w, a), "P1 unit must wait for P1's turn");
@@ -75,6 +94,8 @@ fn player_turn_runs_ai_only_for_the_player_whose_turn_it_is() {
 fn interval_default_matches_original_latency_and_every_step_is_immediate() {
     // Default period = 3 players (incl. Gaia) x 33 ms: every unit decides within 3 steps.
     let (mut w, a, b) = duel(AiSchedule::Interval { period_ms: 0 });
+    prime(&mut w, &[a, b]);
+    release(&mut w, &[a, b]);
     let mut steps = 0;
     while !(attacking(&w, a) && attacking(&w, b)) {
         w.step(&[]);
@@ -83,6 +104,8 @@ fn interval_default_matches_original_latency_and_every_step_is_immediate() {
     }
 
     let (mut w, a, b) = duel(AiSchedule::Interval { period_ms: 1 });
+    prime(&mut w, &[a, b]);
+    release(&mut w, &[a, b]);
     w.step(&[]);
     assert!(attacking(&w, a) && attacking(&w, b), "period <= step runs AI every step");
 }

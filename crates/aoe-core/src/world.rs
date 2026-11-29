@@ -17,6 +17,9 @@ use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
+
+mod unit_ai;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EntityState {
     Idle,
@@ -176,9 +179,13 @@ pub struct Entity {
     pub ai_accum_ms: u32,
     /// Timer for periodic AI scans (lion).
     pub ai_scan_ms: u32,
-    /// Elapsed idle time for military unit target re-acquisition (`idleTimeoutValue = 1500 ms`).
+    /// `UnitAIModule` state (order, target, idle timer, attackers).
     #[serde(default)]
-    pub idle_ai_ms: u32,
+    pub ai: crate::sim::UnitAi,
+    /// `RGE_Combat_Object::Unified_Map_Value` for the visible-unit lists: the players that
+    /// saw this object's tile at its last update.
+    #[serde(default)]
+    pub vis_unified: u16,
     /// `TRIBE_Action_Artifact` timer: the ownership check runs when it runs out (3 s).
     #[serde(default)]
     pub artifact_timer: f32,
@@ -441,6 +448,10 @@ pub struct World {
     random_seed: u32,
     /// Game RNG (`debug_rand`), used for Genie `collisionAvoidanceDistance` waits.
     rand: MsvcRand,
+    /// `VisibleUnitManager`: what each player sees, by object group.
+    vis_units: unit_ai::VisUnits,
+    /// Real line of sight for the unit AI when the map is shown all visible.
+    ai_sight: Option<FogOfWar>,
     next_seq: u64,
 }
 
@@ -653,6 +664,8 @@ impl World {
             player_time_delta: vec![0; num_players + 1],
             random_seed: (config_seed as u32) ^ 0x5EED,
             rand: MsvcRand::new(0),
+            vis_units: Default::default(),
+            ai_sight: None,
             next_seq: 0,
         };
 
@@ -1302,7 +1315,8 @@ impl World {
             notify: Vec::new(),
             ai_accum_ms: 0,
             ai_scan_ms: 0,
-            idle_ai_ms: 1500,
+            ai: crate::sim::UnitAi::default(),
+            vis_unified: 0,
             artifact_timer: 3.0,
             capture_flag: owner.is_gaia() && kind.is_artifact(),
             seen_mask: 0,
@@ -1660,19 +1674,23 @@ impl World {
             }
         }
         let my_id = self.entities[idx].id;
-        self.entities[t_idx].notify.push(Notify::Attacked { attacker: my_id });
+        if self.has_unit_ai(t_idx) {
+            self.entities[t_idx].notify.push(Notify::Attacked { attacker: my_id });
+        }
         self.entities[idx].action_timer -= dt;
         if self.entities[idx].action_timer > 0.0 {
             return;
         }
         let (v1, _, _, rate) = self.priest_task(owner, 104);
         let mut chance = self.rand.rand() as f32 * 3.051851e-05;
-        let tk = self.entities[t_idx].kind;
+        // Resistance by the target's group: boats and priests 2, chariots 8; the
+        // Macedonian owner (4) comes first.
+        let group = self.egroup(t_idx);
         if self.player(t_owner).civ == crate::config::CivId::Macedonian {
             chance *= 4.0;
-        } else if tk == UnitKind::Priest {
+        } else if matches!(group, 0x15 | 0x02 | 0x14 | 0x16 | 0x12) {
             chance += chance;
-        } else if tk.is_chariot() {
+        } else if matches!(group, 0x23 | 0x17) {
             chance *= 8.0;
         }
         if chance <= v1 * rate {
@@ -1809,36 +1827,15 @@ impl World {
 
     /// Heal state 3 → `UNIT_AI_NOTIFY_REQUEST_TASK` → `bestUnitToHeal(0)`.
     fn heal_next_or_idle(&mut self, idx: usize) {
-        let owner = self.entities[idx].owner;
-        let me = self.entities[idx].id;
-        let pos = self.entities[idx].pos;
-        let mut best: Option<(EntityId, f32)> = None;
-        // Own units first (list 1), then allies (list 2).
-        for pass in 0..2 {
-            for e in &self.entities {
-                let ok_owner = if pass == 0 { e.owner == owner } else { e.owner != owner && self.is_ally(owner, e.owner) };
-                if !ok_owner || e.id == me || e.kind.is_building() || !e.kind.is_mobile() || e.kind.is_artifact() {
-                    continue;
-                }
-                if !e.is_alive_combat_target() || (e.max_hp as i32 as f32) <= e.hp {
-                    continue;
-                }
-                let dist = pos.distance(e.pos) as i32;
-                if dist > 4 {
-                    continue;
-                }
-                // Original precedence: `max_hp - hp / (int) distance`.
-                let need = e.max_hp as i32 as f32 - e.hp / dist as f32;
-                if best.is_none_or(|(_, n)| need < n) {
-                    best = Some((e.id, need));
-                }
+        match self.best_unit_to_heal(idx, false) {
+            Some(id) => {
+                self.start_heal(idx, id);
+                let pos = self.entity(id).map_or(Vec2::ZERO, |e| e.pos);
+                let ai = &mut self.entities[idx].ai;
+                ai.action = crate::sim::AI_ACTION_HEAL;
+                ai.target = Some(id);
+                ai.target_pos = pos;
             }
-            if best.is_some() {
-                break;
-            }
-        }
-        match best {
-            Some((id, _)) => self.start_heal(idx, id),
             None => self.priest_idle(idx),
         }
     }
@@ -2072,6 +2069,7 @@ impl World {
 
         for (player, cmd) in commands {
             self.apply_command(*player, cmd);
+            self.ai_tasked_by_player(cmd);
         }
 
         self.rebuild_spatial();
@@ -2090,6 +2088,7 @@ impl World {
                 match obj {
                     ObjRef::Entity(idx) => {
                         self.update_entity(idx, &mut nearby_buf);
+                        self.update_vis_record(idx);
                         if inline_ai {
                             self.run_unit_ai(idx, ai_time, &mut nearby_buf);
                         }
@@ -2208,44 +2207,20 @@ impl World {
 
     fn has_unit_ai(&self, idx: usize) -> bool {
         let e = &self.entities[idx];
+        if e.kind.is_building() {
+            // `UnitAIModule::notify` takes notifies only while the object is ACTIVE.
+            return e.is_completed() && !e.is_dying();
+        }
         e.kind.is_mobile() && !e.is_dying() && !e.is_carcass && !e.kind.is_artifact()
     }
 
-    /// `UnitAIModule::update(uTime)`: drain notifies, then idle behaviour.
+    /// `UnitAIModule::update(uTime)` (`world/unit_ai.rs`).
     fn run_unit_ai(&mut self, idx: usize, ut_ms: u32, nearby_buf: &mut Vec<usize>) {
         if !self.has_unit_ai(idx) {
             self.entities[idx].notify.clear();
             return;
         }
-        let notes = std::mem::take(&mut self.entities[idx].notify);
-        for n in notes {
-            match n {
-                Notify::Attacked { attacker } => self.ai_on_attacked(idx, attacker, nearby_buf),
-            }
-        }
-
-        let kind = self.entities[idx].kind;
-        let owner = self.entities[idx].owner;
-        if kind.is_wildlife() {
-            self.ai_wildlife(idx, ut_ms, nearby_buf);
-        } else if self.entities[idx].is_idle()
-            && kind.is_military()
-            && (!self.config.bronze_age_combat_only || self.player(owner).age >= Age::Bronze)
-        {
-            self.entities[idx].idle_ai_ms =
-                self.entities[idx].idle_ai_ms.saturating_add(ut_ms);
-            if self.entities[idx].idle_ai_ms >= 1500 {
-                let los = self.stats_for(owner).get(kind).los;
-                let eff_range = self.stats_for(owner).get(kind).range.max(0.4);
-                let pos = self.entities[idx].pos;
-                if let Some(enemy_id) = self.find_nearest_enemy(owner, pos, los, nearby_buf) {
-                    let tpos = self.entity(enemy_id).map_or(pos, |e| e.pos);
-                    self.entities[idx].state = EntityState::AttackUnit(enemy_id);
-                    self.entities[idx].attack_engaged = false;
-                    self.start_move_to(idx, tpos, Some(enemy_id), eff_range);
-                }
-            }
-        }
+        self.unit_ai_update(idx, ut_ms, nearby_buf);
     }
 
     /// Per-unit AI random seed, independent of the order units run AI in.
@@ -2779,7 +2754,6 @@ impl World {
                         self.entities[idx].state = EntityState::Idle;
                         self.entities[idx].attack_engaged = false;
                         self.entities[idx].build_working = false;
-                        self.entities[idx].idle_ai_ms = 1500;
                         if self.entities[idx].kind == UnitKind::Villager {
                             self.entities[idx].villager_role = VillagerRole::Idle;
                             self.entities[idx].villager_action = VillagerAction::Idle;
@@ -3197,45 +3171,31 @@ impl World {
 
         // Watch Tower defensive fire
         if kind == UnitKind::WatchTower {
-            if !self.entities[idx].is_completed() || self.entities[idx].attack_cooldown > 0.0 {
+            if !self.entities[idx].is_completed() {
                 return;
             }
-            if self.config.bronze_age_combat_only && self.player(owner).age < Age::Bronze {
-                return;
-            }
+            // `TribeTowerUnitAIModule`: the target is the unit AI's (`bestUnitToAttack`);
+            // the attack action fires at it while it stays in range and in sight.
             let st = self.stats_for(owner).get(kind).clone();
-            let range = st.range;
-            let atk = st.attack;
-            let pos = self.entities[idx].pos;
-            self.spatial.query_radius(pos, range + 1.5, nearby_buf);
-            let mut best: Option<(EntityId, Vec2, f32)> = None;
-            for &other_idx in nearby_buf.iter() {
-                let o = &self.entities[other_idx];
-                if !self.is_hostile(owner, o.owner)
-                    || !o.is_alive_combat_target()
-                    || self.attack_target_hidden(owner, other_idx)
-                {
-                    continue;
+            match self.tower_ready(idx) {
+                None => self.tower_attack_failed(idx),
+                Some(false) => {}
+                Some(true) if self.entities[idx].attack_cooldown > 0.0 => {}
+                Some(true) => {
+                    let tid = self.entities[idx].ai.target.unwrap();
+                    let tpos = self.entity(tid).map_or(self.entities[idx].pos, |t| t.pos);
+                    let tower_id = self.entities[idx].id;
+                    self.entities[idx].attack_cooldown = st.reload_time;
+                    projectiles.push(PendingProj {
+                        owner,
+                        attacker: tower_id,
+                        target_pos: tpos,
+                        target_id: Some(tid),
+                        damage: st.attack,
+                        slp_id: st.projectile_slp,
+                        src_master,
+                    });
                 }
-                let d = pos.distance(o.pos);
-                if d <= range + self.stats.get(o.kind).radius
-                    && best.is_none_or(|(_, _, bd)| d < bd)
-                {
-                    best = Some((o.id, o.pos, d));
-                }
-            }
-            if let Some((tid, tpos, _)) = best {
-                let tower_id = self.entities[idx].id;
-                self.entities[idx].attack_cooldown = st.reload_time;
-                projectiles.push(PendingProj {
-                    owner,
-                    attacker: tower_id,
-                    target_pos: tpos,
-                    target_id: Some(tid),
-                    damage: atk,
-                    slp_id: st.projectile_slp,
-                    src_master,
-                });
             }
             return;
         }
@@ -3295,7 +3255,6 @@ impl World {
                     MoveOutcome::Arrived | MoveOutcome::Failed => {
                         self.stop_moving(idx);
                         self.entities[idx].state = EntityState::Idle;
-                        self.entities[idx].idle_ai_ms = 1500;
                         if kind == UnitKind::Villager {
                             self.entities[idx].villager_action = VillagerAction::Idle;
                         }
@@ -3380,7 +3339,6 @@ impl World {
                         MoveOutcome::Arrived | MoveOutcome::Failed => {
                             self.stop_moving(idx);
                             self.entities[idx].state = EntityState::Idle;
-                            self.entities[idx].idle_ai_ms = 1500;
                         }
                     }
                 }
@@ -3407,7 +3365,6 @@ impl World {
                         self.stop_moving(idx);
                         let e = &mut self.entities[idx];
                         e.state = EntityState::Idle;
-                        e.idle_ai_ms = 1500;
                         return;
                     }
                 } else if dist > reach {
@@ -3431,7 +3388,6 @@ impl World {
                     e.state = EntityState::Idle;
                     e.attack_engaged = false;
                     e.fight_t = None;
-                    e.idle_ai_ms = 1500;
                     return;
                 }
                 let ready = e.attack_cooldown <= 0.0;
@@ -3439,7 +3395,6 @@ impl World {
                     // State 7 → 2: the attack is over.
                     e.state = EntityState::Idle;
                     e.attack_engaged = false;
-                    e.idle_ai_ms = 1500;
                     return;
                 }
                 if self.attack_swing(idx, ready, eff_reload, st.is_ranged, src_master) {
@@ -3463,7 +3418,6 @@ impl World {
                     self.stop_moving(idx);
                     self.entities[idx].state = EntityState::Idle;
                     self.entities[idx].attack_engaged = false;
-                    self.entities[idx].idle_ai_ms = 1500;
                     return;
                 };
                 let t_owner = self.entities[t_idx].owner;
@@ -3475,7 +3429,6 @@ impl World {
                     self.stop_moving(idx);
                     self.entities[idx].state = EntityState::Idle;
                     self.entities[idx].attack_engaged = false;
-                    self.entities[idx].idle_ai_ms = 1500;
                     return;
                 }
 
@@ -3514,7 +3467,6 @@ impl World {
                         e.state = EntityState::Idle;
                         e.attack_engaged = false;
                         e.fight_t = None;
-                        e.idle_ai_ms = 1500;
                         return;
                     }
                     let ready = e.attack_cooldown <= 0.0;
@@ -3553,8 +3505,6 @@ impl World {
                             self.stop_moving(idx);
                             self.entities[idx].state = EntityState::Idle;
                             self.entities[idx].attack_engaged = false;
-                            // TribeSoldierUnitAIModule::idleTimeoutValue = 1500 ms before re-acquiring.
-                            self.entities[idx].idle_ai_ms = 0;
                         }
                     }
                 }
@@ -4760,14 +4710,16 @@ impl World {
             } else {
                 self.mark_entity_dying(t_idx, 0.0, false);
             }
-        } else if let Some(atk_id) = attacker_id {
+        } else if let Some(atk_id) = attacker_id
+            && self.has_unit_ai(t_idx)
+        {
             // `RGE_Combat_Object::damage` → `notify(UNIT_AI_NOTIFY_ATTACKED)`: the reaction
             // happens when the victim's unit AI next runs.
             self.entities[t_idx].notify.push(Notify::Attacked { attacker: atk_id });
         }
     }
 
-    /// `UnitAIModule::processNotify(ATTACKED)` (simplified to the engine's existing rules).
+    /// Wildlife `processNotify(ATTACKED)` (elephant, lion, gazelle).
     fn ai_on_attacked(&mut self, t_idx: usize, atk_id: EntityId, herd_buf: &mut Vec<usize>) {
         let tk = self.entities[t_idx].kind;
         if tk == UnitKind::Elephant || tk == UnitKind::Lion {
@@ -4823,22 +4775,6 @@ impl World {
                 }
                 *herd_buf = herd;
             }
-        } else if self.entities[t_idx].is_idle()
-            && tk.is_military()
-            // Splash from an own or allied blast is not an enemy to chase; a Gaia animal is.
-            && self
-                .entity(atk_id)
-                .is_some_and(|a| a.owner.is_gaia() || self.is_hostile(self.entities[t_idx].owner, a.owner))
-        {
-            let eff_range = self
-                .stats_for(self.entities[t_idx].owner)
-                .get(tk)
-                .range
-                .max(0.4);
-            let atk_pos = self.entity(atk_id).map_or(self.entities[t_idx].pos, |a| a.pos);
-            self.entities[t_idx].attack_engaged = false;
-            self.entities[t_idx].state = EntityState::AttackUnit(atk_id);
-            self.start_move_to(t_idx, atk_pos, Some(atk_id), eff_range);
         }
     }
 
@@ -5601,6 +5537,9 @@ impl World {
 
     /// Exact port of `RGE_Moving_Object::canPath` (`move_obj.cpp:1468-1510`).
     fn can_path(&mut self, idx: usize, target_id: EntityId, action_range: f32) -> bool {
+        if !self.entities[idx].kind.is_mobile() {
+            return false;
+        }
         let Some(ti) = self.entity_index(target_id) else {
             return false;
         };
@@ -6051,6 +5990,7 @@ impl World {
         for idx in 0..self.entities.len() {
             if should_remove(&self.entities[idx]) {
                 removed_any = true;
+                self.remove_vis_records(idx);
                 let kind = self.entities[idx].kind;
                 let pos = self.entities[idx].pos;
                 let building_tile = self.entities[idx].building_tile;
@@ -6147,6 +6087,23 @@ impl World {
 
     fn update_fog(&mut self) {
         if self.config.reveal_mode == RevealMode::AllVisible {
+            // The map is shown all visible; the unit AI still sees by line of sight.
+            let n = self.num_players();
+            let mut sight = self
+                .ai_sight
+                .take()
+                .unwrap_or_else(|| FogOfWar::new(self.map.width, self.map.height, n, RevealMode::Normal));
+            for pi in 1..=n {
+                let pid = PlayerId(pi as u8);
+                sight.begin_frame(pid, RevealMode::Normal);
+                let st = self.pstats.get(pi).unwrap_or(&self.stats);
+                for e in &self.entities {
+                    if e.owner == pid && !e.is_dying() {
+                        sight.reveal_circle(pid, e.pos, st.get(e.kind).los);
+                    }
+                }
+            }
+            self.ai_sight = Some(sight);
             return;
         }
         let n = self.num_players();

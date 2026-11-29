@@ -1066,3 +1066,72 @@ Ported from `tech.cpp` (`TRIBE_Player_Tech`), `do_command_research`, `TRIBE_Acti
   - Objects in these groups do not count: 11, flag, wall, artifact, fishing / transport /
     trade boat, doppelganger.
   - Foundations (UNBUILT) no longer keep a player in the game. A finished farm does.
+
+## 2026-11-29 — unit AI: idle search, attacked reaction, priest, tower (items 4–7)
+
+The new `crates/aoe-core/src/world/unit_ai.rs` ports `UnitAIModule` and the tribe
+modules for the player's objects. Wildlife keeps its own AI.
+
+- **Per-unit AI state (`UnitAi`).** Each unit keeps the unit AI's own state:
+  - `order`, `action` and `target`, plus `target_pos` (`currentTargetX/Y`);
+  - the idle timer;
+  - the attackers list;
+  - the order queue.
+
+  A player's command sets the order from the task it starts (`work2` →
+  `setTaskedByPlayer`). `Stop` is `stopObject(1)`, which keeps the current target.
+  Quirk: a stopped unit that had an enemy target does not search again, or react to
+  attacks, until that target object is deleted.
+- **Visible-unit lists (`Visible_Unit_Manager`).** Each player has its own lists, by object
+  group.
+  - An object's record changes only when the sight bits of its tile change
+    (`Update_Unit_Info`). A unit that moves while the player keeps seeing it stays listed at
+    the tile where it was first seen. A search filters by that stale tile, as in the original.
+  - Distances come from the `NormalLOS` distance table. A search reaches at most 15 tiles.
+  - The AI sees by real line of sight even when the map is shown all visible (`ai_sight`).
+- **Idle search.**
+  - The idle timer is `adjustedIdleTimeout`: random in [1125, 1875) ms for soldiers and
+    [2250, 3750) ms for others. It runs only while the unit has no action and no target.
+  - `bestUnitToAttack` is ported in full: threat × 50 + base damage × 100, divided by HP
+    and distance (distance cubed when several units deal damage). The closest enemy unit
+    wins when two or more are around. Candidates must pass `canPath` or be in attack range.
+  - A human player's scout does not auto-attack.
+  - Villagers never search (`TribeCivilianUnitAIModule::processIdle` returns 5).
+- **Target killed.** The unit picks a new target at once (`processIdle(0)`). If none is
+  found, it walks to where the target was when the order began.
+- **Attacked (`processNotify`).**
+  - A human player's unit under an order (move, attack, gather…) does not react.
+  - A unit hitting a building (not a tower) turns on its attacker.
+  - An idle unit attacks back when it can reach the attacker, else it runs (4× speed).
+  - A computer player's unit compares kill times.
+  - `askForHelp`: idle soldiers within 3 tiles of a human player's unit or building join
+    the fight. Buildings now have `TribeBuildingUnitAIModule`. A villager's call reaches
+    nobody, because the civilian search list has no soldier groups.
+  - Villagers run from players' units and resume their order afterwards. They fight back
+    against animals (by hunting them), except while moving, attacking or repairing.
+  - Notifies to objects that are not ACTIVE (foundations) are dropped.
+- **Priest.**
+  - A human player's idle priest does nothing. A computer player's priest converts what
+    `bestUnitToAttack` picks, and sometimes heals.
+  - A priest that is attacked converts the attacker when it has full faith (`canConvert`
+    as `canAttackUnit`), and runs otherwise.
+  - The next heal target comes from `bestUnitToHeal`: the visible lists, table distance ≤ 4,
+    `canPath`, groups without boats.
+  - Conversion resistance goes by group: all boats and priests ×2, chariots ×8.
+- **Tower (`TribeTowerUnitAIModule`).**
+  - A tower picks its target with `bestUnitToAttack` on its idle check
+    (2.25–3.75 s) and keeps it while it stays in range and in sight. It does not re-pick
+    the nearest enemy each shot.
+  - Range is measured only after the target moved more than 0.5 tiles
+    (`ready_to_attack`).
+  - Out of range, hidden or too close, the attack fails and the tower waits for its next
+    idle check. A dying target makes it re-pick at once.
+- **Not ported:**
+  - notifies other than ATTACKED (completion is read from the entity state);
+  - stand ground (no such command);
+  - group commanders;
+  - a computer player's soldier micro (0x200 / 0x20F back-off) and the computer priest's
+    distance keeping;
+  - neutral diplomacy.
+- **Cost:** about 10% fewer ticks/s in the bench, mostly from `canPath` in
+  `bestUnitToAttack`.
