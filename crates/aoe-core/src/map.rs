@@ -68,6 +68,13 @@ pub struct TileMap {
     /// `terrain`" (maps saved before this field existed).
     #[serde(default)]
     pub dat_terrain: Vec<u8>,
+    /// `RGE_Tile::height` (the generator's tile heights; the vertex model above is
+    /// drawn from them). Empty: derived from the vertices.
+    #[serde(default)]
+    pub tile_height: Vec<u8>,
+    /// `RGE_Tile::tile_type` (`RGE_Map::get_tile_type` over `tile_height`).
+    #[serde(default)]
+    pub tile_type: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -105,7 +112,129 @@ impl TileMap {
             blocked: vec![false; len],
             building_occupied: vec![false; len],
             dat_terrain: Vec::new(),
+            tile_height: Vec::new(),
+            tile_type: Vec::new(),
         }
+    }
+
+    /// `RGE_Tile::height` of a tile (0 off the map).
+    pub fn tile_h(&self, x: i32, y: i32) -> u8 {
+        match self.idx(x, y) {
+            Some(i) if i < self.tile_height.len() => self.tile_height[i],
+            Some(_) => self.tile_slope_info(x, y).0,
+            None => 0,
+        }
+    }
+
+    /// `RGE_Map::get_tile_type`: the slope shape of a tile from its eight neighbours'
+    /// heights.
+    pub fn compute_tile_type(&self, col: i32, row: i32) -> u8 {
+        let (w, h) = (self.width as i32, self.height as i32);
+        if col < 0 || col >= w || row < 0 || row >= h {
+            return 0;
+        }
+        let ht = |x: i32, y: i32| self.tile_h(x, y) as i32;
+        let c = ht(col, row);
+        let (cp1, cm1) = (c + 1, c - 1);
+        let nw = if row > 0 && col < w - 1 { ht(col + 1, row - 1) } else { c };
+        let n = if row > 0 { ht(col, row - 1) } else { c };
+        let e = if col < w - 1 { ht(col + 1, row) } else { c };
+        let sw = if col > 0 && row < h - 1 { ht(col - 1, row + 1) } else { c };
+        let wv = if col > 0 { ht(col - 1, row) } else { c };
+        let s = if row < h - 1 { ht(col, row + 1) } else { c };
+        let ne = if row > 0 && col > 0 { ht(col - 1, row - 1) } else { c };
+        let se = if row < h - 1 && col < w - 1 { ht(col + 1, row + 1) } else { c };
+        if n == cp1 && e == cp1 {
+            return 0x0e;
+        }
+        if wv == cp1 && s == cp1 {
+            return 0x0d;
+        }
+        if n == cp1 && wv == cp1 {
+            return 0x10;
+        }
+        if e == cp1 && s == cp1 {
+            return 0x0f;
+        }
+        if n == cp1 {
+            return 6;
+        }
+        if e == cp1 {
+            return 8;
+        }
+        if wv == cp1 {
+            return 5;
+        }
+        if s == cp1 {
+            return 7;
+        }
+        if nw == cp1 {
+            return if wv == cm1 && s == cm1 { 2 } else { 0x0a };
+        }
+        if sw == cp1 {
+            return if n == cm1 && e == cm1 { 1 } else { 9 };
+        }
+        if ne == cp1 {
+            return if e == cm1 && s == cm1 { 3 } else { 0x0b };
+        }
+        if se == cp1 {
+            return if n == cm1 && wv == cm1 { 4 } else { 0x0c };
+        }
+        0
+    }
+
+    /// Fills `tile_height` (from the vertices when the generator gave none) and
+    /// `tile_type`.
+    pub fn refresh_tile_types(&mut self) {
+        let (w, h) = (self.width as i32, self.height as i32);
+        if self.tile_height.len() != self.width * self.height {
+            let mut th = vec![0u8; self.width * self.height];
+            for y in 0..h {
+                for x in 0..w {
+                    th[(y * w + x) as usize] = self.tile_slope_info(x, y).0;
+                }
+            }
+            self.tile_height = th;
+        }
+        let mut tt = vec![0u8; self.width * self.height];
+        for y in 0..h {
+            for x in 0..w {
+                tt[(y * w + x) as usize] = self.compute_tile_type(x, y);
+            }
+        }
+        self.tile_type = tt;
+    }
+
+    /// `RGE_Static_Object::new_location` for a ground object (`movement_type` 0):
+    /// `world_z` = tile height + the slope of its tile type at the point.
+    pub fn object_z(&self, pos: Vec2) -> f32 {
+        let (w, h) = (self.width as f32, self.height as f32);
+        let x = pos.x.clamp(0.0, w - 0.001);
+        let y = pos.y.clamp(0.0, h - 0.001);
+        let (tx, ty) = (x as i32, y as i32);
+        let (rx, ry) = (x - tx as f32, y - ty as f32);
+        let Some(i) = self.idx(tx, ty) else { return 0.0 };
+        let tt = self.tile_type.get(i).copied().unwrap_or_else(|| self.compute_tile_type(tx, ty));
+        let rz = match tt {
+            1 => if rx + ry < 1.0 { ry } else { 1.0 - rx },
+            2 => if rx + ry < 1.0 { rx } else { 1.0 - ry },
+            3 => if rx <= ry { 1.0 - ry } else { 1.0 - rx },
+            4 => if rx <= ry { rx } else { ry },
+            5 => 1.0 - rx,
+            6 => 1.0 - ry,
+            7 => ry,
+            8 => rx,
+            9 => { let r = rx - ry; if r < 0.0 { -r } else { 0.0 } }
+            10 => { let r = rx - ry; if r <= 0.0 { 0.0 } else { r } }
+            11 => { let r = rx + ry; if r < 1.0 { 1.0 - r } else { 0.0 } }
+            12 => { let r = rx + ry; if r > 1.0 { r - 1.0 } else { 0.0 } }
+            13 => if rx + ry < 1.0 { 1.0 - rx } else { ry },
+            14 => if rx + ry < 1.0 { 1.0 - ry } else { rx },
+            15 => if rx <= ry { ry } else { rx },
+            16 => if rx <= ry { 1.0 - rx } else { 1.0 - ry },
+            _ => 0.0,
+        };
+        rz + self.tile_h(tx, ty) as f32
     }
 
     #[inline]
@@ -366,6 +495,7 @@ impl TileMap {
         let (w, h) = (rmm.width, rmm.height);
         let mut map = Self::new(w, h);
         map.dat_terrain = rmm.terrain.clone();
+        map.tile_height = rmm.heights.clone();
         for i in 0..w * h {
             let kind = TerrainKind::from_dat_terrain(rmm.terrain[i]);
             map.terrain[i] = kind;
@@ -389,6 +519,7 @@ impl TileMap {
             }
         }
         map.smooth_elevations();
+        map.refresh_tile_types();
 
         let mut spawns = Vec::new();
         let n = rmm.land_origins.len();
@@ -589,6 +720,7 @@ impl TileMap {
             }
         }
         map.smooth_elevations();
+        map.refresh_tile_types();
 
         let mut spawns = Vec::new();
         let mut occupied_gaia = vec![false; size * size];

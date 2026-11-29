@@ -1038,3 +1038,31 @@ Ported from `tech.cpp` (`TRIBE_Player_Tech`), `do_command_research`, `TRIBE_Acti
   - Forest trees do not: Tree_Forest_*, Tree90–93 (40 wood). They block placement.
   - So a building can go over any number of lone trees, but not into a forest. The engine
     already did this.
+
+## 2026-11-29 — height modifier, hidden targets, defeat
+
+- **Height modifier (`TRIBE_Combat_Object::calc_attack_modifier`).** This is now applied in
+  `calc_damage`.
+  - A missile unit (`missile_id >= 0`) higher than its target does ×1.5.
+  - A melee unit lower than its target does ×0.6666.
+  - `higher_than_target` here is only the `world_z` comparison. Its cliff line test needs
+    cliff objects, and the simulation has none.
+  - `world_z` matches `RGE_Static_Object::new_location`: the tile height plus the slope
+    switch over `tile_type`. For this, `TileMap` now keeps `tile_height` (`RGE_Tile::height`,
+    from the RMM) and `tile_type` (a port of `RGE_Map::get_tile_type`), and has `object_z`.
+  - The flat check in `check_placement` now reads this `tile_type` instead of the vertex
+    slope.
+- **Terrain multiplier.** `calculateDamage` also multiplies by
+  `terrains[defense_terrain_bonus][tile terrain]`, which was 1 before. Buildings use
+  table 4, docks table 6.
+- **Hidden targets (`RGE_Action_Attack::ready_to_attack`).** A player's unit (not a
+  building or wall) can no longer be attacked when it stands on a tile that is:
+  - unexplored, or
+  - explored but not visible, while its master's `fog_flag` is 0.
+
+  Such an attack fails and the unit goes idle (state 13). Watch towers skip these targets.
+- **Defeat (`TRIBE_Player::update`).** Once per second of the player's `update_time`, a
+  player with no ACTIVE object loses (`PlayerState::defeated`).
+  - Objects in these groups do not count: 11, flag, wall, artifact, fishing / transport /
+    trade boat, doppelganger.
+  - Foundations (UNBUILT) no longer keep a player in the game. A finished farm does.

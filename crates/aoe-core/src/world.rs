@@ -333,6 +333,12 @@ pub struct PlayerState {
     pub artifact_held_time: f32,
     #[serde(default = "neg_one")]
     pub ruin_held_time: f32,
+    /// `TRIBE_Player::update_time`: the once-a-second bookkeeping accumulator.
+    #[serde(default)]
+    pub update_time: f32,
+    /// `game_status == 2`: the player has lost.
+    #[serde(default)]
+    pub defeated: bool,
 }
 
 fn neg_one() -> f32 {
@@ -359,6 +365,8 @@ impl PlayerState {
             pathing_attempts: 0,
             artifact_held_time: -1.0,
             ruin_held_time: -1.0,
+            update_time: 0.0,
+            defeated: false,
         }
     }
 
@@ -378,6 +386,8 @@ impl PlayerState {
             pathing_attempts: 0,
             artifact_held_time: -1.0,
             ruin_held_time: -1.0,
+            update_time: 0.0,
+            defeated: false,
         }
     }
 }
@@ -3201,7 +3211,10 @@ impl World {
             let mut best: Option<(EntityId, Vec2, f32)> = None;
             for &other_idx in nearby_buf.iter() {
                 let o = &self.entities[other_idx];
-                if !self.is_hostile(owner, o.owner) || !o.is_alive_combat_target() {
+                if !self.is_hostile(owner, o.owner)
+                    || !o.is_alive_combat_target()
+                    || self.attack_target_hidden(owner, other_idx)
+                {
                     continue;
                 }
                 let d = pos.distance(o.pos);
@@ -3489,10 +3502,13 @@ impl World {
                     let tgt_ang = angle_between(pos, tpos);
                     let e = &mut self.entities[idx];
                     e.facing_angle = move_angle_toward(e.facing_angle, tgt_ang, 18.0 * dt);
-                    // `RGE_Action_Attack::ready_to_attack`: closer than `minimum_weapon_range`
-                    // it notifies 0x1FE ("too close"), and the unit AI stops the action and
-                    // drops the target (`stopAction`, `removeCurrentTarget`, `stopObject`).
-                    if st.min_range > 0.0 && gap < st.min_range && e.swing.is_none() {
+                    // `RGE_Action_Attack::ready_to_attack`: a hidden target fails the action
+                    // (state 13); closer than `minimum_weapon_range` it notifies 0x1FE ("too
+                    // close"), and the unit AI stops the action and drops the target
+                    // (`stopAction`, `removeCurrentTarget`, `stopObject`).
+                    let hidden = e.swing.is_none() && self.attack_target_hidden(owner, t_idx);
+                    let e = &mut self.entities[idx];
+                    if hidden || (st.min_range > 0.0 && gap < st.min_range && e.swing.is_none()) {
                         self.stop_moving(idx);
                         let e = &mut self.entities[idx];
                         e.state = EntityState::Idle;
@@ -4613,14 +4629,71 @@ impl World {
         }
     }
 
+    /// `RGE_Action_Attack::ready_to_attack`: a player's unit (not a building or wall) on a
+    /// tile the attacker's player has not explored, or has explored but does not see while
+    /// its master's `fog_flag` is 0, cannot be attacked (`set_state(13)`: the action fails).
+    /// Gaia attackers (lions, elephants) are taken to see everything.
+    fn attack_target_hidden(&self, owner: PlayerId, t_idx: usize) -> bool {
+        let t = &self.entities[t_idx];
+        if owner.is_gaia() || t.owner.is_gaia() || t.kind.is_building() {
+            return false;
+        }
+        if self.config.reveal_mode == RevealMode::AllVisible {
+            return false;
+        }
+        match self.fog.state_at(owner, t.pos.x as i32, t.pos.y as i32) {
+            FogState::Visible => false,
+            FogState::Unexplored => true,
+            FogState::Explored => self
+                .tech
+                .get(t.owner.0 as usize)
+                .and_then(|tt| tt.master(Self::master_id(t)))
+                .is_none_or(|m| m.static_ext.fog_flag == 0),
+        }
+    }
+
+    /// `TRIBE_Combat_Object::calc_attack_modifier`: a missile unit higher than its target
+    /// (`higher_than_target`: `world_z` above; the cliff line test needs cliff objects,
+    /// which the simulation has none of) does 1.5×; a melee unit lower than its target
+    /// 0.6666×. Without a live attacker (the missile itself: `RGE_Combat_Object`) 1.
+    fn attack_modifier(&self, attacker: Option<EntityId>, src_master: i16, t_idx: usize) -> f32 {
+        let Some(a) = attacker.and_then(|id| self.entity(id)).filter(|a| !a.is_dying()) else {
+            return 1.0;
+        };
+        let missile = self
+            .tech
+            .get(a.owner.0 as usize)
+            .and_then(|t| t.master(src_master))
+            .is_some_and(|m| m.combat_ext.missile_id >= 0);
+        let za = self.map.object_z(a.pos);
+        let zt = self.map.object_z(self.entities[t_idx].pos);
+        if missile {
+            if za > zt {
+                return 1.5;
+            }
+        } else if za < zt {
+            return 0.6666;
+        }
+        1.0
+    }
+
     /// `RGE_Combat_Object::calculateDamage`: for each weapon `(class, value)` of the
-    /// attacker, subtract the target's armor of that class (or `base_armor`), keep positive
-    /// parts. Terrain (`defense_terrain_bonus`) and height (`calc_attack_modifier`)
-    /// multipliers are 1 here (the engine has no elevation). `None` without DAT masters.
-    fn calc_damage(&self, src_owner: PlayerId, src_master: i16, t_idx: usize) -> Option<f32> {
+    /// attacker, `(value - armor of that class, or base_armor) * terrain * modifier`, keeping
+    /// positive parts. `terrain` is the target's `defense_terrain_bonus` table at its tile
+    /// (`world->terrains[bonus][terrain_type]`), `modifier` `calc_attack_modifier`.
+    /// `None` without DAT masters.
+    fn calc_damage(&self, src_owner: PlayerId, src_master: i16, t_idx: usize, attacker: Option<EntityId>) -> Option<f32> {
         let at = self.tech.get(src_owner.0 as usize)?.master(src_master)?;
         let t = &self.entities[t_idx];
         let tt = self.tech.get(t.owner.0 as usize)?.master(Self::master_id(t))?;
+        let bonus = tt.combat_ext.defense_terrain_bonus;
+        let mult = if bonus >= 0 {
+            let ter = self.map.dat_terrain_at(t.pos.x as i32, t.pos.y as i32) as usize;
+            self.terrain_tables.get(bonus as usize).and_then(|tb| tb.get(ter)).copied().unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        let modifier = self.attack_modifier(attacker, src_master, t_idx);
         let base = tt.combat_ext.base_armor as i32;
         let mut total = 0.0f32;
         for &(class, value) in &at.attacks {
@@ -4630,7 +4703,7 @@ impl World {
                     armor = a.1 as i32;
                 }
             }
-            let d = (value as i32 - armor) as f32;
+            let d = (value as f32 - armor as f32) * mult * modifier;
             if d > 0.0 {
                 total += d;
             }
@@ -4657,7 +4730,7 @@ impl World {
             .and_then(|a| self.entity(a))
             .map(|a| a.owner);
         let dmg = src_owner
-            .and_then(|o| self.calc_damage(o, src_master, t_idx))
+            .and_then(|o| self.calc_damage(o, src_master, t_idx, attacker_id))
             .unwrap_or_else(|| raw_damage - self.stats_for(t_owner).get(tk).armor)
             // `TRIBE_Combat_Object::damage`: every hit takes at least 1 HP.
             .max(1.0);
@@ -5818,7 +5891,8 @@ impl World {
                 {
                     part_vis = true;
                 }
-                let slope = self.map.tile_slope_info(x, y).1;
+                // `tile->tile_type` (`RGE_Map::get_tile_type`).
+                let slope = self.map.idx(x, y).and_then(|i| self.map.tile_type.get(i).copied()).unwrap_or(0);
                 match flat {
                     1 if !matches!(slope, 0 | 5 | 6 | 7 | 8) => return 3,
                     2 if slope != 0 => return 3,
@@ -6255,21 +6329,41 @@ impl World {
         }
     }
 
+    /// `TRIBE_Player::update`, once per second of the player's own `update_time`: a player
+    /// left with no ACTIVE object outside groups 11 (dead), flag, wall, artifact, fishing /
+    /// transport / trade boat and doppelganger loses (`set_game_status(2)`). A foundation
+    /// (UNBUILT) does not count, a finished farm does. Then the standard victory: the last
+    /// team with players still in the game wins.
     fn check_winner(&mut self) {
-        if self.clock.world_time_ms < 1000 || !self.had_opposing_teams {
-            return;
-        }
-        let mut alive_players = Vec::new();
+        let dt = self.clock.dt;
         for pi in 1..self.players.len() {
-            let pid = PlayerId(pi as u8);
-            let alive = self
-                .entities
-                .iter()
-                .any(|e| e.owner == pid && !e.is_dying() && e.kind != UnitKind::Farm && !e.kind.is_artifact());
-            if alive {
-                alive_players.push((pid, self.players[pi].team));
+            self.players[pi].update_time += dt;
+            while self.players[pi].update_time > 1.0 {
+                self.players[pi].update_time -= 1.0;
+                if self.players[pi].defeated {
+                    continue;
+                }
+                let pid = PlayerId(pi as u8);
+                let alive = self.entities.iter().any(|e| {
+                    e.owner == pid
+                        && !e.is_dying()
+                        && !e.is_carcass
+                        && e.is_completed()
+                        && !e.kind.is_wall()
+                        && !e.kind.is_artifact()
+                });
+                if !alive {
+                    self.players[pi].defeated = true;
+                }
             }
         }
+        if !self.had_opposing_teams {
+            return;
+        }
+        let alive_players: Vec<(PlayerId, u8)> = (1..self.players.len())
+            .filter(|&pi| !self.players[pi].defeated)
+            .map(|pi| (PlayerId(pi as u8), self.players[pi].team))
+            .collect();
         if alive_players.is_empty() {
             return;
         }
