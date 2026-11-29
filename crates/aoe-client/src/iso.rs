@@ -194,9 +194,9 @@ pub fn angle_to_slp_facet_hysteresis(
 }
 
 /// Computes normalized 2:1 isometric diamond edge-pan direction when pointer crosses any edge.
-/// Empty strip at the top of the bottom HUD: the pointer there still pans the map down;
-/// below it (the HUD's buttons and panels) the map does not move.
-pub const HUD_PAN_STRIP: f32 = 22.0;
+/// Strip along the bottom of the map view (above the HUD) where the pointer pans the map
+/// down; over the HUD itself the map never pans.
+pub const BOTTOM_PAN_STRIP: f32 = 24.0;
 
 pub fn diamond_edge_pan_dir(
     pos: Pos2,
@@ -205,13 +205,13 @@ pub fn diamond_edge_pan_dir(
     block_bottom: bool,
     block_right: bool,
 ) -> Option<Vec2> {
-    if pos.y > viewport.max.y + HUD_PAN_STRIP {
+    if pos.y > viewport.max.y {
         return None;
     }
     let on_left = pos.x <= screen.min.x + 22.0;
     let on_right = !block_right && pos.x >= screen.max.x - 22.0;
     let on_top = pos.y <= viewport.min.y + 8.0;
-    let on_bottom = !block_bottom && pos.y >= viewport.max.y - 8.0;
+    let on_bottom = !block_bottom && pos.y >= viewport.max.y - BOTTOM_PAN_STRIP;
     if !(on_left || on_right || on_top || on_bottom) {
         return None;
     }
@@ -286,13 +286,15 @@ mod tests {
             None
         );
 
-        // The HUD's top strip pans down; its buttons below do not pan at all.
-        let strip = Pos2::new(viewport.center().x, viewport.max.y + HUD_PAN_STRIP * 0.5);
+        // The map's bottom strip pans down; the HUD below it never pans.
+        let strip = Pos2::new(viewport.center().x, viewport.max.y - BOTTOM_PAN_STRIP * 0.5);
         let d = diamond_edge_pan_dir(strip, viewport, screen, false, false).unwrap();
         assert!(d.y > 0.99, "got {d:?}");
-        let hud = Pos2::new(viewport.center().x, viewport.max.y + HUD_PAN_STRIP + 30.0);
+        let above = Pos2::new(viewport.center().x, viewport.max.y - BOTTOM_PAN_STRIP - 4.0);
+        assert_eq!(diamond_edge_pan_dir(above, viewport, screen, false, false), None);
+        let hud = Pos2::new(viewport.center().x, viewport.max.y + 2.0);
         assert_eq!(diamond_edge_pan_dir(hud, viewport, screen, false, false), None);
-        let hud_left = Pos2::new(screen.min.x, viewport.max.y + HUD_PAN_STRIP + 30.0);
+        let hud_left = Pos2::new(screen.min.x, viewport.max.y + 30.0);
         assert_eq!(diamond_edge_pan_dir(hud_left, viewport, screen, false, false), None);
     }
 }

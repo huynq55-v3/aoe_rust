@@ -975,7 +975,23 @@ Ported from `tech.cpp` (`TRIBE_Player_Tech`), `do_command_research`, `TRIBE_Acti
   a blast radius (`scr_game.cpp:2566`, `area_effect_range != 0`). The ballista's range is 0, so
   it has no Attack Ground, as here.
 - **HUD (client).**
-  - The bottom panel keeps a 22 px empty strip on top. With the pointer there, the map still
-    pans down.
-  - Over the panel's buttons and pictures below that strip, the map does not pan, including
-    at the left and right screen edges.
+  - The bottom 24 px of the map view pans the map down.
+  - Over the bottom panel the map never pans, including at the left and right screen edges.
+  - The panel is filled: a 2:1 minimap of full panel height, larger command buttons, and a
+    larger selection picture and stats.
+
+## Wall placement outline (2026-11-29)
+
+- `TRIBE_Main_View::draw_wall_outline` draws the dragged wall line tile by tile, each with
+  its own facet (`World::wall_line_outline`):
+  - a 45° line is all posts (2);
+  - a leg along y is facet 1, a leg along x is facet 0;
+  - posts go where a leg meets the drag's start or end column / row.
+- The client drew every tile of the outline with frame 0. So only one direction looked like
+  a wall, and the others showed disconnected, wrongly turned segments.
+- The outline now uses the same facet and the same 90° view swap as a built wall.
+- Built walls were already right in every direction: tested with one builder, all 8
+  directions and L-shapes.
+- A 45° wall that runs horizontally on screen is a row of posts. A post is 57 px wide and the
+  tiles are 64 px apart, so the original shows the same small visual gaps.
+  - Units cannot pass between two diagonal wall tiles (tested).

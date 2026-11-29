@@ -1776,6 +1776,34 @@ impl World {
         out
     }
 
+    /// The wall line's tiles with the facet `TRIBE_Main_View::draw_wall_outline` draws
+    /// each one with while placing: a diagonal is all posts (2); a leg along y is facet 1,
+    /// along x facet 0, with a post where it meets the drag's start or end column / row.
+    pub fn wall_line_outline(from: (i32, i32), to: (i32, i32)) -> Vec<((i32, i32), u8)> {
+        let diagonal = (to.0 - from.0).abs() == (to.1 - from.1).abs();
+        let tiles = Self::wall_line_tiles(from, to);
+        let y_major = (to.1 - from.1).abs() > (to.0 - from.0).abs();
+        tiles
+            .into_iter()
+            .map(|(x, y)| {
+                let f = if diagonal {
+                    2
+                } else {
+                    // The tile is on the y leg when it shares the leg's column.
+                    let on_y_leg = if y_major { x == from.0 } else { x == to.0 && y != from.1 };
+                    if on_y_leg {
+                        if y == from.1 || y == to.1 { 2 } else { 1 }
+                    } else if x == from.0 || x == to.0 {
+                        2
+                    } else {
+                        0
+                    }
+                };
+                ((x, y), f)
+            })
+            .collect()
+    }
+
     fn do_command_build_wall(&mut self, player: PlayerId, builders: &[EntityId], from: (i32, i32), to: (i32, i32)) {
         let kind = UnitKind::Wall;
         if self.can_build(player, kind).is_err() {

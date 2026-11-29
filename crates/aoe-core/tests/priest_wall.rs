@@ -334,3 +334,21 @@ fn infinite_farm_stays_full() {
     assert!(w.player(P1).resources.food > food, "farmer brought food back");
     assert!(w.entity(farm).is_some_and(|e| e.resource_left >= full - 1.0));
 }
+
+/// `TRIBE_Main_View::draw_wall_outline`: the placement outline's facet per tile.
+#[test]
+fn wall_outline_facets_follow_the_legs() {
+    let f = |a, b| World::wall_line_outline(a, b).into_iter().map(|(_, f)| f).collect::<Vec<_>>();
+    assert_eq!(f((0, 0), (4, 0)), [2, 0, 0, 0, 2]);
+    assert_eq!(f((4, 0), (0, 0)), [2, 0, 0, 0, 2]);
+    assert_eq!(f((0, 0), (0, 3)), [2, 1, 1, 2]);
+    assert_eq!(f((0, 3), (0, 0)), [2, 1, 1, 2]);
+    assert_eq!(f((0, 0), (3, 3)), [2, 2, 2, 2]);
+    assert_eq!(f((0, 0), (3, -3)), [2, 2, 2, 2]);
+    // Along y first, then along x at the end row.
+    let t = World::wall_line_outline((0, 0), (2, 4));
+    assert_eq!(t, [((0, 0), 2), ((0, 1), 1), ((0, 2), 1), ((0, 3), 1), ((0, 4), 2), ((1, 4), 0), ((2, 4), 2)]);
+    // Along x first, then along y at the end column.
+    let t = World::wall_line_outline((0, 0), (4, -2));
+    assert_eq!(t, [((0, 0), 2), ((1, 0), 0), ((2, 0), 0), ((3, 0), 0), ((4, 0), 2), ((4, -1), 1), ((4, -2), 2)]);
+}

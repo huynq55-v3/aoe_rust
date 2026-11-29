@@ -119,9 +119,20 @@ pub fn button(
 
 /// A small picture followed by a value, for panels.
 pub fn item(ui: &mut egui::Ui, tex: Option<&egui::TextureHandle>, fallback: &str, text: impl Into<egui::WidgetText>) {
+    item_sized(ui, tex, fallback, text, 20.0);
+}
+
+/// `item` with a picture of `size` pixels.
+pub fn item_sized(
+    ui: &mut egui::Ui,
+    tex: Option<&egui::TextureHandle>,
+    fallback: &str,
+    text: impl Into<egui::WidgetText>,
+    size: f32,
+) {
     match tex {
         Some(t) => {
-            ui.add(egui::Image::new((t.id(), egui::vec2(20.0, 20.0))));
+            ui.add(egui::Image::new((t.id(), egui::vec2(size, size))));
         }
         None => {
             ui.label(fallback);

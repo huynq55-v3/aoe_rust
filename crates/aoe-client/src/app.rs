@@ -1,7 +1,7 @@
 use crate::atlas::{AtlasKey, AtlasRegion, SpriteAtlas};
 use crate::icons;
 use crate::iso::{
-    Camera, ELEV_PX, HUD_PAN_STRIP, angle_to_facet_n, angle_to_slp_facet_hysteresis, diamond_edge_pan_dir, lerp_angle,
+    Camera, ELEV_PX, angle_to_facet_n, angle_to_slp_facet_hysteresis, diamond_edge_pan_dir, lerp_angle,
     screen_to_world_elev, visible_tile_bounds, world_to_iso, world_to_screen_elev,
 };
 use crate::renderer::{BatchDraw, SpriteBatchCallback, SpriteInstance, WgpuSpriteRenderer};
@@ -58,6 +58,11 @@ enum AnimPlayback {
     HoldLast(f32),
     Progress(f32),
 }
+
+/// Bottom HUD height; the minimap fills it (2:1), the selection column is `SEL_W` wide.
+const HUD_H: f32 = 180.0;
+const MINIMAP_H: f32 = HUD_H - 16.0;
+const SEL_W: f32 = 320.0;
 
 pub struct AoeApp {
     screen: AppScreen,
@@ -1241,7 +1246,9 @@ impl AoeApp {
     }
 
     /// Standing sprite (first frame of every layer) of a building player 1 would place now.
-    fn building_ghost_layers(&mut self, kind: UnitKind) -> Vec<(AtlasRegion, i16, i16)> {
+    /// The placement ghost's layers. `facet` is a wall's facet (`connect`), turned like a
+    /// built wall's; other buildings draw their first frame.
+    fn building_ghost_layers(&mut self, kind: UnitKind, facet: u8) -> Vec<(AtlasRegion, i16, i16)> {
         let p = self.world.player(PlayerId::PLAYER1);
         let (civ, age, pcolor) = (p.civ, p.age, p.color_idx);
         if let Some(assets) = &self.assets {
@@ -1252,7 +1259,17 @@ impl AoeApp {
                 if layer.is_damage_flame {
                     continue;
                 }
-                let key = AtlasKey { slp_id: layer.slp_id, frame: 0, player_color: pcolor, flip_x: false };
+                let frame = if kind.is_wall() {
+                    let f = match facet {
+                        0 => 1,
+                        1 => 0,
+                        f => f as usize,
+                    };
+                    f.min(layer.angle_count.max(1) as usize - 1) * (layer.frame_count as usize).max(1)
+                } else {
+                    0
+                };
+                let key = AtlasKey { slp_id: layer.slp_id, frame: frame as u16, player_color: pcolor, flip_x: false };
                 if let Some(reg) = self.atlas.get_or_load(key, Some(assets), Some(kind), None) {
                     out.push((reg, layer.offset_x, layer.offset_y));
                 }
@@ -1584,17 +1601,21 @@ impl AoeApp {
         {
             let wp = screen_to_world_elev(pointer, &self.camera, viewport, &self.world.map);
             let fp = bkind.footprint();
+            // Walls: `draw_wall_outline` draws each tile with its own facet.
             let tiles = if bkind.is_wall() {
                 let end = (wp.x.floor() as i32, wp.y.floor() as i32);
-                World::wall_line_tiles(self.wall_drag_start.unwrap_or(end), end)
+                World::wall_line_outline(self.wall_drag_start.unwrap_or(end), end)
             } else {
                 vec![(
-                    (wp.x - fp.0 as f32 * 0.5).round() as i32,
-                    (wp.y - fp.1 as f32 * 0.5).round() as i32,
+                    (
+                        (wp.x - fp.0 as f32 * 0.5).round() as i32,
+                        (wp.y - fp.1 as f32 * 0.5).round() as i32,
+                    ),
+                    0,
                 )]
             };
-            let layers = self.building_ghost_layers(bkind);
-            for tile in tiles {
+            for (tile, facet) in tiles {
+                let layers = self.building_ghost_layers(bkind, facet);
                 let valid = self.world.check_build_placement(PlayerId::PLAYER1, bkind, tile) == 0;
                 let pos = Vec2::new(tile.0 as f32 + fp.0 as f32 * 0.5, tile.1 as f32 + fp.1 as f32 * 0.5);
                 let elev = self.world.map.elevation_at_world(pos);
@@ -2059,7 +2080,7 @@ impl AoeApp {
             }
         }
 
-        let size = EguiVec2::new(260.0, 130.0);
+        let size = EguiVec2::new(MINIMAP_H * 2.0, MINIMAP_H);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
         self.minimap_rect = rect;
         self.minimap_hovered = resp.hovered();
@@ -2416,16 +2437,13 @@ impl AoeApp {
 
     fn draw_bottom_bar(&mut self, ctx: &egui::Context, viewport: Rect) {
         egui::TopBottomPanel::bottom("aoe_bottom_hud")
-            .exact_height(172.0)
+            .exact_height(HUD_H)
             .show(ctx, |ui| {
                 let ctx = ui.ctx().clone();
-                // The empty strip on top still pans the map (`HUD_PAN_STRIP`); the
-                // buttons sit below it, where the map stays put.
-                ui.add_space(HUD_PAN_STRIP);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.set_min_width(240.0);
-                        ui.set_max_width(240.0);
+                        ui.set_min_width(SEL_W);
+                        ui.set_max_width(SEL_W);
                         if self.selection.is_empty() {
                             ui.label("Left-click or drag to select.");
                             ui.label("Right-click: move / gather / attack.");
@@ -2451,7 +2469,7 @@ impl AoeApp {
                                 for (k, o, c) in counts {
                                     let t = self.unit_icon(&ctx, o, k);
                                     let tip = format!("{c} × {}", self.kind_label(o, k));
-                                    let r = icons::button(ui, t.as_ref(), k.display_name(), 40.0, true, false, &tip);
+                                    let r = icons::button(ui, t.as_ref(), k.display_name(), 50.0, true, false, &tip);
                                     if c > 1 {
                                         ui.painter().text(
                                             r.rect.right_bottom() - egui::vec2(3.0, 2.0),
@@ -2478,7 +2496,8 @@ impl AoeApp {
                     ui.separator();
 
                     ui.vertical(|ui| {
-                        let avail_w = (ui.available_width() - 280.0).max(240.0);
+                        // Leave the minimap its square of the panel (2:1, full height).
+                        let avail_w = (ui.available_width() - MINIMAP_H * 2.0 - 24.0).max(240.0);
                         ui.set_min_width(avail_w);
                         ui.set_max_width(avail_w);
 
@@ -2502,7 +2521,7 @@ impl AoeApp {
                         let own_selected = self.selection.iter().any(|&id| {
                             self.world.entity(id).is_some_and(|e| e.owner == PlayerId::PLAYER1 && !e.is_dying())
                         });
-                        const B: f32 = 40.0;
+                        const B: f32 = 52.0;
 
                         ui.horizontal_wrapped(|ui| {
                             let stop_tip = "Stop [S]";
@@ -2683,11 +2702,11 @@ impl AoeApp {
         };
         ui.horizontal(|ui| {
             if let Some(t) = self.unit_icon(ctx, e.owner, e.kind) {
-                ui.add(egui::Image::new((t.id(), egui::vec2(52.0, 52.0))));
+                ui.add(egui::Image::new((t.id(), egui::vec2(76.0, 76.0))));
             }
             ui.vertical(|ui| {
-                ui.strong(self.kind_label(e.owner, e.kind));
-                ui.label(owner_lbl);
+                ui.label(egui::RichText::new(self.kind_label(e.owner, e.kind)).strong().size(18.0));
+                ui.label(egui::RichText::new(owner_lbl).size(15.0));
                 if e.max_hp > 0.0 {
                     let f = (e.hp / e.max_hp).clamp(0.0, 1.0);
                     let col = if f > 0.5 {
@@ -2699,7 +2718,7 @@ impl AoeApp {
                     };
                     ui.add(
                         egui::ProgressBar::new(f)
-                            .desired_width(160.0)
+                            .desired_width(SEL_W - 100.0)
                             .fill(col)
                             .text(format!("{:.0}/{:.0}", e.hp, e.max_hp)),
                     );
@@ -2714,14 +2733,14 @@ impl AoeApp {
                 let atk: i16 = m.attacks.iter().map(|&(_, v)| v).max().unwrap_or(0);
                 if atk > 0 {
                     let t = self.icon(ctx, icons::ITEM, icons::ITEM_ATTACK);
-                    icons::item(ui, t.as_ref(), "Atk", atk.to_string());
+                    icons::item_sized(ui, t.as_ref(), "Atk", egui::RichText::new(atk.to_string()).size(16.0), 26.0);
                 }
                 let arm: i16 = m.armors.iter().filter(|&&(c, _)| c == 4).map(|&(_, v)| v).sum();
                 let t = self.icon(ctx, icons::ITEM, icons::ITEM_ARMOR);
-                icons::item(ui, t.as_ref(), "Arm", arm.to_string());
+                icons::item_sized(ui, t.as_ref(), "Arm", egui::RichText::new(arm.to_string()).size(16.0), 26.0);
                 if m.max_range > 1.0 {
                     let t = self.icon(ctx, icons::ITEM, icons::ITEM_RANGE);
-                    icons::item(ui, t.as_ref(), "Rng", format!("{:.0}", m.max_range));
+                    icons::item_sized(ui, t.as_ref(), "Rng", egui::RichText::new(format!("{:.0}", m.max_range)).size(16.0), 26.0);
                 }
             }
             if e.kind == UnitKind::Priest {
@@ -2735,20 +2754,20 @@ impl AoeApp {
             if e.resource_left > 0.0 {
                 let res = if e.kind == UnitKind::Farm { Some(aoe_core::ResourceType::Food) } else { e.kind.resource_yield() };
                 let t = res.and_then(|r| self.icon(ctx, icons::ITEM, icons::item_for(r)));
-                icons::item(ui, t.as_ref(), "Left", format!("{:.0}", e.resource_left));
+                icons::item_sized(ui, t.as_ref(), "Left", egui::RichText::new(format!("{:.0}", e.resource_left)).size(16.0), 26.0);
             }
             if let Some(rt) = e.carry_type
                 && e.carry_amount > 0.0
             {
                 let t = self.icon(ctx, icons::ITEM, icons::item_for(rt));
-                icons::item(ui, t.as_ref(), rt.name(), format!("{:.0}", e.carry_amount));
+                icons::item_sized(ui, t.as_ref(), rt.name(), egui::RichText::new(format!("{:.0}", e.carry_amount)).size(16.0), 26.0);
             }
         });
         if !e.is_completed() {
             ui.horizontal(|ui| {
                 let t = self.icon(ctx, icons::ITEM, icons::ITEM_PROGRESS);
-                icons::item(ui, t.as_ref(), "Build", "");
-                ui.add(egui::ProgressBar::new(e.build_progress.clamp(0.0, 1.0)).desired_width(150.0).show_percentage());
+                icons::item_sized(ui, t.as_ref(), "Build", egui::RichText::new("").size(16.0), 26.0);
+                ui.add(egui::ProgressBar::new(e.build_progress.clamp(0.0, 1.0)).desired_width(SEL_W - 60.0).show_percentage());
             });
         }
         if let Some(front) = e.train_queue.front() {
@@ -2766,9 +2785,9 @@ impl AoeApp {
             };
             ui.horizontal(|ui| {
                 if let Some(t) = tex {
-                    ui.add(egui::Image::new((t.id(), egui::vec2(32.0, 32.0)))).on_hover_text(&name);
+                    ui.add(egui::Image::new((t.id(), egui::vec2(40.0, 40.0)))).on_hover_text(&name);
                 }
-                ui.add(egui::ProgressBar::new(pct).desired_width(110.0).show_percentage());
+                ui.add(egui::ProgressBar::new(pct).desired_width(SEL_W - 120.0).show_percentage());
                 if e.train_queue.len() > 1 {
                     ui.label(format!("×{}", e.train_queue.len()));
                 }
