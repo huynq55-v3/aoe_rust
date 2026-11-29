@@ -1017,3 +1017,24 @@ Ported from `tech.cpp` (`TRIBE_Player_Tech`), `do_command_research`, `TRIBE_Acti
   rubble.
   - Placement already let a building go over trees, but the tree stayed.
   - The tree is now removed with its wood. The building's tiles stay blocked.
+
+## Attack animations, minimum range, building over trees (2026-11-29)
+
+- **Attack animations, all 19 unit kinds.** Checked from frame sequences, each unit attacking
+  an enemy house. Melee units loop the fight sprite. Missile units play it once per shot,
+  then show the wait sprite. Siege fires at its fire frame.
+  - **Fixed: villagers.** An attacking villager was drawn standing, because the villager
+    branch picked its sprite from the gather action only. It now uses its master's fight
+    sprite, driven by `fight_t` like other melee units.
+- **Minimum range (`RGE_Action_Attack::ready_to_attack`).** A target closer than
+  `minimum_weapon_range` notifies 0x1FE. The unit AI then stops the action and drops the
+  target (`stopAction`, `removeCurrentTarget`, `stopObject`).
+  - The engine used to keep the unit in attack state forever without firing. For example, a
+    Ballista (minimum range 3) next to a house just stood there.
+  - Now the unit goes idle, for `AttackUnit` and `AttackGround` alike.
+- **Building over trees (`check_placement` with `can_be_built_on_flag = 1`).** Placement skips
+  every object whose master `can_be_built_on`, however many there are.
+  - Scattered trees have the flag: Tree01–24, Tree94 and the pines (75 wood).
+  - Forest trees do not: Tree_Forest_*, Tree90–93 (40 wood). They block placement.
+  - So a building can go over any number of lone trees, but not into a forest. The engine
+    already did this.

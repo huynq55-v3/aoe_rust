@@ -1337,6 +1337,16 @@ impl AoeApp {
             return (gid, AnimPlayback::Loop);
         }
         if e.kind == UnitKind::Villager {
+            // Attacking (`RGE_Action_Attack`): its master's fight sprite from each blow,
+            // looped while it fights, like any melee unit.
+            if matches!(e.state, EntityState::AttackUnit(_) | EntityState::AttackGround { .. })
+                && let Some(t) = e.fight_t
+            {
+                let g = self.world.master_attack_graphic(e.owner, World::master_id(e));
+                if g >= 0 {
+                    return (g, AnimPlayback::At(t));
+                }
+            }
             let vg = self.world.stats.villager_graphics(e.villager_role);
             let gid = match e.villager_action {
                 VillagerAction::Idle => {

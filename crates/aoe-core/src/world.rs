@@ -718,7 +718,7 @@ impl World {
     }
 
     /// Master id of an entity's current master (`RGE_Static_Object::master_obj`).
-    fn master_id(e: &Entity) -> i16 {
+    pub fn master_id(e: &Entity) -> i16 {
         if e.kind == UnitKind::Villager {
             match e.villager_role {
                 VillagerRole::Miner if e.carry_type == Some(ResourceType::Gold) => 251,
@@ -3136,6 +3136,11 @@ impl World {
 
     /// Seconds from the start of `master`'s fight sprite to its fire frame, and the
     /// sprite's length (0, 0 without a DAT: the attack happens at once).
+    /// The fight sprite (`attack_graphic`) of `owner`'s master `master` (-1 if none).
+    pub fn master_attack_graphic(&self, owner: PlayerId, master: i16) -> i16 {
+        self.tech.get(owner.0 as usize).and_then(|t| t.master(master)).map_or(-1, |m| m.attack_graphic)
+    }
+
     pub fn fight_timing(&self, owner: PlayerId, master: i16) -> (f32, f32) {
         let Some(m) = self.tech.get(owner.0 as usize).and_then(|t| t.master(master)) else {
             return (0.0, 0.0);
@@ -3407,8 +3412,16 @@ impl World {
                 let tgt_ang = angle_between(pos, gpos);
                 let e = &mut self.entities[idx];
                 e.facing_angle = move_angle_toward(e.facing_angle, tgt_ang, 18.0 * dt);
-                // Closer than `minimum_weapon_range` it waits without firing.
-                let ready = e.attack_cooldown <= 0.0 && dist >= st.min_range;
+                // Closer than `minimum_weapon_range`: "too close" (0x1FE), the unit AI stops
+                // the action (`ready_to_attack`, target_obj == 0 path).
+                if dist < st.min_range && e.swing.is_none() {
+                    e.state = EntityState::Idle;
+                    e.attack_engaged = false;
+                    e.fight_t = None;
+                    e.idle_ai_ms = 1500;
+                    return;
+                }
+                let ready = e.attack_cooldown <= 0.0;
                 if ready && e.swing.is_none() && fired && indirect == 0 {
                     // State 7 → 2: the attack is over.
                     e.state = EntityState::Idle;
@@ -3476,8 +3489,19 @@ impl World {
                     let tgt_ang = angle_between(pos, tpos);
                     let e = &mut self.entities[idx];
                     e.facing_angle = move_angle_toward(e.facing_angle, tgt_ang, 18.0 * dt);
-                    // `RGE_Action_Attack`: closer than `minimum_weapon_range` it does not fire.
-                    let ready = e.attack_cooldown <= 0.0 && !(st.min_range > 0.0 && gap < st.min_range);
+                    // `RGE_Action_Attack::ready_to_attack`: closer than `minimum_weapon_range`
+                    // it notifies 0x1FE ("too close"), and the unit AI stops the action and
+                    // drops the target (`stopAction`, `removeCurrentTarget`, `stopObject`).
+                    if st.min_range > 0.0 && gap < st.min_range && e.swing.is_none() {
+                        self.stop_moving(idx);
+                        let e = &mut self.entities[idx];
+                        e.state = EntityState::Idle;
+                        e.attack_engaged = false;
+                        e.fight_t = None;
+                        e.idle_ai_ms = 1500;
+                        return;
+                    }
+                    let ready = e.attack_cooldown <= 0.0;
                     if self.attack_swing(idx, ready, eff_reload, st.is_ranged, src_master) {
                         let e = &self.entities[idx];
                         if st.is_ranged {

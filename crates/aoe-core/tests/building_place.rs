@@ -84,3 +84,34 @@ fn age_effects_turn_buildings_to_their_age_look() {
     let new = w.spawn_entity(P1, UnitKind::House, p + glam::Vec2::new(34.0, 30.0), 0, 1.0, (0, 0));
     assert_eq!(w.entity(new).unwrap().bldg_facet, 1);
 }
+
+/// `RGE_Action_Attack::ready_to_attack`: a target closer than `minimum_weapon_range`
+/// notifies 0x1FE and the unit AI stops the attack; it does not wait there forever.
+#[test]
+fn a_ballista_too_close_stops_and_one_in_range_fires() {
+    let Some(dat) = dat() else { return };
+    for (dist, fires) in [(3.2f32, false), (4.6, true)] {
+        let mut w = world(&dat);
+        let base = glam::Vec2::new(w.map.width as f32 * 0.5, w.map.height as f32 * 0.5);
+        for e in w.entities.iter_mut() {
+            if e.pos.distance(base) < 12.0 {
+                e.pos = glam::Vec2::new(1.0, 1.0);
+            }
+        }
+        let tile = (base.x as i32, base.y as i32);
+        w.map.set_building_footprint(tile, (2, 2), UnitKind::House, true);
+        let hp = glam::Vec2::new(tile.0 as f32 + 1.0, tile.1 as f32 + 1.0);
+        let house = w.spawn_entity(PlayerId::PLAYER2, UnitKind::House, hp, 0, 1.0, tile);
+        let b = w.spawn_entity(P1, UnitKind::Ballista, hp - glam::Vec2::new(dist, dist), 0, 1.0, (0, 0));
+        w.step(&[(P1, Command::AttackUnit { units: vec![b], target: house })]);
+        let mut shot = false;
+        for _ in 0..30 * 6 {
+            w.step(&[]);
+            shot |= !w.projectiles.is_empty();
+        }
+        assert_eq!(shot, fires, "dist {dist}");
+        if !fires {
+            assert!(matches!(w.entity(b).unwrap().state, aoe_core::EntityState::Idle));
+        }
+    }
+}
