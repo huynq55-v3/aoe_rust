@@ -196,6 +196,11 @@ pub struct Entity {
     /// Wall frame set by `TRIBE_Building_Object::connect` (0 east-west, 1 north-south, 2 post).
     #[serde(default)]
     pub wall_facet: u8,
+    /// A building's facet (`TRIBE_Building_Object::facet`): the master's `building_facet`
+    /// when placed and when finished, and set by age effects (attribute 17). It picks the
+    /// age look of the standing sprite.
+    #[serde(default)]
+    pub bldg_facet: u8,
     /// Convert / heal action `target_x/y` (position of the target when last checked).
     #[serde(default)]
     pub action_pos: Vec2,
@@ -705,6 +710,13 @@ impl World {
             .map_or((4.0, 1.5), |m| (m.max_range, m.reload_time))
     }
 
+    /// `TRIBE_Master_Building_Object::building_facet` of `owner`'s master of `kind`.
+    pub fn master_building_facet(&self, owner: PlayerId, kind: UnitKind) -> u8 {
+        self.master_of(owner, kind)
+            .and_then(|m| m.building_ext.as_ref())
+            .map_or(0, |b| b.building_facet.max(0) as u8)
+    }
+
     /// Master id of an entity's current master (`RGE_Static_Object::master_obj`).
     fn master_id(e: &Entity) -> i16 {
         if e.kind == UnitKind::Villager {
@@ -736,6 +748,20 @@ impl World {
         let pi = owner.0 as usize;
         if pi >= self.tech.len() {
             return;
+        }
+        let events = std::mem::take(&mut self.tech[pi].facet_events);
+        for (id, group, facet) in events {
+            for i in 0..self.entities.len() {
+                let e = &self.entities[i];
+                if e.owner != owner || !e.kind.is_building() {
+                    continue;
+                }
+                let mid = Self::master_id(e);
+                let hit = if id >= 0 { mid == id } else { group >= 0 && self.master_class(owner, mid) == group };
+                if hit {
+                    self.entities[i].bldg_facet = facet;
+                }
+            }
         }
         let new_stats = self.stats.for_player(&self.tech[pi]);
         for e in self.entities.iter_mut().filter(|e| e.owner == owner && !e.is_dying()) {
@@ -1060,6 +1086,8 @@ impl World {
             // The default task's `RGE_Action_Make::first_in_stack`: timer = attribute 36.
             self.entities[idx].farm_timer = self.stats_for(owner).work.farm_food;
         }
+        // `TRIBE_Building_Object::set_object_state(ACTIVE)`: facet = master's building_facet.
+        self.entities[idx].bldg_facet = self.master_building_facet(owner, kind);
         if kind.is_wall() {
             self.wall_connect(idx);
         }
@@ -1270,6 +1298,7 @@ impl World {
             seen_mask: 0,
             faith: if kind == UnitKind::Priest { 100.0 } else { 0.0 },
             wall_facet: 2,
+            bldg_facet: self.master_building_facet(owner, kind),
             action_pos: Vec2::ZERO,
             farm_timer: 0.0,
             swing: None,
@@ -1278,10 +1307,77 @@ impl World {
         self.id_to_index.insert(id, idx);
         self.add_entity_to_obstruction(idx);
         self.register_static_tiles(kind, pos, building_tile, true);
+        if kind.is_building() {
+            // `TRIBE_Building_Object` constructor.
+            self.check_destructables(idx);
+        }
         if kind.is_building() && build_progress >= 1.0 {
             self.on_building_completed(idx);
         }
         id
+    }
+
+    /// `TRIBE_World::check_destructables(player, obj_id, x, y, delete_flag 0)`, run when a
+    /// building object is made (a foundation placed): every object on the tiles within 3
+    /// of it whose master `can_be_built_on` (trees, stumps, corpses, rubble) and that
+    /// overlaps its radius is removed (`destroy_obj`: no stump, no wood left).
+    fn check_destructables(&mut self, b_idx: usize) {
+        let (owner, kind, col, row) = {
+            let b = &self.entities[b_idx];
+            (b.owner, b.kind, b.pos.x, b.pos.y)
+        };
+        let me = self.stats_for(owner).placement(kind, 0);
+        let (rx, ry) = me.radius;
+        if !(rx > 0.0 || ry > 0.0) {
+            return;
+        }
+        let (w, h) = (self.map.width as i32, self.map.height as i32);
+        let (x_min, y_min) = (((col - 3.0) as i32).max(0), ((row - 3.0) as i32).max(0));
+        let (x_max, y_max) = (((col + 3.0) as i32).min(w - 1), ((row + 3.0) as i32).min(h - 1));
+        let mut hit = Vec::new();
+        for (i, e) in self.entities.iter().enumerate() {
+            if i == b_idx || e.kind == kind {
+                continue;
+            }
+            let (tx, ty) = (e.pos.x as i32, e.pos.y as i32);
+            if tx < x_min || tx > x_max || ty < y_min || ty > y_max {
+                continue;
+            }
+            // A felled tree, a carcass or a corpse is the master's death object
+            // (stump, `Dead_*`, rubble) in the original.
+            let dead = e.is_felled || e.is_carcass || e.is_skeleton_corpse;
+            let (flag, (orx, ory)) = if dead {
+                let Some(m) = self
+                    .tech
+                    .get(e.owner.0 as usize)
+                    .and_then(|t| t.master(Self::master_id(e)))
+                    .and_then(|m| self.tech.get(e.owner.0 as usize)?.master(m.static_ext.death_spawn_obj_id))
+                else {
+                    continue;
+                };
+                (m.static_ext.can_be_built_on, m.collision_size)
+            } else {
+                let p = self.stats_for(e.owner).placement(e.kind, e.variant);
+                (p.can_be_built_on, p.radius)
+            };
+            if flag == 0 {
+                continue;
+            }
+            if (e.pos.x - col).abs() < orx + rx && (e.pos.y - row).abs() < ory + ry {
+                hit.push(i);
+            }
+        }
+        if hit.is_empty() {
+            return;
+        }
+        for i in hit {
+            self.mark_entity_dying(i, 99.0, self.entities[i].is_skeleton_corpse);
+            self.entities[i].death_timer = 99.0;
+            self.entities[i].resource_left = 0.0;
+        }
+        // A removed tree unblocked its tile: the new building's footprint stays.
+        let (tile, fp) = (self.entities[b_idx].building_tile, kind.footprint());
+        self.map.set_building_footprint(tile, fp, kind, true);
     }
 
     /// Why `player` cannot research `tech` at `building` now (None: it can).
@@ -5867,7 +5963,13 @@ impl World {
                 if kind.is_building() {
                     self.map
                         .set_building_footprint(building_tile, kind.footprint(), kind, false);
-                } else if kind.is_gaia_resource() {
+                } else if kind.is_gaia_resource()
+                    && !self
+                        .map
+                        .idx(pos.x as i32, pos.y as i32)
+                        .is_some_and(|i| self.map.building_occupied[i])
+                {
+                    // Not under a building placed over it (`check_destructables`).
                     self.map.set_blocked(pos.x as i32, pos.y as i32, false);
                 }
                 // `~TRIBE_Action_Make_Tech`: `cancel_research(id, refund = 0)`.

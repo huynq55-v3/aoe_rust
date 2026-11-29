@@ -1195,6 +1195,9 @@ impl AoeApp {
                         f => f as usize,
                     };
                     (f.min(layer.angle_count.max(1) as usize - 1), false, 0)
+                } else if e.kind.is_building() {
+                    // `TRIBE_Building_Object::facet`: the age look (`building_facet`).
+                    ((e.bldg_facet as usize).min(layer.angle_count.max(1) as usize - 1), false, 0)
                 } else {
                     angle_to_slp_facet_hysteresis(
                         render_facing,
@@ -1203,7 +1206,7 @@ impl AoeApp {
                         layer.mirroring_mode,
                     )
                 };
-                if li == 0 && layer.angle_count > 1 && !e.kind.is_wall() {
+                if li == 0 && layer.angle_count > 1 && !e.kind.is_building() {
                     self.visual_octants.insert(e.id, oct);
                 }
                 let frame_in_angle = match playback {
@@ -1247,7 +1250,7 @@ impl AoeApp {
 
     /// Standing sprite (first frame of every layer) of a building player 1 would place now.
     /// The placement ghost's layers. `facet` is a wall's facet (`connect`), turned like a
-    /// built wall's; other buildings draw their first frame.
+    /// built wall's, or another building's `building_facet` (its age look).
     fn building_ghost_layers(&mut self, kind: UnitKind, facet: u8) -> Vec<(AtlasRegion, i16, i16)> {
         let p = self.world.player(PlayerId::PLAYER1);
         let (civ, age, pcolor) = (p.civ, p.age, p.color_idx);
@@ -1267,7 +1270,7 @@ impl AoeApp {
                     };
                     f.min(layer.angle_count.max(1) as usize - 1) * (layer.frame_count as usize).max(1)
                 } else {
-                    0
+                    (facet as usize).min(layer.angle_count.max(1) as usize - 1) * (layer.frame_count as usize).max(1)
                 };
                 let key = AtlasKey { slp_id: layer.slp_id, frame: frame as u16, player_color: pcolor, flip_x: false };
                 if let Some(reg) = self.atlas.get_or_load(key, Some(assets), Some(kind), None) {
@@ -1611,7 +1614,8 @@ impl AoeApp {
                         (wp.x - fp.0 as f32 * 0.5).round() as i32,
                         (wp.y - fp.1 as f32 * 0.5).round() as i32,
                     ),
-                    0,
+                    // `TRIBE_Master_Building_Object::draw`: the master's building_facet.
+                    self.world.master_building_facet(PlayerId::PLAYER1, bkind),
                 )]
             };
             for (tile, facet) in tiles {
@@ -2824,8 +2828,14 @@ impl AoeApp {
         } else {
             icons::UNIT
         };
+        // `button_pict + building_facet`: a building's picture follows its age look.
+        let facet = if kind.is_building() {
+            self.world.master_building_facet(if owner.is_gaia() { PlayerId::PLAYER1 } else { owner }, kind) as i16
+        } else {
+            0
+        };
         let color = if owner.is_gaia() { 0 } else { self.world.player(owner).color_idx };
-        self.icons.get(ctx, self.assets.as_ref(), slp, pict as usize, color)
+        self.icons.get(ctx, self.assets.as_ref(), slp, (pict + facet) as usize, color)
     }
 
     fn tech_icon(&mut self, ctx: &egui::Context, tech: usize) -> Option<egui::TextureHandle> {

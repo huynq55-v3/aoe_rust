@@ -58,6 +58,10 @@ pub struct PlayerTech {
     pub tech_state: Vec<i8>,
     /// `Tech_Player_Tree::research_done` (seconds of research so far).
     pub tech_done: Vec<f32>,
+    /// `RGE_Player::modify_tobj(.., flag 17)` also sets the facet of the player's live
+    /// buildings of that master (`TRIBE_Building_Object::modify`): `(id, group, facet)`
+    /// events for the world to apply, drained by it.
+    pub facet_events: Vec<(i16, i16, u8)>,
 }
 
 pub mod tech_state {
@@ -79,6 +83,7 @@ impl PlayerTech {
             applied_effects: Vec::new(),
             tech_state: vec![0; dat.techs.len()],
             tech_done: vec![0.0; dat.techs.len()],
+            facet_events: Vec::new(),
         }
     }
 
@@ -205,7 +210,12 @@ impl PlayerTech {
         }
         for c in &effect.commands {
             match c.command {
-                0 => self.modify_tobj(c.a, c.b, c.amount, c.c, Op::Set),
+                0 => {
+                    if c.c == 17 {
+                        self.facet_events.push((c.a, c.b, c.amount as i32 as u8));
+                    }
+                    self.modify_tobj(c.a, c.b, c.amount, c.c, Op::Set)
+                }
                 4 => self.modify_tobj(c.a, c.b, c.amount, c.c, Op::Add),
                 5 => self.modify_tobj(c.a, c.b, c.amount, c.c, Op::Mul),
                 1 => {

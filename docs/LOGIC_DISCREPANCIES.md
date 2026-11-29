@@ -995,3 +995,25 @@ Ported from `tech.cpp` (`TRIBE_Player_Tech`), `do_command_research`, `TRIBE_Acti
 - A 45° wall that runs horizontally on screen is a row of posts. A post is 57 px wide and the
   tiles are 64 px apart, so the original shows the same small visual gaps.
   - Units cannot pass between two diagonal wall tiles (tested).
+
+## Building age looks and trees under foundations (2026-11-29)
+
+- **Age looks (`building_facet`, attribute 17).** A building's standing sprite has one facet
+  per age look. `TRIBE_Building_Object::facet` picks the facet.
+  - The facet is set from the master's `building_facet` when the object is made and again
+    when it is finished.
+  - Age effects set attribute 17 (`modify_tobj`, effect command 0). That changes the master
+    and every live building of that master. Effect 4 (add) changes only the master.
+  - Upgrading a master (`copy_obj`) does not touch live objects' facets.
+  - Before this fix the engine updated the masters but no entity carried the facet, and the
+    client drew a building's facet from its facing. Tool Age Town Centers and later houses
+    therefore kept the wrong look.
+  - Now `Entity::bldg_facet` follows those rules. The client draws with it.
+  - The placement ghost and the building's button picture use the master's
+    `building_facet` (`button_pict + building_facet`).
+- **Trees under a foundation (`TRIBE_World::check_destructables`).** When a building object
+  is made, every object within 3 tiles whose master `can_be_built_on` and that overlaps the
+  building's radius is destroyed. This covers trees, stumps, dead units and animals, and
+  rubble.
+  - Placement already let a building go over trees, but the tree stayed.
+  - The tree is now removed with its wood. The building's tiles stay blocked.
