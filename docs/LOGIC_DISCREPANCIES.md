@@ -1220,3 +1220,36 @@ doppelgangers.
     state 7), for the target's owner at the priest's position.
 
   Engine-only attack starts (attack-move, wildlife) make no flare.
+
+## 2026-11-29 — production queue and population (item 9)
+
+- **One unit type per queue (`add_to_production_queue`).** Queuing a different unit than
+  the last record first empties the queue. Every queued unit is refunded, and the unit in
+  training loses its progress. Before, Rust queued any mix of units.
+- **No queue limit.** Each `Train` command pays at once and adds one unit
+  (`TRIBE_Command_Queue`, `train_count` 1). The engine's cap of 8 is gone for units.
+- **`Command::Untrain` (new: right click, `train_count` -1).** It removes one unit of that
+  kind from the end of the queue and refunds it. If that was the last one, the unit in
+  training loses its progress.
+- **Research and the unit queue.**
+  - Research can start while units are queued (`do_command_research` only checks the
+    building's own action). The unit queue is then cancelled and refunded (the next
+    `update_production_queue`).
+  - `Train` while the building researches is refused. In the original the queued unit
+    would be cancelled and refunded on the next update, so the result is the same.
+- **Training speed (`TRIBE_Action_Make_Obj`).**
+  - `work_done += building work_rate × dt` until it reaches the unit's
+    `build_pts_required`, which is read on every update.
+  - The building's work rate now counts: the Dock is 1.5 in the DAT, so boats train 1.5×
+    faster. Tech changes to the rate also apply.
+- **Population.** It is checked only when a unit starts training (`pop < limit` and house
+  space > 0). A unit that has started always finishes. The count is now redone when it
+  changes (a unit begins dying, a building completes, a unit is created or converted),
+  rather than only at the end of the step, as the original changes attributes at once.
+- **Unchanged and already faithful:**
+  - `place_obj`: random sides, 3 rings of 60 tries. If no place is found the unit is
+    refunded and lost.
+  - A destroyed building drops its queue with no refund (`empty_production_queue`).
+  - `Stop` on a building refunds the whole queue.
+- **Kept as an engine check:** `Train` must name a unit trained at that building (the
+  original queue command does not check, `@bug`).

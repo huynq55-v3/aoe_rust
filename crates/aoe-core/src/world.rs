@@ -70,6 +70,9 @@ pub struct TrainJob {
     /// room; until then it stays at 0%. Once started it always finishes.
     #[serde(default)]
     pub started: bool,
+    /// `TRIBE_Action_Make_Obj::work_done`: the building's `work_rate × dt` so far.
+    #[serde(default)]
+    pub work_done: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -459,6 +462,8 @@ pub struct World {
     pub ghosts: Vec<Ghost>,
     /// `RGE_Doppleganger_Creator` entries of every player.
     dop_checks: Vec<sight::DopCheck>,
+    /// Population or house space changed since the last count.
+    pop_dirty: bool,
     /// Flares in the game (`MASTER_OBJECT_FLARE`).
     flares: Vec<sight::Flare>,
     next_seq: u64,
@@ -677,6 +682,7 @@ impl World {
             ghosts: Vec::new(),
             dop_checks: Vec::new(),
             flares: Vec::new(),
+            pop_dirty: true,
             next_seq: 0,
         };
 
@@ -1116,6 +1122,7 @@ impl World {
 
     /// `set_object_state(ACTIVE)` of a building: `do_tech(on_build_make_tech)`.
     fn on_building_completed(&mut self, idx: usize) {
+        self.pop_dirty = true;
         let (owner, kind) = (self.entities[idx].owner, self.entities[idx].kind);
         if kind == UnitKind::Farm {
             // The default task's `RGE_Action_Make::first_in_stack`: timer = attribute 36.
@@ -1349,6 +1356,7 @@ impl World {
             self.check_destructables(idx);
             self.add_dop_check(idx);
         }
+        self.pop_dirty = true;
         // `setup` → `new_location`: the object sees from its first tile.
         self.sync_sight(idx);
         if kind.is_building() && build_progress >= 1.0 {
@@ -1430,8 +1438,9 @@ impl World {
         if self.tech_state(player, tech) != crate::tech::tech_state::AVAILABLE {
             return Some("Not available");
         }
-        // `do_command_research`: a building training or researching is busy.
-        if !b.train_queue.is_empty() {
+        // `do_command_research`: a building researching is busy; its unit queue is not (it is
+        // cancelled when the research starts).
+        if b.train_queue.iter().any(|j| !matches!(j.kind, TrainJobKind::Unit(_))) {
             return Some("Building is busy");
         }
         if !self.player(player).resources.can_afford(self.tech_cost(tech)) {
@@ -1460,11 +1469,15 @@ impl World {
             self.player_mut(player).researching_age = age;
         }
         if let Some(bi) = self.entity_index(building) {
+            // `update_production_queue` with a make-tech action: the unit queue is removed,
+            // refunded.
+            self.cancel_unit_queue(bi);
             self.entities[bi].train_queue.push_back(TrainJob {
                 kind: TrainJobKind::Research(tech as u16),
                 total_sec: total,
                 remaining_sec: total,
                 started: true,
+                work_done: 0.0,
             });
         }
     }
@@ -1529,6 +1542,30 @@ impl World {
     /// next update makes a new one from the default task, and `first_in_stack` resets the
     /// timer to attribute 36. The farm gets a full load again on top of the food already
     /// made. This is the original "stop the farm" trick.
+    fn refund(&mut self, player: PlayerId, c: Resources) {
+        let r = &mut self.player_mut(player).resources;
+        r.food += c.food;
+        r.wood += c.wood;
+        r.gold += c.gold;
+        r.stone += c.stone;
+    }
+
+    /// `remove_from_production_queue` for every queued unit: each one refunded.
+    fn cancel_unit_queue(&mut self, idx: usize) {
+        let owner = self.entities[idx].owner;
+        let mut refunds = Vec::new();
+        self.entities[idx].train_queue.retain(|j| match j.kind {
+            TrainJobKind::Unit(k) => {
+                refunds.push(k);
+                false
+            }
+            _ => true,
+        });
+        for k in refunds {
+            self.refund(owner, self.unit_cost(owner, k));
+        }
+    }
+
     fn stop_building(&mut self, idx: usize) {
         let owner = self.entities[idx].owner;
         if self.entities[idx].kind == UnitKind::Farm && self.entities[idx].is_completed() {
@@ -1727,6 +1764,7 @@ impl World {
 
     /// `RGE_Static_Object::change_ownership` for a converted object.
     fn convert_entity(&mut self, idx: usize, new_owner: PlayerId) {
+        self.pop_dirty = true;
         let old = self.entities[idx].owner;
         let was_in = self.entities[idx].in_obstruction_map;
         if was_in {
@@ -2666,18 +2704,23 @@ impl World {
                     return;
                 };
                 let b = &self.entities[b_idx];
-                // A building researching is busy (`do_command_make`: work type 0x67).
+                // A building researching cancels any queue on its next update
+                // (`update_production_queue`), refunded: nothing changes.
                 if b.owner != player
                     || !b.is_completed()
                     || b.is_dying()
                     || !self.can_train_at(player, *kind, b.kind)
-                    || b.train_queue.len() >= 8
-                    || b.train_queue.iter().any(|j| matches!(j.kind, TrainJobKind::Research(_)))
+                    || b.train_queue.iter().any(|j| !matches!(j.kind, TrainJobKind::Unit(_)))
                 {
                     return;
                 }
-                let p = self.player(player);
-                let cost = self.unit_cost(p.id, *kind);
+                // `add_to_production_queue`: another unit than the last record empties the
+                // queue (each one refunded, the one in training loses its progress).
+                let other = b.train_queue.back().is_some_and(|j| !matches!(j.kind, TrainJobKind::Unit(k) if k == *kind));
+                if other {
+                    self.cancel_unit_queue(b_idx);
+                }
+                let cost = self.unit_cost(player, *kind);
                 let total_sec = self.stats_for(player).get(*kind).train_time_sec;
                 if !self.player_mut(player).resources.spend(cost) {
                     return;
@@ -2687,7 +2730,21 @@ impl World {
                     total_sec,
                     remaining_sec: total_sec,
                     started: false,
+                    work_done: 0.0,
                 });
+            }
+            Command::Untrain { building, kind } => {
+                let Some(b_idx) = self.entity_index(*building) else { return };
+                if self.entities[b_idx].owner != player {
+                    return;
+                }
+                // `remove_from_production_queue(id, 1)`: from the last record of that unit.
+                let q = &self.entities[b_idx].train_queue;
+                let Some(i) = q.iter().rposition(|j| matches!(j.kind, TrainJobKind::Unit(k) if k == *kind)) else {
+                    return;
+                };
+                self.entities[b_idx].train_queue.remove(i);
+                self.refund(player, self.unit_cost(player, *kind));
             }
             Command::AdvanceAge { town_center } => {
                 let Some(b_idx) = self.entity_index(*town_center) else {
@@ -2718,6 +2775,7 @@ impl World {
                     total_sec,
                     remaining_sec: total_sec,
                     started: false,
+                    work_done: 0.0,
                 });
             }
             Command::Heal { units, target } => {
@@ -2803,7 +2861,6 @@ impl World {
         }
         let owner = b.owner;
         let pidx = (owner.0 as usize).min(self.players.len() - 1);
-        let (pop, pop_cap) = (self.players[pidx].pop, self.players[pidx].pop_cap);
         let front = b.train_queue.front_mut().unwrap();
         match front.kind {
             TrainJobKind::AdvanceAge(next_age) => {
@@ -2856,15 +2913,32 @@ impl World {
                 // houses"). `TRIBE_Action_Make_Obj::update` then never checks population, so a
                 // started unit finishes and spawns even if houses were lost meanwhile.
                 if !front.started {
+                    if self.pop_dirty {
+                        // Population changes at once in the original (a unit's attributes
+                        // go at DYING, a house's at completion).
+                        self.recompute_pop_and_caps();
+                    }
+                    let (pop, pop_cap) = (self.players[pidx].pop, self.players[pidx].pop_cap);
                     if pop >= pop_cap {
                         return;
                     }
-                    front.started = true;
+                    let b = &mut self.entities[idx];
+                    b.train_queue.front_mut().unwrap().started = true;
                 }
-                if front.remaining_sec > 0.0 {
-                    front.remaining_sec = (front.remaining_sec - dt).max(0.0);
-                }
-                if front.remaining_sec <= 0.0 {
+                // `TRIBE_Action_Make_Obj::update`: work_done += the building's work_rate × dt
+                // until it reaches the unit's build_pts_required (read each update).
+                let rate = self
+                    .tech
+                    .get(pidx)
+                    .and_then(|t| t.master(Self::master_id(&self.entities[idx])))
+                    .map_or(1.0, |m| m.moving_ext.work_rate);
+                let needed = self.stats_for(owner).get(ukind).train_time_sec;
+                let b = &mut self.entities[idx];
+                let front = b.train_queue.front_mut().unwrap();
+                front.work_done += rate * dt;
+                front.total_sec = needed;
+                front.remaining_sec = (needed - front.work_done).max(0.0);
+                if needed <= front.work_done {
                     b.train_queue.pop_front();
                     let (near, bkind, rally) = (b.pos, b.kind, b.rally_point);
                     // `TRIBE_Action_Make_Obj::place_obj`: no room → refund, no unit.
@@ -4878,6 +4952,7 @@ impl World {
     }
 
     fn mark_entity_dying(&mut self, idx: usize, death_timer: f32, is_skeleton: bool) {
+        self.pop_dirty = true;
         let already_dying = self.entities[idx].is_dying();
         let kind = self.entities[idx].kind;
         let pos = self.entities[idx].pos;
@@ -6096,6 +6171,7 @@ impl World {
     }
 
     fn recompute_pop_and_caps(&mut self) {
+        self.pop_dirty = false;
         for p in &mut self.players {
             p.pop = 0;
             p.pop_cap = 0;

@@ -12,7 +12,13 @@ pub enum Command {
     DropOff { units: Vec<EntityId>, dropoff: EntityId },
     Build { builders: Vec<EntityId>, kind: UnitKind, tile: (i32, i32) },
     RepairOrBuild { builders: Vec<EntityId>, target: EntityId },
+    /// `TRIBE_Command_Queue` with `train_count` 1: one more `kind` in the building's queue,
+    /// paid now. A different unit than the last queued one empties the queue first (with a
+    /// refund).
     Train { building: EntityId, kind: UnitKind },
+    /// `TRIBE_Command_Queue` with `train_count` -1 (right click): one `kind` out of the
+    /// queue, refunded; the one in training loses its progress if it was the last.
+    Untrain { building: EntityId, kind: UnitKind },
     AdvanceAge { town_center: EntityId },
     SetRally { building: EntityId, target: Vec2 },
     /// `TRIBE_Command_Research`: research DAT tech `tech` at `building`.
