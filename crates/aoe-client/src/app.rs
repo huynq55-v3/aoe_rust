@@ -1,7 +1,7 @@
 use crate::atlas::{AtlasKey, AtlasRegion, SpriteAtlas};
 use crate::icons;
 use crate::iso::{
-    Camera, ELEV_PX, angle_to_facet_n, angle_to_slp_facet_hysteresis, diamond_edge_pan_dir, lerp_angle,
+    Camera, ELEV_PX, HUD_PAN_STRIP, angle_to_facet_n, angle_to_slp_facet_hysteresis, diamond_edge_pan_dir, lerp_angle,
     screen_to_world_elev, visible_tile_bounds, world_to_iso, world_to_screen_elev,
 };
 use crate::renderer::{BatchDraw, SpriteBatchCallback, SpriteInstance, WgpuSpriteRenderer};
@@ -1141,8 +1141,10 @@ impl AoeApp {
         };
 
         if let Some(assets) = &self.assets {
-            // 1. Buildings under construction render scaffolding SLP with 4 progress frames
-            if e.kind.is_building() && !e.is_completed() {
+            // 1. Buildings under construction render scaffolding SLP with 4 progress frames.
+            // A destroyed foundation shows its rubble like any dead building (its death
+            // sprite), not the scaffolding: it is not placed again.
+            if e.kind.is_building() && !e.is_completed() && !e.is_dying() && !e.is_skeleton_corpse {
                 let st = self.world.stats_for(e.owner).get(e.kind);
                 if st.construction_graphic >= 0 {
                     let layers = assets.resolve_graphic(st.construction_graphic);
@@ -2417,6 +2419,9 @@ impl AoeApp {
             .exact_height(172.0)
             .show(ctx, |ui| {
                 let ctx = ui.ctx().clone();
+                // The empty strip on top still pans the map (`HUD_PAN_STRIP`); the
+                // buttons sit below it, where the map stays put.
+                ui.add_space(HUD_PAN_STRIP);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.set_min_width(240.0);

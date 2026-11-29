@@ -357,3 +357,41 @@ fn the_arrow_leaves_at_the_fire_frame() {
     }
     panic!("never fired");
 }
+
+/// `TRIBE_Combat_Object::area_attack`: only objects whose `area_effect_object_level` is at
+/// least the attacker's `area_effect_level` are hit. Trees are level 1: the Stone Thrower
+/// and Catapult (level 2) leave them standing, the Heavy Catapult (level 1) fells them.
+#[test]
+fn only_the_heavy_catapult_knocks_down_trees() {
+    let Some(dat) = dat() else { return };
+    for heavy in [false, true] {
+        let mut w = world(&dat);
+        if heavy {
+            // Tech 54's effect makes the Catapult (35 → 36), tech 36's (effect 122) the
+            // Heavy Catapult (35 → 280).
+            w.do_effect(P1, 54);
+            w.do_effect(P1, 122);
+        }
+        let lvl = w.master_of(P1, UnitKind::StoneThrower).unwrap().combat_ext.area_effect_level;
+        assert_eq!(lvl, if heavy { 1 } else { 2 });
+        // A tree with open ground around it, in range of a thrower.
+        let tree = w
+            .entities
+            .iter()
+            .filter(|e| e.kind == UnitKind::Tree && e.owner.is_gaia())
+            .find(|t| {
+                let p = t.pos + glam::Vec2::new(-8.0, 0.0);
+                w.map.is_walkable(p.x as i32, p.y as i32) && p.x > 1.0
+            })
+            .map(|t| (t.id, t.pos))
+            .unwrap();
+        let at = tree.1 + glam::Vec2::new(-8.0, 0.0);
+        let thrower = w.spawn_entity(P1, UnitKind::StoneThrower, at, 0, 1.0, (at.x as i32, at.y as i32));
+        w.step(&[(P1, Command::AttackGround { units: vec![thrower], target: tree.1 })]);
+        for _ in 0..30 * 40 {
+            w.step(&[]);
+        }
+        let standing = w.entity(tree.0).is_some_and(|t| !t.is_dying() && t.hp > 0.0);
+        assert_eq!(standing, !heavy, "heavy={heavy}");
+    }
+}

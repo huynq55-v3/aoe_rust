@@ -954,3 +954,28 @@ Ported from `tech.cpp` (`TRIBE_Player_Tech`), `do_command_research`, `TRIBE_Acti
     the east-west and north-south wall frames are swapped when drawn.
   - **Attack-move icon.** Attack-move is not in the original. Its icon is now the soldiers
     (frame 4); frame 12 is Attack Ground.
+
+## Foundations, trees under catapult fire, attack ground on ballistas, HUD pan strip (2026-11-29)
+
+- **A destroyed foundation is not placed again** (checked with a test).
+  - When an enemy razes or deletes a foundation, it is removed. Its builders go idle
+    (`TRIBE_Action_Build` target lost).
+  - Only a new `Command::Build` places another one.
+  - The scripted opponent AI does issue a new Build as soon as it has no foundation. That is
+    the AI script's own choice, not the engine.
+  - The client no longer draws a dying foundation as scaffolding.
+- **Trees and blast weapons** (`TRIBE_Combat_Object::area_attack`). An object is hit only when
+  its `area_effect_object_level` is at least the attacker's `area_effect_level`.
+  - Trees are level 1.
+  - Stone Thrower (35) and Catapult (36) are level 2, so they do not hurt trees.
+  - Heavy Catapult (280) is level 1, so it fells trees. A tree killed by the blast loses its
+    wood (`set_attribute_amount(0)`).
+  - The engine already did this. A test now covers it.
+- **Attack ground for the ballista.** The original offers it only to units with a missile and
+  a blast radius (`scr_game.cpp:2566`, `area_effect_range != 0`). The ballista's range is 0, so
+  it has no Attack Ground, as here.
+- **HUD (client).**
+  - The bottom panel keeps a 22 px empty strip on top. With the pointer there, the map still
+    pans down.
+  - Over the panel's buttons and pictures below that strip, the map does not pan, including
+    at the left and right screen edges.

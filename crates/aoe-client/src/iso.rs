@@ -194,6 +194,10 @@ pub fn angle_to_slp_facet_hysteresis(
 }
 
 /// Computes normalized 2:1 isometric diamond edge-pan direction when pointer crosses any edge.
+/// Empty strip at the top of the bottom HUD: the pointer there still pans the map down;
+/// below it (the HUD's buttons and panels) the map does not move.
+pub const HUD_PAN_STRIP: f32 = 22.0;
+
 pub fn diamond_edge_pan_dir(
     pos: Pos2,
     viewport: Rect,
@@ -201,6 +205,9 @@ pub fn diamond_edge_pan_dir(
     block_bottom: bool,
     block_right: bool,
 ) -> Option<Vec2> {
+    if pos.y > viewport.max.y + HUD_PAN_STRIP {
+        return None;
+    }
     let on_left = pos.x <= screen.min.x + 22.0;
     let on_right = !block_right && pos.x >= screen.max.x - 22.0;
     let on_top = pos.y <= viewport.min.y + 8.0;
@@ -278,6 +285,15 @@ mod tests {
             diamond_edge_pan_dir(bot_mid, viewport, screen, true, false),
             None
         );
+
+        // The HUD's top strip pans down; its buttons below do not pan at all.
+        let strip = Pos2::new(viewport.center().x, viewport.max.y + HUD_PAN_STRIP * 0.5);
+        let d = diamond_edge_pan_dir(strip, viewport, screen, false, false).unwrap();
+        assert!(d.y > 0.99, "got {d:?}");
+        let hud = Pos2::new(viewport.center().x, viewport.max.y + HUD_PAN_STRIP + 30.0);
+        assert_eq!(diamond_edge_pan_dir(hud, viewport, screen, false, false), None);
+        let hud_left = Pos2::new(screen.min.x, viewport.max.y + HUD_PAN_STRIP + 30.0);
+        assert_eq!(diamond_edge_pan_dir(hud_left, viewport, screen, false, false), None);
     }
 }
 
