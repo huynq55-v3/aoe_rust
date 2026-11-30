@@ -69,11 +69,12 @@ pub struct Build {
     pub tile: Option<(i32, i32)>,
     pub building: Option<EntityId>,
     tries: u32,
+    since_build: u32,
 }
 
 impl Build {
     pub fn new(vils: &[EntityId], kind: UnitKind, near: Vec2, reach: i32) -> Self {
-        Self { vils: vils.to_vec(), kind, near, reach, tile: None, building: None, tries: 0 }
+        Self { vils: vils.to_vec(), kind, near, reach, tile: None, building: None, tries: 0, since_build: 0 }
     }
 
     /// Once a frame.
@@ -100,8 +101,10 @@ impl Build {
                     return Status::Running;
                 }
                 None => {
-                    // Not placed yet; placed again once all builders are idle.
-                    if !vils.iter().filter_map(|&v| w.entity(v)).all(|v| matches!(v.state, EntityState::Idle)) {
+                    // The engine did not take it: a second without a foundation (it appears
+                    // the next frame when taken), place again.
+                    self.since_build += 1;
+                    if self.since_build <= aoe_core::types::TICK_RATE as u32 {
                         return Status::Running;
                     }
                     self.tile = None;
@@ -118,6 +121,7 @@ impl Build {
         let from = vils.iter().filter_map(|&v| w.entity(v)).map(|v| v.pos).sum::<Vec2>() / vils.len() as f32;
         let Some(tl) = spot(w, self.kind, self.near, self.reach, from) else { return Status::Failed };
         self.tile = Some(tl);
+        self.since_build = 0;
         out.push((P1, Command::Build { builders: vils, kind: self.kind, tile: tl }));
         Status::Running
     }

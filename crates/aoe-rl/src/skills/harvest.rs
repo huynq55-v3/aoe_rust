@@ -8,7 +8,8 @@
 //! * The drop site goes where the walks from the sources to it are shortest in sum (from
 //!   each source to the nearest point of the building), among the spots the engine accepts
 //!   (`check_build_placement`, which needs part of it explored: picked once the villagers
-//!   have seen the place). All the villagers build it, then gather.
+//!   have seen the place). All the villagers build it, then gather. Until the site can be
+//!   paid for, they gather to the nearest site there is.
 //! * Trees: the ones a villager can walk up to (a walkable tile next to them), nearest the
 //!   first tree, enough for what is still wanted.
 //! * An idle villager carrying something drops it at the nearest site that takes it; an
@@ -112,13 +113,20 @@ pub struct Harvest {
     pub no_spot: bool,
     pub delivered: f32,
     carry: Vec<f32>,
+    /// Frames since the Build command (the foundation appears the next frame when the
+    /// engine takes it, `bench_house`).
+    since_build: u32,
 }
 
 impl Harvest {
     /// `first`: a source of the kind to gather. `amount`: needed for trees.
     pub fn new(w: &World, vils: &[EntityId], first: EntityId, build: bool, amount: Option<f32>) -> Self {
         let kind = w.entity(first).map_or(UnitKind::BerryBush, |e| e.kind);
-        let sources = if kind == UnitKind::Tree { trees(w, first, amount.unwrap_or(f32::INFINITY)) } else { cluster(w, first, 3.0) };
+        let sources = match (kind, amount) {
+            (UnitKind::Tree, Some(a)) => trees(w, first, a),
+            (UnitKind::Tree, None) => vec![first],
+            _ => cluster(w, first, 3.0),
+        };
         Self {
             vils: vils.to_vec(),
             kind,
@@ -132,6 +140,66 @@ impl Harvest {
             no_spot: false,
             delivered: 0.0,
             carry: vec![0.0; vils.len()],
+            since_build: 0,
+        }
+    }
+
+    /// Another villager joins (it is given a source when idle).
+    pub fn add(&mut self, v: EntityId) {
+        if !self.vils.contains(&v) {
+            self.vils.push(v);
+            self.carry.push(0.0);
+        }
+    }
+
+    /// A villager leaves (the caller gives it its next order).
+    pub fn remove(&mut self, v: EntityId) {
+        if let Some(i) = self.vils.iter().position(|&u| u == v) {
+            self.vils.remove(i);
+            self.carry.remove(i);
+        }
+    }
+
+    /// True once the drop site is up (or none is to be built).
+    pub fn gathering(&self) -> bool {
+        self.phase == Phase::Gather
+    }
+
+    /// Idle villagers (or ones the engine left gathering nothing) get a source; a loaded
+    /// one drops its load first.
+    fn assign(&self, w: &World, vils: &[EntityId], pos: &[Vec2], out: &mut Cmds) {
+        let res = self.kind.resource_yield();
+        let c = pos.iter().copied().sum::<Vec2>() / pos.len().max(1) as f32;
+        let drop = res.and_then(|r| drop_site(w, r, c)).and_then(|d| w.entity(d)).map_or(c, |d| d.pos);
+        // Sources picked this frame count as taken.
+        let mut picked: Vec<EntityId> = Vec::new();
+        for &v in vils {
+            let e = w.entity(v).unwrap();
+            // Idle, or left by the engine gathering nothing (its own search for the
+            // next source found none it could reach: target 0 for good).
+            let lost = match &e.state {
+                EntityState::Idle => true,
+                EntityState::Gather { target, .. } => w.entity(*target).is_none_or(|t| t.resource_left <= 0.0 || t.is_dying()),
+                _ => false,
+            };
+            if !lost {
+                continue;
+            }
+            if e.carry_amount > 0.0 {
+                if let Some(d) = e.carry_type.and_then(|r| drop_site(w, r, e.pos)) {
+                    out.push((P1, Command::DropOff { units: vec![v], dropoff: d }));
+                }
+                continue;
+            }
+            let on = |b: EntityId| {
+                picked.iter().filter(|&&p| p == b).count()
+                    + vils.iter().filter(|&&u| matches!(w.entity(u).map(|u| &u.state), Some(EntityState::Gather { target, .. }) if *target == b)).count()
+            };
+            let pick = self.open_sources(w, vils.len()).into_iter().min_by(|a, b| (on(a.id), a.pos.distance(drop)).partial_cmp(&(on(b.id), b.pos.distance(drop))).unwrap());
+            if let Some(b) = pick.map(|b| b.id) {
+                picked.push(b);
+                out.push((P1, Command::Gather { units: vec![v], target: b }));
+            }
         }
     }
 
@@ -159,7 +227,8 @@ impl Harvest {
             })
             .collect();
         all.sort_by(|a, b| a.pos.distance(anchor).total_cmp(&b.pos.distance(anchor)));
-        let want = self.amount.map_or(f32::INFINITY, |a| a - self.delivered);
+        // No amount: one tree per villager at a time.
+        let want = self.amount.map_or(0.0, |a| a - self.delivered);
         let mut sum = 0.0;
         let mut out = Vec::new();
         for e in all {
@@ -189,16 +258,22 @@ impl Harvest {
         let pos: Vec<Vec2> = self.open_sources(w, vils.len()).iter().map(|b| b.pos).collect();
         let carrying = vils.iter().any(|&v| w.entity(v).is_some_and(|e| e.carry_amount > 0.0));
         let enough = self.amount.is_some_and(|a| self.delivered >= a);
-        if self.phase == Phase::Gather && (enough || (pos.is_empty() && !carrying)) {
+        if (self.phase == Phase::Gather && enough) || (pos.is_empty() && !carrying && self.phase != Phase::Build) {
             out.push((P1, Command::Stop { units: vils }));
             return Status::Done;
         }
         let site = site_for(self.kind);
         match self.phase {
             Phase::Go => {
+                // No wood for the site yet: gather to the nearest site there is meanwhile.
+                if !w.player(P1).resources.can_afford(w.unit_cost(P1, site)) {
+                    self.assign(w, &vils, &pos, out);
+                    return Status::Running;
+                }
                 if let Some(tl) = site_spot(w, site, &pos) {
                     self.tile = Some(tl);
                     self.phase = Phase::Build;
+                    self.since_build = 0;
                     out.push((P1, Command::Build { builders: vils, kind: site, tile: tl }));
                     return Status::Running;
                 }
@@ -221,51 +296,25 @@ impl Harvest {
                         self.site = Some(b.id);
                         self.phase = Phase::Gather;
                     }
-                    Some(_) => {}
+                    Some(b) => {
+                        // Villagers that joined meanwhile help build.
+                        let idle: Vec<EntityId> = vils.iter().copied().filter(|&v| w.entity(v).is_some_and(|e| matches!(e.state, EntityState::Idle))).collect();
+                        if !idle.is_empty() && idle.len() < vils.len() {
+                            out.push((P1, Command::RepairOrBuild { builders: idle, target: b.id }));
+                        }
+                    }
                     None => {
-                        // Not started (no wood, or the spot was taken): place again.
-                        if vils.iter().filter_map(|&v| w.entity(v)).all(|v| matches!(v.state, EntityState::Idle)) {
+                        // The engine did not take it (no wood, or the spot was taken): a
+                        // second without a foundation, place again.
+                        self.since_build += 1;
+                        if self.since_build > aoe_core::types::TICK_RATE as u32 {
                             self.phase = Phase::Go;
                             self.sent = false;
                         }
                     }
                 }
             }
-            Phase::Gather => {
-                let res = self.kind.resource_yield();
-                let c = pos.iter().copied().sum::<Vec2>() / pos.len().max(1) as f32;
-                let drop = res.and_then(|r| drop_site(w, r, c)).and_then(|d| w.entity(d)).map_or(c, |d| d.pos);
-                // Sources picked this frame count as taken.
-                let mut picked: Vec<EntityId> = Vec::new();
-                for &v in &vils {
-                    let e = w.entity(v).unwrap();
-                    // Idle, or left by the engine gathering nothing (its own search for the
-                    // next source found none it could reach: target 0 for good).
-                    let lost = match &e.state {
-                        EntityState::Idle => true,
-                        EntityState::Gather { target, .. } => w.entity(*target).is_none_or(|t| t.resource_left <= 0.0 || t.is_dying()),
-                        _ => false,
-                    };
-                    if !lost {
-                        continue;
-                    }
-                    if e.carry_amount > 0.0 {
-                        if let Some(d) = e.carry_type.and_then(|r| drop_site(w, r, e.pos)) {
-                            out.push((P1, Command::DropOff { units: vec![v], dropoff: d }));
-                        }
-                        continue;
-                    }
-                    let on = |b: EntityId| {
-                        picked.iter().filter(|&&p| p == b).count()
-                            + vils.iter().filter(|&&u| matches!(w.entity(u).map(|u| &u.state), Some(EntityState::Gather { target, .. }) if *target == b)).count()
-                    };
-                    let pick = self.open_sources(w, vils.len()).into_iter().min_by(|a, b| (on(a.id), a.pos.distance(drop)).partial_cmp(&(on(b.id), b.pos.distance(drop))).unwrap());
-                    if let Some(b) = pick.map(|b| b.id) {
-                        picked.push(b);
-                        out.push((P1, Command::Gather { units: vec![v], target: b }));
-                    }
-                }
-            }
+            Phase::Gather => self.assign(w, &vils, &pos, out),
         }
         Status::Running
     }

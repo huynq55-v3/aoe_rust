@@ -4,6 +4,8 @@
 pub mod elephant;
 pub mod build;
 pub mod harvest;
+pub mod scout;
+pub mod age;
 
 use aoe_core::{Command, PlayerId};
 
