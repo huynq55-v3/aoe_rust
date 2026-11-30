@@ -12,9 +12,12 @@
 //! * Observation (`OBS`), all relative to the unit and fog-honest (walkability of
 //!   unexplored tiles reads 0.5, unexplored move destinations are allowed): see `write`.
 //! * One decision = 15 ticks (0.5 s); episode = 3 game minutes.
-//! * Reward, shared by the active slots: 0.01 per newly explored tile; first sight of a
-//!   berry bush 0.05, gold / stone mine 0.1, gazelle 0.03, elephant 0.2, enemy TC 2.0;
-//!   +1 per artifact captured; −3 when the villager dies.
+//! * Reward, shared by the active slots, two levels only (docs/HIERARCHY_DRAFT.md §5): a
+//!   tile seen for the first time (unexplored before) `NEW_TILE`; an explored tile under
+//!   fog seen again `AGAIN_TILE`. Each tile pays once per episode (one call of the skill),
+//!   so walking in and out of sight earns nothing. −3 when the villager dies.
+//!   What is seen (gazelles, elephants, bushes, mines, the enemy TC) is counted for the
+//!   evaluation only.
 
 use crate::rng::Rng;
 use crate::vecenv::{Episode, VecEnv};
@@ -30,7 +33,11 @@ pub const ACT: usize = 9;
 const COARSE: i32 = 4; // cells of 4x4 tiles
 const COARSE_R: i32 = 4; // 9x9 cells = 36x36 tiles
 const GRID: i32 = 5; // 11x11 walkability
-pub const OBS: usize = 13 + 81 + 121;
+pub const OBS: usize = 13 + 81 + 121 + 81;
+/// Reward per tile seen for the first time.
+pub const NEW_TILE: f32 = 0.01;
+/// Reward per explored tile under fog seen again (once per tile per episode).
+pub const AGAIN_TILE: f32 = 0.0025;
 const FRAME_SKIP: u32 = 15;
 pub const MAX_DECISIONS: u32 = 360;
 const STEP_TILES: f32 = 4.0;
@@ -69,6 +76,12 @@ struct One {
     rng: Rng,
     villager_dead: bool,
     artifacts_taken: u32,
+    /// Per tile: paid already this episode (seen at the start counts as paid).
+    paid: Vec<bool>,
+    /// Per tile: explored at the last step.
+    was_explored: Vec<bool>,
+    /// Explored tiles under fog seen again.
+    again: usize,
 }
 
 impl One {
@@ -84,8 +97,39 @@ impl One {
         self.artifacts_taken = 0;
         self.seen.clear();
         self.explored = self.count_explored();
+        self.again = 0;
+        let (mw, mh) = (self.world.map.width as i32, self.world.map.height as i32);
+        let states: Vec<FogState> = (0..mh).flat_map(|y| (0..mw).map(move |x| (x, y))).map(|(x, y)| self.world.view_state(P1, x, y)).collect();
+        self.paid = states.iter().map(|&f| f == FogState::Visible).collect();
+        self.was_explored = states.iter().map(|&f| f != FogState::Unexplored).collect();
         self.refresh_seen();
         self.refresh_slots();
+    }
+
+    /// The scouting reward this step (`NEW_TILE`, `AGAIN_TILE`), and the counts.
+    fn pay_tiles(&mut self) -> f32 {
+        let (mw, mh) = (self.world.map.width as i32, self.world.map.height as i32);
+        let mut r = 0.0;
+        let mut explored = 0;
+        for y in 0..mh {
+            for x in 0..mw {
+                let i = (y * mw + x) as usize;
+                let f = self.world.view_state(P1, x, y);
+                explored += (f != FogState::Unexplored) as usize;
+                if f == FogState::Visible && !self.paid[i] {
+                    self.paid[i] = true;
+                    if self.was_explored[i] {
+                        r += AGAIN_TILE;
+                        self.again += 1;
+                    } else {
+                        r += NEW_TILE;
+                    }
+                }
+                self.was_explored[i] = f != FogState::Unexplored;
+            }
+        }
+        self.explored = explored;
+        r
     }
 
     fn count_explored(&self) -> usize {
@@ -99,23 +143,14 @@ impl One {
         n
     }
 
-    /// Value of things seen for the first time.
-    fn refresh_seen(&mut self) -> f32 {
-        let mut v = 0.0;
+    /// Notes things seen for the first time (for the evaluation).
+    fn refresh_seen(&mut self) {
         for (i, e) in self.world.entities.iter().enumerate() {
-            let val = if e.owner.is_gaia() {
-                discovery_value(e.kind)
-            } else if e.owner != P1 && e.kind == UnitKind::TownCenter {
-                2.0
-            } else {
-                0.0
-            };
-            if val > 0.0 && !self.seen.contains(&e.id) && self.world.shown_to(P1, i) {
+            let counted = if e.owner.is_gaia() { discovery_value(e.kind) > 0.0 } else { e.owner != P1 && e.kind == UnitKind::TownCenter };
+            if counted && !self.seen.contains(&e.id) && self.world.shown_to(P1, i) {
                 self.seen.insert(e.id);
-                v += val;
             }
         }
-        v
     }
 
     /// Drops dead / lost units, adds newly owned artifacts. Returns artifacts gained.
@@ -218,6 +253,24 @@ impl One {
                 j += 1;
             }
         }
+        // Coarse fraction of explored tiles under fog not yet paid (`AGAIN_TILE`); -1 off
+        // the map.
+        for gy in -COARSE_R..=COARSE_R {
+            for gx in -COARSE_R..=COARSE_R {
+                let (x0, y0) = (cx + gx * COARSE - COARSE / 2, cy + gy * COARSE - COARSE / 2);
+                let (mut n, mut tot) = (0, 0);
+                for y in y0..y0 + COARSE {
+                    for x in x0..x0 + COARSE {
+                        if x >= 0 && y >= 0 && x < mw && y < mh {
+                            tot += 1;
+                            n += (w.view_state(P1, x, y) == FogState::Explored && !self.paid[(y * mw + x) as usize]) as u32;
+                        }
+                    }
+                }
+                obs[j] = if tot == 0 { -1.0 } else { n as f32 / tot as f32 };
+                j += 1;
+            }
+        }
         debug_assert_eq!(j, OBS);
         for (k, &(dx, dy)) in DIRS.iter().enumerate() {
             let q = p + Vec2::new(dx, dy).normalize() * STEP_TILES;
@@ -240,14 +293,11 @@ impl One {
             self.world.step(if k == 0 { &cmds } else { &[] });
         }
         self.t += 1;
-        let explored = self.count_explored();
-        let mut r = (explored - self.explored) as f32 * 0.01;
-        self.explored = explored;
-        r += self.refresh_seen();
+        let mut r = self.pay_tiles();
+        self.refresh_seen();
         let was_dead = self.villager_dead;
         let gained = self.refresh_slots();
         self.artifacts_taken += gained;
-        r += gained as f32;
         if self.villager_dead && !was_dead {
             r -= 3.0;
         }
@@ -265,6 +315,12 @@ pub struct ScoutOutcome {
     pub enemy_tc_seen: bool,
     pub artifacts: u32,
     pub villager_died: bool,
+    /// Explored tiles under fog seen again.
+    pub again: usize,
+    /// Food sources seen: gazelles, elephants, berry bushes.
+    pub gazelles: usize,
+    pub elephants: usize,
+    pub bushes: usize,
 }
 
 pub struct VillagerScout {
@@ -288,6 +344,9 @@ impl VillagerScout {
             rng: Rng::new(0),
             villager_dead: false,
             artifacts_taken: 0,
+            paid: Vec::new(),
+            was_explored: Vec::new(),
+            again: 0,
         };
         let envs = (0..n).map(|i| One { rng: Rng::new(seed.wrapping_mul(7919) + i as u64), ..proto.clone() }).collect();
         VillagerScout { templates, envs, outcomes: Vec::new() }
@@ -304,6 +363,7 @@ impl VillagerScout {
 
     fn outcome(e: &One) -> ScoutOutcome {
         let tc_seen = e.seen.iter().any(|id| e.world.entity(*id).is_some_and(|x| x.kind == UnitKind::TownCenter));
+        let kind_seen = |k: UnitKind| e.seen.iter().filter(|id| e.world.entity(**id).is_some_and(|x| x.kind == k)).count();
         ScoutOutcome {
             explored: e.explored,
             tiles: e.world.map.width * e.world.map.height,
@@ -311,6 +371,10 @@ impl VillagerScout {
             enemy_tc_seen: tc_seen,
             artifacts: e.artifacts_taken,
             villager_died: e.villager_dead,
+            again: e.again,
+            gazelles: kind_seen(UnitKind::Gazelle),
+            elephants: kind_seen(UnitKind::Elephant),
+            bushes: kind_seen(UnitKind::BerryBush),
         }
     }
 }
@@ -384,8 +448,8 @@ impl VillagerScout {
     }
 }
 
-/// Scripted baseline on the same observation: head for the coarse cell with the most
-/// unexplored tiles (nearer cells weigh more), away from a visible lion / elephant closer
+/// Scripted baseline on the same observation: head for the coarse cell that pays the most
+/// (unexplored tiles, and explored ones under fog not yet paid, by their rewards) (nearer cells weigh more), away from a visible lion / elephant closer
 /// than 6 tiles; keep going while moving.
 pub fn frontier_action(obs: &[f32], mask: &[bool]) -> usize {
     if obs[0] == 0.0 {
@@ -404,9 +468,11 @@ pub fn frontier_action(obs: &[f32], mask: &[bool]) -> usize {
         }
         let mut best = (0.0f32, Vec2::ZERO);
         let mut j = 13;
+        let again0 = 13 + 81 + 121;
         for gy in -COARSE_R..=COARSE_R {
             for gx in -COARSE_R..=COARSE_R {
-                let u = obs[j];
+                // What the cell pays: unexplored tiles, and explored ones under fog not yet paid.
+                let u = if obs[j] < 0.0 { 0.0 } else { obs[j] + obs[again0 + j - 13] * AGAIN_TILE / NEW_TILE };
                 j += 1;
                 if (gx, gy) == (0, 0) || u <= 0.0 {
                     continue;

@@ -530,7 +530,28 @@ Code nằm trong `crates/aoe-rl`, chạy bằng burn flex (CPU).
 - **Đánh đổi cần người dùng quyết:**
   - RL chấp nhận thêm rủi ro để khám phá được nhiều hơn: mất dân 1% số ván, so với 0% của script.
   - Phạt khi mất dân là −3, nhỏ so với tổng return khoảng 25. Nếu cần an toàn hơn thì tăng phạt rồi train lại.
-- **Lưu ý:** lần chạy này còn rò fog ở lưới đi được (đọc `is_walkable` ở ô chưa khám phá, nên lộ vị trí cây và mỏ). Đã sửa sau đó: ô chưa khám phá có giá trị 0,5, và cho phép đi tới ô chưa khám phá. **Cần chạy lại M1a để xác nhận** con số +59%.
+- **Lưu ý:** lần chạy này còn rò fog ở lưới đi được (đọc `is_walkable` ở ô chưa khám phá, nên lộ vị trí cây và mỏ). Đã sửa sau đó: ô chưa khám phá có giá trị 0,5, và cho phép đi tới ô chưa khám phá. Đã chạy lại ở M1a v2 dưới đây.
+
+**M1a v2: thưởng hai mức, đã sửa lỗi lộ fog** (2026-11-30; `docs/HIERARCHY_DRAFT.md` §5)
+- **Phần thưởng (người dùng chốt):**
+  - mở fog, tức ô chưa khám phá nay được thấy: `NEW_TILE` = 0,01 mỗi ô;
+  - nhìn sáng lại một ô đã mở nhưng đang bị fog che: `AGAIN_TILE` = 0,0025 mỗi ô (tỉ lệ 1/4 là chọn tạm);
+  - mỗi ô chỉ được thưởng một lần trong một ván; ô thấy được ngay từ đầu ván không được thưởng;
+  - vẫn phạt −3 khi dân chết.
+- **Bỏ:** thưởng khi thấy TC địch, mỏ, thú, bụi quả, và thưởng khi chiếm artifact. Những thứ này chỉ còn được đếm khi đánh giá. Lý do: dùng thông tin trinh sát vào việc gì là việc của kỹ năng cha.
+- **Quan sát:** thêm một lưới thô 9×9 về những ô đã mở mà chưa được nhìn lại. Script frontier cũng dùng lưới này, cân theo tỉ lệ hai mức thưởng.
+- **Train:** 30 phút, 36,8 triệu mẫu, 17k ván.
+- **Đánh giá:** 200 ván trên 32 map chưa thấy. Hươu, voi, bụi quả và artifact tính trung bình mỗi ván.
+
+| policy | khám phá | ô nhìn sáng lại | hươu | voi | bụi quả | thấy TC địch | artifact | dân chết |
+|---|---|---|---|---|---|---|---|---|
+| frontier (script) | 17,7% ± 1,1 | 12 | 3,6 | 0,3 | 3,9 | 21/200 | 0,30 | 0/200 |
+| RL (lấy mẫu) | **28,6% ± 1,4** | 29 | **4,5** | **1,0** | **6,4** | 48/200 | 0,61 | 3/200 |
+
+- **So với lần trước:** sau khi sửa lỗi lộ fog, RL vẫn khám phá nhiều hơn frontier khoảng 62%, tương đương lần trước (28,3% so với 28,6%).
+- **Đánh đổi:** RL tìm TC địch ít hơn lần trước (83 → 48 ván), vì không còn thưởng riêng. Bù lại, nó thấy nhiều voi và bụi quả hơn script.
+- **Dân chết** 1,5% số ván, còn script là 0%.
+- **Replay:** `bin/replay_scout.rs` ghi script frontier và RL trên cùng bản đồ và cùng chỗ bắt đầu. Ở ván 4 của replay, frontier chỉ mở được 3,4% (chưa xem nguyên nhân).
 
 **M1b, săn hươu** (`envs/hunt.rs`, `bin/train_hunt.rs gazelle`)
 - **Đo được trên engine, với DAT:**

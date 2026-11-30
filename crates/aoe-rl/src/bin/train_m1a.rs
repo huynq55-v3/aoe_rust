@@ -26,10 +26,15 @@ fn report(name: &str, o: &[ScoutOutcome]) -> (f32, f32) {
     let tc = o.iter().filter(|x| x.enemy_tc_seen).count();
     let art = o.iter().map(|x| x.artifacts).sum::<u32>() as f32 / n;
     let died = o.iter().filter(|x| x.villager_died).count();
+    let avg = |f: fn(&ScoutOutcome) -> usize| o.iter().map(f).sum::<usize>() as f32 / n;
     println!(
-        "EVAL {name:<9} explored {:.1}% ± {:.1} (95% CI of mean), resources seen {res:.1}, enemy TC found {tc}/{}, artifacts {art:.2}/episode, villager died {died}/{}",
+        "EVAL {name:<9} explored {:.1}% ± {:.1} (95% CI of mean), seen again {:.0} tiles, gazelles {:.1}, elephants {:.1}, berry bushes {:.1}, resources seen {res:.1}, enemy TC found {tc}/{}, artifacts {art:.2}/episode, villager died {died}/{}",
         mean * 100.0,
         196.0 * sd / n.sqrt(),
+        avg(|x| x.again),
+        avg(|x| x.gazelles),
+        avg(|x| x.elephants),
+        avg(|x| x.bushes),
         o.len(),
         o.len()
     );
