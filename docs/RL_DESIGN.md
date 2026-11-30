@@ -701,6 +701,79 @@ Sau sửa 5: script đẩy đạt **17,7 ± 0,4** (1 dân 18,7; 2 dân 18,6; 3�
 
 Các lần train RL ở bảng trên chạy trên env còn lỗi, nên không so trực tiếp được với bảng này. Script đẩy được chọn làm kỹ năng săn hươu cho macro (hướng 1).
 
+**M1b v6: lùa hươu bằng bộ lập kế hoạch mô phỏng** (`envs/hunt_group.rs`, `plan_ways`; 2026-11-30)
+
+Script đẩy ở trên thay bằng một bộ lập kế hoạch: mỗi lần chọn, nó thử từng cách trên bản sao của thế giới (engine chạy thật), rồi làm theo cách tốt nhất. Không dùng RL.
+
+*Cách hoạt động*
+1. **Các cách thử.**
+   - Đẩy: 12 hướng × 2 khoảng cách đứng (1 và 1,4 ô, `PLAN_RADII`).
+   - Ném 1 lao: 12 hướng, chỉ khi hươu chưa trúng lao lần nào.
+   - Mỗi cách: dân lén đi tới điểm cách hươu 3 ô (`STAGE`) về phía đã chọn, ngoài tầm nhìn của cả đàn, rồi bước vào đẩy hoặc ném.
+   - Cách mà dân không vòng tới được (đứng yên 2 s trước khi tới) thì bị loại.
+2. **Độ dài một lần thử:** 8 s sau khi dân tới chỗ (`PLAN_AFTER`, khoảng 2 lần hươu chạy). Lần thử dừng sớm nếu hươu về tới nhà; với cách ném, dừng khi con hươu trúng lao chạy xong.
+3. **Điểm** (thấp là tốt), cộng ba phần:
+   - đường đi bộ từ hươu về mép TC/BS gần nhất (`home_dist`);
+   - 5 nếu mất dấu hươu;
+   - 1 cho mỗi ô làm hươu của dân khác chạy xa nhà thêm.
+   Dân làm theo cách tốt nhất trong 8 s rồi chọn lại.
+   - Nếu cách tốt nhất còn tệ hơn hiện tại: đứng yên chờ hươu dừng rồi chọn lại.
+   - Nếu hươu chạy trong lúc dân đang vòng, khác với lúc thử: bỏ cách đó, chọn lại.
+4. **Nhìn trước 2 lần đẩy:** khi không cách nào đưa hươu gần nhà hơn, thử các cặp hai lần đẩy liền nhau, chấp nhận lùi một bước để tiến hai.
+   - Lần đẩy ngay sau bước lùi phải đưa hươu gần nhà hơn chỗ trước khi lùi.
+   - Các lần khác chấm so với chỗ hươu lúc chọn.
+5. **Góc chết:** khi hai lần chọn liền không có lời, hoặc hươu đứng yên mà không cách nào đưa nó gần hơn, thì thử các cách bắn:
+   - nếu xác sẽ nằm ở nhà thì giết;
+   - nếu không thì bỏ hươu.
+6. **Ở nhà** (mép nhà ≤ 1 ô, `HOME_AT`): bộ lập kế hoạch chọn phía bắn rồi giết.
+   - Lao của dân gây 4,5 sát thương (`world.rs:3800`), hươu có 8 máu và không hồi máu. Hươu đã trúng lao lần đầu thì phát thứ hai là chết.
+   - Sau khi giết, dân xẻ thịt và mang về nộp như cũ.
+   - Nếu chỗ xẻ đông quá, engine cho dân đi tìm việc khác (`enter_gather_search`). Khi đó env ra lệnh Gather lại thay vì tính là mất dấu (`no_room`).
+7. **Mất dấu:** 30 s không thấy hươu (`LOST_AFTER`).
+
+*Bản lai có NN* (`plan_net.rs`; `bin/collect_plan.rs`, `bin/train_plan.rs`)
+- MLP 914 → 256 → 256 với hai đầu ra cho 24 cách đẩy: điểm dự đoán, và có vòng tới được không.
+- Đầu vào:
+  - 4 điểm trên đường về nhà;
+  - lưới 15×15 quanh hươu: đi được, hươu, dân khác, mục tiêu của dân khác.
+- Dữ liệu: các lần chọn của bộ mô phỏng đầy đủ, 4 lượt × 10 phút (khoảng 22.800 lần chọn), tăng ×8 bằng xoay và lật.
+- Bật bằng `PLAN_NET=target/plan_net.bpk PLAN_TOPK=5`:
+  - chỉ thử thật 5 cách NN xếp đầu;
+  - nếu không cách nào trong 5 cách đó đưa hươu gần hơn thì thử nốt các cách còn lại;
+  - cách ném lao luôn được thử.
+- Trên tập giữ lại, cách tốt nhất của bộ mô phỏng nằm trong top 5 của NN 80% số lần.
+- Các lần thử chạy song song (rayon), kết quả lấy theo thứ tự, nên tất định.
+
+*Kết quả* (`bin/bench_plan.rs`: 300 ván, 32 env, seed 5001, 32 map chưa thấy; thịt mỗi dân mỗi phút; khoảng 750 lần nhận hươu)
+
+| bản | đầy đủ: thịt | mất dấu | bỏ hươu | thời gian | lai top 5: thịt | mất dấu | bỏ hươu | thời gian |
+|---|---|---|---|---|---|---|---|---|
+| mô phỏng, trước khi nhìn trước 2 lần đẩy | 16,6 ± 0,5 | 5 | 87 | 406 s | 16,3 | 10 | 107 | 195 s |
+| + nhìn trước 2 lần đẩy | 16,9 ± 0,4 | 9 | 47 | 676 s | 16,6 ± 0,5 | 10 | 65 | 272 s |
+| **+ ném 1 lao, luật bước lùi** (hiện tại) | **17,1 ± 0,4** | 6 | 20 | 781–885 s | **17,1 ± 0,4** | 8 | 23 | 397 s |
+
+Số 17,7 của script đẩy cũ ở trên đo trên env trước các thay đổi này (lúc đó "về nhà" là cách chỗ nộp 4 ô). Chưa đo lại script cũ trên env hiện tại, nên không so trực tiếp được.
+
+*Các lần thử không giữ lại* (so từng ván với bản hiện tại bằng `bench_plan --per` và `replay_hunt_group --bench env:seq`)
+
+| thay đổi | thịt (đầy đủ) | bỏ hươu | lý do |
+|---|---|---|---|
+| bỏ 8 s, đẩy tới khi một lần chạy không đưa hươu gần hơn | 16,4 ± 0,4 | 15 | Điểm không tính thời gian. Lần thử chạy được tới khi về nhà, nên cặp "đẩy ra 33 ô rồi về" được điểm 0, ngang một lần đẩy ngắn. Ván 30:0: cùng lượng thịt nhưng tốn 2,4× thời gian. |
+| như trên, học lại NN theo cách chấm mới (lai) | 16,3 ± 0,4 | 15 | Bản đầy đủ cũng kém, nên lỗi không nằm ở NN. |
+| điểm = giây + khoảng cách còn lại / tốc độ dân | — | — | Thử trên 4 ván: 6 dân bỏ hươu. Đẩy thật chậm hơn tốc độ dân đi bộ, nên đứng yên cho điểm tốt hơn đẩy. |
+| điểm = số ô gần thêm / giây | — | — | Chưa đo đủ 300 ván, vẫn còn đường vòng (ván 1:1). |
+| mỗi lần thử chỉ tới khi hươu chạy xong một lần | 16,7 ± 0,4 | 27 | Kém hơn 147 ván, tốt hơn 105 ván. Có ván cả 3 dân bỏ hươu (14:4, 5:1). |
+
+- **Bài học:** điểm chỉ đo khoảng cách lúc kết thúc, nên độ dài lần thử (8 s) là thứ giới hạn mỗi lần đẩy đi được bao xa. Bỏ nó đi thì phải đưa thời gian vào điểm, mà hai cách thử ở trên đều chưa đạt.
+- **Chưa tối ưu:** thời gian dân lén vòng (có cách tới 36 s) không có trong điểm.
+
+**Việc tiếp theo (người dùng chốt, 2026-11-30)**
+1. **Dân trinh sát.**
+2. **Dân đánh trả sư tử khi bị cắn.**
+3. **Săn voi:**
+   - cần khoảng 5 dân để giết một con voi;
+   - câu voi về BS thì chỉ cần 1 dân.
+
 ### 7.1 Kỹ năng bố trí căn cứ (bọc bằng nhà và nhà quân sự), cập nhật 2026-11-29
 
 Đề xuất trước dùng thuật toán min-cut viết tay. Người dùng phản biện là cách đó không đủ tổng quát vì ba lý do:
