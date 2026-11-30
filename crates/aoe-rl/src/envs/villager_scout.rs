@@ -18,6 +18,13 @@
 //!   so walking in and out of sight earns nothing. −3 when the villager dies.
 //!   What is seen (gazelles, elephants, bushes, mines, the enemy TC) is counted for the
 //!   evaluation only.
+//! * Fighting back a lion (`ĐánhTrảThú`, docs/HIERARCHY_DRAFT.md): the frame the villager
+//!   is bitten by a lion, the env interrupts its scouting and orders it to hunt that lion
+//!   (an explicit hunt order: the engine's own fight-back restarts the throw at every bite,
+//!   and does nothing while the villager walks; `bin/probe_lion.rs`). The policy's moves for
+//!   it are masked until the lion is dead or leaves it; then scouting goes on. Only a
+//!   fight it wins: when the lions after it would bite away its hp first (two lions, or
+//!   low hp), it is left to the policy, which keeps moving.
 
 use crate::rng::Rng;
 use crate::vecenv::{Episode, VecEnv};
@@ -82,6 +89,14 @@ struct One {
     was_explored: Vec<bool>,
     /// Explored tiles under fog seen again.
     again: usize,
+    /// The lion the villager is fighting back (`fight_back`).
+    fighting: Option<EntityId>,
+    /// The villager's hp at the last frame.
+    vil_hp: f32,
+    fights: u32,
+    lions_killed: u32,
+    /// Commands for the first frame of the next step.
+    pending: Vec<(PlayerId, Command)>,
 }
 
 impl One {
@@ -98,6 +113,11 @@ impl One {
         self.seen.clear();
         self.explored = self.count_explored();
         self.again = 0;
+        self.fighting = None;
+        self.pending.clear();
+        self.fights = 0;
+        self.lions_killed = 0;
+        self.vil_hp = self.slots[0].and_then(|id| self.world.entity(id)).map_or(0.0, |e| e.hp);
         let (mw, mh) = (self.world.map.width as i32, self.world.map.height as i32);
         let states: Vec<FogState> = (0..mh).flat_map(|y| (0..mw).map(move |x| (x, y))).map(|(x, y)| self.world.view_state(P1, x, y)).collect();
         self.paid = states.iter().map(|&f| f == FogState::Visible).collect();
@@ -179,6 +199,62 @@ impl One {
             }
         }
         gained
+    }
+
+    /// Once a frame: the villager bitten by a lion fights it back; the fight ends when the
+    /// lion is dead or no longer after the villager. Returns the command to give.
+    fn fight_back(&mut self) -> Option<Command> {
+        // `SCOUT_NO_FIGHT` turns it off, for comparing.
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var("SCOUT_NO_FIGHT").is_ok()) {
+            return None;
+        }
+        let vid = self.slots[0]?;
+        let w = &self.world;
+        let hp = w.entity(vid).filter(|e| !e.is_dying()).map(|e| e.hp)?;
+        let bitten = hp < self.vil_hp;
+        self.vil_hp = hp;
+        if let Some(lid) = self.fighting {
+            let lion = w.entity(lid).filter(|l| !l.is_dying() && !l.is_carcass && l.hp > 0.0);
+            match lion {
+                None => {
+                    self.fighting = None;
+                    self.lions_killed += 1;
+                    return Some(Command::Stop { units: vec![vid] });
+                }
+                Some(l) if l.wildlife_aggro != Some(vid) => {
+                    self.fighting = None;
+                    return Some(Command::Stop { units: vec![vid] });
+                }
+                _ => return None,
+            }
+        }
+        if !bitten {
+            return None;
+        }
+        let lion = w.entities.iter().find(|l| l.kind == UnitKind::Lion && l.wildlife_aggro == Some(vid) && !l.is_dying() && !l.is_carcass)?;
+        // Fight only a fight it wins: the lions after it, killed one by one at the
+        // villager's rate, bite less than its hp in that time (DAT stats). Else the policy
+        // keeps moving (a walking villager is left alone by the engine; lions give up).
+        let after: Vec<&aoe_core::Entity> = w.entities.iter().filter(|l| l.kind == UnitKind::Lion && l.wildlife_aggro == Some(vid) && !l.is_dying() && !l.is_carcass).collect();
+        let (vs, ls) = (w.stats_for(P1).get(UnitKind::Villager), w.stats_for(PlayerId::GAIA).get(UnitKind::Lion));
+        let (v_dps, l_dps) = (vs.attack / vs.reload_time.max(0.1), ls.attack / ls.reload_time.max(0.1));
+        let mut bites = 0.0;
+        for (k, l) in after.iter().enumerate() {
+            let kill = l.hp / v_dps.max(0.01);
+            bites += kill * l_dps * (after.len() - k) as f32;
+        }
+        if bites >= hp {
+            return None;
+        }
+        if std::env::var("SCOUT_DEBUG").is_ok() {
+            let near = w.entities.iter().filter(|l| l.kind == UnitKind::Lion && !l.is_dying() && !l.is_carcass && l.pos.distance(lion.pos) < 5.0).count();
+            let after = w.entities.iter().filter(|l| l.kind == UnitKind::Lion && l.wildlife_aggro == Some(vid)).count();
+            eprintln!("fight t{} vil hp {hp} lions after it {after}, lions within 5 of the biter {near}", self.t);
+        }
+        self.fighting = Some(lion.id);
+        self.fights += 1;
+        Some(Command::Gather { units: vec![vid], target: lion.id })
     }
 
     fn active(&self) -> bool {
@@ -272,6 +348,10 @@ impl One {
             }
         }
         debug_assert_eq!(j, OBS);
+        // Fighting back a lion: no moves until the fight is over.
+        if s == 0 && self.fighting.is_some() {
+            return;
+        }
         for (k, &(dx, dy)) in DIRS.iter().enumerate() {
             let q = p + Vec2::new(dx, dy).normalize() * STEP_TILES;
             mask[1 + k] = crate::envs::hunt::walk_mask(w, q);
@@ -282,16 +362,23 @@ impl One {
     fn step(&mut self, acts: &[usize]) -> (f32, bool) {
         let mut cmds = Vec::new();
         for (s, &a) in acts.iter().enumerate() {
-            if a == 0 {
+            if a == 0 || (s == 0 && self.fighting.is_some()) {
                 continue;
             }
             let Some(e) = self.slots[s].and_then(|id| self.world.entity(id)) else { continue };
             let (dx, dy) = DIRS[a - 1];
             cmds.push((P1, Command::Move { units: vec![e.id], target: e.pos + Vec2::new(dx, dy).normalize() * STEP_TILES }));
         }
-        for k in 0..FRAME_SKIP {
-            self.world.step(if k == 0 { &cmds } else { &[] });
+        // A fight-back order goes out the frame after the bite (one from the last frame of
+        // the step, with the next step's commands).
+        let mut next = cmds;
+        next.append(&mut self.pending);
+        for _ in 0..FRAME_SKIP {
+            let now = std::mem::take(&mut next);
+            self.world.step(&now);
+            next.extend(self.fight_back().map(|c| (P1, c)));
         }
+        self.pending = next;
         self.t += 1;
         let mut r = self.pay_tiles();
         self.refresh_seen();
@@ -299,6 +386,11 @@ impl One {
         let gained = self.refresh_slots();
         self.artifacts_taken += gained;
         if self.villager_dead && !was_dead {
+            if std::env::var("SCOUT_DEBUG").is_ok() {
+                let v = self.world.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::Villager && e.is_dying());
+                let by: Vec<String> = self.world.entities.iter().filter(|o| o.owner.is_gaia() && matches!(o.kind, UnitKind::Lion | UnitKind::Elephant) && v.is_some_and(|v| o.pos.distance(v.pos) < 3.0)).map(|o| format!("{:?} hp {}", o.kind, o.hp)).collect();
+                eprintln!("died t{} fighting {:?}, near: {by:?}", self.t, self.fighting);
+            }
             r -= 3.0;
         }
         self.ret += r;
@@ -321,6 +413,9 @@ pub struct ScoutOutcome {
     pub gazelles: usize,
     pub elephants: usize,
     pub bushes: usize,
+    /// Times the villager fought back a lion, and lions it killed.
+    pub fights: u32,
+    pub lions_killed: u32,
 }
 
 pub struct VillagerScout {
@@ -347,6 +442,11 @@ impl VillagerScout {
             paid: Vec::new(),
             was_explored: Vec::new(),
             again: 0,
+            fighting: None,
+            vil_hp: 0.0,
+            fights: 0,
+            lions_killed: 0,
+            pending: Vec::new(),
         };
         let envs = (0..n).map(|i| One { rng: Rng::new(seed.wrapping_mul(7919) + i as u64), ..proto.clone() }).collect();
         VillagerScout { templates, envs, outcomes: Vec::new() }
@@ -375,6 +475,8 @@ impl VillagerScout {
             gazelles: kind_seen(UnitKind::Gazelle),
             elephants: kind_seen(UnitKind::Elephant),
             bushes: kind_seen(UnitKind::BerryBush),
+            fights: e.fights,
+            lions_killed: e.lions_killed,
         }
     }
 }

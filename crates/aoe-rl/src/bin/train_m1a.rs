@@ -28,7 +28,7 @@ fn report(name: &str, o: &[ScoutOutcome]) -> (f32, f32) {
     let died = o.iter().filter(|x| x.villager_died).count();
     let avg = |f: fn(&ScoutOutcome) -> usize| o.iter().map(f).sum::<usize>() as f32 / n;
     println!(
-        "EVAL {name:<9} explored {:.1}% ± {:.1} (95% CI of mean), seen again {:.0} tiles, gazelles {:.1}, elephants {:.1}, berry bushes {:.1}, resources seen {res:.1}, enemy TC found {tc}/{}, artifacts {art:.2}/episode, villager died {died}/{}",
+        "EVAL {name:<9} explored {:.1}% ± {:.1} (95% CI of mean), seen again {:.0} tiles, gazelles {:.1}, elephants {:.1}, berry bushes {:.1}, resources seen {res:.1}, enemy TC found {tc}/{}, artifacts {art:.2}/episode, villager died {died}/{}, lion fights {} (lions killed {})",
         mean * 100.0,
         196.0 * sd / n.sqrt(),
         avg(|x| x.again),
@@ -36,7 +36,9 @@ fn report(name: &str, o: &[ScoutOutcome]) -> (f32, f32) {
         avg(|x| x.elephants),
         avg(|x| x.bushes),
         o.len(),
-        o.len()
+        o.len(),
+        o.iter().map(|x| x.fights).sum::<u32>(),
+        o.iter().map(|x| x.lions_killed).sum::<u32>()
     );
     (mean, died as f32 / n)
 }
@@ -85,7 +87,12 @@ fn main() {
     let t0 = Instant::now();
     let (mut samples, mut upd) = (0usize, 0usize);
     let (mut tc, mut tu) = (0.0, 0.0);
-    while t0.elapsed().as_secs_f64() < minutes * 60.0 {
+    // `--eval-only`: load target/m1a_model.bpk and only evaluate.
+    let eval_only = args.iter().any(|a| a == "--eval-only");
+    if eval_only {
+        ppo.model = burn::module::Module::load_file(ppo.model.clone(), "target/m1a_model.bpk");
+    }
+    while !eval_only && t0.elapsed().as_secs_f64() < minutes * 60.0 {
         let a = Instant::now();
         let r = collect(&mut ppo, &mut env, &mut obs, &mut mask, &mut eps);
         tc += a.elapsed().as_secs_f64();
@@ -130,7 +137,7 @@ fn main() {
         tc,
         tu
     );
-    if let Err(e) = burn::module::Module::save_file(ppo.model.clone(), "target/m1a_model") {
+    if !eval_only && let Err(e) = burn::module::Module::save_file(ppo.model.clone(), "target/m1a_model") {
         eprintln!("model not saved: {e:?}");
     }
 

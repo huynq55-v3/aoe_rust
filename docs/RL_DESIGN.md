@@ -553,6 +553,38 @@ Code nằm trong `crates/aoe-rl`, chạy bằng burn flex (CPU).
 - **Dân chết** 1,5% số ván, còn script là 0%.
 - **Replay:** `bin/replay_scout.rs` ghi script frontier và RL trên cùng bản đồ và cùng chỗ bắt đầu. Ở ván 4 của replay, frontier chỉ mở được 3,4% (chưa xem nguyên nhân).
 
+**Dân trinh sát đánh trả sư tử** (2026-11-30; `ĐánhTrảThú` trong `docs/HIERARCHY_DRAFT.md`; người dùng chốt: không gọi thêm dân, chỉ ngắt lệnh trinh sát)
+- **Đo trên engine** (`bin/probe_lion.rs`; 15 trận mỗi trường hợp, 8 map Tiny, dân bắt đầu cách sư tử 2,5 ô):
+  - Chỉ số DAT: sư tử 20 máu, sát thương 2, hồi đòn 1 s, tốc độ 1,1, tầm nhìn 3, cho 100 thịt. Dân 25 máu, sát thương 3, hồi đòn 1,5 s, tốc độ 1,1.
+
+| tình huống | sư tử chết | dân chết mỗi trận | thời gian |
+|---|---|---|---|
+| 1 dân đứng yên, để engine tự đánh trả | 40% | 0,60 | 13,7 s |
+| 1 dân đang đi (lệnh Move) | 53% | 0,47 | 18,9 s |
+| 1 dân chạy về TC | 67% | 0,33 | 19,3 s |
+| **1 dân được lệnh săn sư tử** | **100%** | **0** | 9,5 s (còn 9,5 máu) |
+| 2 dân được lệnh săn | 100% | 0 | 3,9 s |
+
+- **Vì sao tự đánh trả kém:**
+  - Dân rảnh bị thú cắn thì engine ra lại lệnh săn mỗi lần bị cắn (`ai_civilian_attacked` → `ai_hunt_object`), nên cú ném bắt đầu lại, khoảng 5,5 s mới trúng một lần.
+  - Code gốc làm giống vậy (`taiuaimd.cpp:568` → `huntObject` → `stopObject` + `hunt`), nên không coi là lỗi engine.
+  - Dân đã có lệnh săn sư tử từ trước thì engine bỏ qua các lần bị cắn.
+  - Dân đang có lệnh Move thì engine không đánh trả.
+- **Cách làm trong env** (`villager_scout.rs`, `fight_back`):
+  - Ngay khung hình dân bị sư tử cắn, env ra lệnh săn con đó và chặn lệnh đi của policy, cho tới khi sư tử chết hoặc bỏ đi.
+  - **Chỉ đánh khi thắng được:** các con sư tử đang đuổi dân, bị giết lần lượt theo tốc độ đâm của dân, phải cắn ít hơn số máu dân còn. Tính từ chỉ số DAT, không có số tự đặt.
+  - Không đủ điều kiện thì để policy đi tiếp.
+- **Đánh giá** (model M1a v2, không train lại, 200 ván map chưa thấy):
+
+| | khám phá | dân chết | trận đánh | sư tử bị giết |
+|---|---|---|---|---|
+| không đánh trả | 29,1% | 2/200 | 0 | 0 |
+| đánh mọi lúc bị cắn | 28,7% | 7/200 | 44 | 34 |
+| **đánh khi thắng được** | **28,9%** | **0/200** | 32 | 31 |
+
+  - **Đánh mọi lúc bị cắn thì chết nhiều hơn.** Sư tử hay đi theo cặp (14/45 trận có 2 con), và đánh xong con đầu dân còn khoảng 9 máu.
+  - Mỗi hàng là một lần chạy với policy lấy mẫu ngẫu nhiên.
+
 **M1b, săn hươu** (`envs/hunt.rs`, `bin/train_hunt.rs gazelle`)
 - **Đo được trên engine, với DAT:**
   - Tầm nhìn của hươu là **2 ô**, không phải 3.
