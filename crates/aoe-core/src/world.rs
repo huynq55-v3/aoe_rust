@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
 
+mod mask;
 mod sight;
+pub use mask::Check;
 mod unit_ai;
 pub use sight::Ghost;
 
@@ -357,6 +359,38 @@ pub struct PlayerState {
     /// `game_status == 2`: the player has lost.
     #[serde(default)]
     pub defeated: bool,
+    /// Bookkeeping for RL rewards and evaluation. Written only, never read by game logic.
+    #[serde(default)]
+    pub stats: PlayerStats,
+}
+
+/// Per-player counters (RL rewards / evaluation). Not part of the original game; game
+/// logic never reads them. "Value" is the victim's resource cost (food+wood+gold+stone).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlayerStats {
+    /// HP removed from hostile, non-Gaia objects (capped at the HP they had).
+    pub damage_dealt: f32,
+    /// HP this player's objects lost to any attacker, Gaia included.
+    pub damage_taken: f32,
+    pub units_killed: u32,
+    pub villagers_killed: u32,
+    pub buildings_destroyed: u32,
+    pub kill_value: f32,
+    pub units_lost: u32,
+    pub villagers_lost: u32,
+    pub buildings_lost: u32,
+    pub loss_value: f32,
+    /// Objects this player converted / lost to enemy conversion.
+    pub converted: u32,
+    pub converted_lost: u32,
+    pub converted_value: f32,
+    /// Resources delivered to a drop site.
+    pub gathered: Resources,
+    /// Tribute paid (fee included) and received.
+    #[serde(default)]
+    pub tribute_sent: Resources,
+    #[serde(default)]
+    pub tribute_received: Resources,
 }
 
 fn neg_one() -> f32 {
@@ -385,6 +419,7 @@ impl PlayerState {
             ruin_held_time: -1.0,
             update_time: 0.0,
             defeated: false,
+            stats: PlayerStats::default(),
         }
     }
 
@@ -406,6 +441,7 @@ impl PlayerState {
             ruin_held_time: -1.0,
             update_time: 0.0,
             defeated: false,
+            stats: PlayerStats::default(),
         }
     }
 }
@@ -1530,6 +1566,36 @@ impl World {
         self.tech.get(owner.0 as usize).map_or(0.0, |t| t.attribute(attr))
     }
 
+    /// Player attribute 46 (`PLAYER_ATTRIBUTE_TRIBUTE_FEE`): 0.25 in the DAT for every civ
+    /// but Palmyra (0); Coinage sets it to 0. Without a DAT: 0.25.
+    pub fn tribute_fee(&self, player: PlayerId) -> f32 {
+        match self.tech.get(player.0 as usize) {
+            Some(t) => t.attribute(crate::tech::attr::TRIBUTE_FEE).max(0.0),
+            None => 0.25,
+        }
+    }
+
+    /// (received by `to`, paid by `player`) for a tribute, as `do_command_give_attribute`
+    /// computes them; `None` when nothing would move.
+    pub fn tribute_amounts(&self, player: PlayerId, to: PlayerId, res: ResourceType, amount: f32) -> Option<(f32, f32)> {
+        if player == to || player.is_gaia() || to.is_gaia() || to.0 as usize >= self.players.len() || player.0 as usize >= self.players.len() {
+            return None;
+        }
+        if !(amount > 0.0) {
+            return None;
+        }
+        let r = self.player(player).resources;
+        let have = match res {
+            ResourceType::Food => r.food,
+            ResourceType::Wood => r.wood,
+            ResourceType::Gold => r.gold,
+            ResourceType::Stone => r.stone,
+        };
+        let fee = self.tribute_fee(player);
+        let (give, pay) = if amount * (1.0 + fee) > have { (have - have * fee, have) } else { (amount, amount * (1.0 + fee)) };
+        (give > 0.0).then_some((give, pay))
+    }
+
     /// Same player or the same team (`isAlly`).
     pub fn is_ally(&self, a: PlayerId, b: PlayerId) -> bool {
         a == b || (!a.is_gaia() && !b.is_gaia() && !self.is_hostile(a, b))
@@ -1768,6 +1834,17 @@ impl World {
     fn convert_entity(&mut self, idx: usize, new_owner: PlayerId) {
         self.pop_dirty = true;
         let old = self.entities[idx].owner;
+        {
+            let c = self.unit_cost(old, self.entities[idx].kind);
+            let v = c.food + c.wood + c.gold + c.stone;
+            if let Some(p) = self.players.get_mut(new_owner.0 as usize) {
+                p.stats.converted += 1;
+                p.stats.converted_value += v;
+            }
+            if let Some(p) = self.players.get_mut(old.0 as usize) {
+                p.stats.converted_lost += 1;
+            }
+        }
         let was_in = self.entities[idx].in_obstruction_map;
         if was_in {
             self.remove_entity_from_obstruction(idx);
@@ -2129,7 +2206,7 @@ impl World {
 
         for (player, cmd) in commands {
             self.apply_command(*player, cmd);
-            self.ai_tasked_by_player(cmd);
+            self.ai_tasked_by_player(*player, cmd);
         }
 
         self.rebuild_spatial();
@@ -2633,6 +2710,13 @@ impl World {
                     e.villager_action = VillagerAction::Walking;
                     self.start_move_to(idx, center, Some(b_id), 0.4);
                 }
+            }
+            Command::Tribute { to, resource, amount } => {
+                let Some((give, pay)) = self.tribute_amounts(player, *to, *resource, *amount) else { return };
+                self.player_mut(player).resources.add(*resource, -pay);
+                self.player_mut(player).stats.tribute_sent.add(*resource, pay);
+                self.player_mut(*to).resources.add(*resource, give);
+                self.player_mut(*to).stats.tribute_received.add(*resource, give);
             }
             Command::Delete { target } => {
                 let Some(idx) = self.entity_index(*target) else { return };
@@ -4021,6 +4105,7 @@ impl World {
                         if let Some(rt) = self.entities[idx].carry_type {
                             let amt = self.entities[idx].carry_amount;
                             self.player_mut(owner).resources.add(rt, amt);
+                            self.player_mut(owner).stats.gathered.add(rt, amt);
                         }
                         self.entities[idx].carry_amount = 0.0;
                         self.entities[idx].carry_type = None;
@@ -4795,8 +4880,10 @@ impl World {
             // `TRIBE_Combat_Object::damage`: every hit takes at least 1 HP.
             .max(1.0);
         let _ = t_owner;
+        let hp_before = self.entities[t_idx].hp;
         self.entities[t_idx].hp -= dmg;
         self.entities[t_idx].hit_flash = 1.0;
+        self.record_damage(t_idx, src_owner, dmg.min(hp_before), self.entities[t_idx].hp <= 0.0);
 
         if self.entities[t_idx].hp <= 0.0 {
             self.entities[t_idx].hp = 0.0;
@@ -4826,6 +4913,51 @@ impl World {
             // `RGE_Combat_Object::damage` → `notify(UNIT_AI_NOTIFY_ATTACKED)`: the reaction
             // happens when the victim's unit AI next runs.
             self.entities[t_idx].notify.push(Notify::Attacked { attacker: atk_id });
+        }
+    }
+
+    /// RL bookkeeping for one hit (see [`PlayerStats`]). Called from `apply_damage` only.
+    fn record_damage(&mut self, t_idx: usize, src: Option<PlayerId>, dealt: f32, killed: bool) {
+        let t = &self.entities[t_idx];
+        let (t_owner, kind) = (t.owner, t.kind);
+        let value = if killed {
+            let c = self.unit_cost(t_owner, kind);
+            c.food + c.wood + c.gold + c.stone
+        } else {
+            0.0
+        };
+        let hostile_src = src.filter(|&o| !o.is_gaia() && !t_owner.is_gaia() && self.is_hostile(o, t_owner));
+        if !t_owner.is_gaia()
+            && let Some(p) = self.players.get_mut(t_owner.0 as usize)
+        {
+            p.stats.damage_taken += dealt;
+            if killed {
+                if kind.is_building() {
+                    p.stats.buildings_lost += 1;
+                } else {
+                    p.stats.units_lost += 1;
+                    if kind == UnitKind::Villager {
+                        p.stats.villagers_lost += 1;
+                    }
+                }
+                p.stats.loss_value += value;
+            }
+        }
+        if let Some(o) = hostile_src
+            && let Some(p) = self.players.get_mut(o.0 as usize)
+        {
+            p.stats.damage_dealt += dealt;
+            if killed {
+                if kind.is_building() {
+                    p.stats.buildings_destroyed += 1;
+                } else {
+                    p.stats.units_killed += 1;
+                    if kind == UnitKind::Villager {
+                        p.stats.villagers_killed += 1;
+                    }
+                }
+                p.stats.kill_value += value;
+            }
         }
     }
 
@@ -6166,6 +6298,17 @@ impl World {
             if !k {
                 let have = std::mem::take(&mut self.entities[idx].sight);
                 self.fog.unexplore(have);
+                // Free the tiles as the normal removal does (see `remove_dead`): removed
+                // trees / mines / buildings used to stay in `map.blocked` (invisible walls).
+                let (kind, pos, btile) =
+                    (self.entities[idx].kind, self.entities[idx].pos, self.entities[idx].building_tile);
+                if kind.is_building() {
+                    self.map.set_building_footprint(btile, kind.footprint(), kind, false);
+                } else if kind.is_gaia_resource()
+                    && !self.map.idx(pos.x as i32, pos.y as i32).is_some_and(|i| self.map.building_occupied[i])
+                {
+                    self.map.set_blocked(pos.x as i32, pos.y as i32, false);
+                }
             }
         }
         let mut it = flags.into_iter();

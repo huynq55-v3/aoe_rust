@@ -1,0 +1,433 @@
+//! M1a: early-game scouting with a villager (and any artifacts it captures).
+//!
+//! A real 1v1 start (Tiny or Small, teams 2/3, all `is_human`, Greek): P1's TC and 3
+//! villagers, P2 idle. RL drives P1's first villager plus every artifact P1 owns
+//! (`Artifact1` is movable; a human player takes a Gaia artifact when first seeing it,
+//! `world.rs:6312`). Half of the maps have 5 artifacts (`rmm.rs:3254`).
+//!
+//! * Agents: `SLOTS` per env (slot 0 = the villager, 1.. = artifacts in capture order),
+//!   sharing one policy. Empty slots see `active = 0` and may only take action 0.
+//! * Actions (9): 0 = keep going, 1..=8 = Move 4 tiles in one of 8 directions (masked when
+//!   the destination is not walkable).
+//! * Observation (`OBS`), all relative to the unit and fog-honest (walkability of
+//!   unexplored tiles reads 0.5, unexplored move destinations are allowed): see `write`.
+//! * One decision = 15 ticks (0.5 s); episode = 3 game minutes.
+//! * Reward, shared by the active slots: 0.01 per newly explored tile; first sight of a
+//!   berry bush 0.05, gold / stone mine 0.1, gazelle 0.03, elephant 0.2, enemy TC 2.0;
+//!   +1 per artifact captured; −3 when the villager dies.
+
+use crate::rng::Rng;
+use crate::vecenv::{Episode, VecEnv};
+use aoe_assets::DatFile;
+use aoe_core::{CivChoice, CivId, Command, EntityId, EntityState, FogState, MapSize, PlayerId, UnitKind, World};
+use aoe_env::scenario::two_side_config;
+use glam::Vec2;
+use rayon::prelude::*;
+use std::collections::HashSet;
+
+pub const SLOTS: usize = 6;
+pub const ACT: usize = 9;
+const COARSE: i32 = 4; // cells of 4x4 tiles
+const COARSE_R: i32 = 4; // 9x9 cells = 36x36 tiles
+const GRID: i32 = 5; // 11x11 walkability
+pub const OBS: usize = 13 + 81 + 121;
+const FRAME_SKIP: u32 = 15;
+pub const MAX_DECISIONS: u32 = 360;
+const STEP_TILES: f32 = 4.0;
+const DIRS: [(f32, f32); 8] = [(1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (-1.0, 1.0), (-1.0, 0.0), (-1.0, -1.0), (0.0, -1.0), (1.0, -1.0)];
+const P1: PlayerId = PlayerId(1);
+
+pub fn discovery_value(k: UnitKind) -> f32 {
+    match k {
+        UnitKind::BerryBush => 0.05,
+        UnitKind::GoldMine | UnitKind::StoneMine => 0.1,
+        UnitKind::Gazelle => 0.03,
+        UnitKind::Elephant => 0.2,
+        UnitKind::TownCenter => 2.0,
+        _ => 0.0,
+    }
+}
+
+fn template(seed: u64, dat: Option<&DatFile>) -> World {
+    let size = if seed % 2 == 0 { MapSize::Tiny } else { MapSize::Small };
+    let mut cfg = two_side_config(size, 1, 1, seed);
+    for s in &mut cfg.players {
+        s.civ = CivChoice::Fixed(CivId::Greek);
+    }
+    World::new(cfg, dat)
+}
+
+#[derive(Clone)]
+struct One {
+    world: World,
+    slots: [Option<EntityId>; SLOTS],
+    tc: Vec2,
+    explored: usize,
+    seen: HashSet<EntityId>,
+    t: u32,
+    ret: f32,
+    rng: Rng,
+    villager_dead: bool,
+    artifacts_taken: u32,
+}
+
+impl One {
+    fn reset(&mut self, templates: &[World]) {
+        self.world = templates[self.rng.below(templates.len())].clone();
+        let w = &self.world;
+        self.tc = w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::TownCenter).map_or(Vec2::ZERO, |e| e.pos);
+        self.slots = [None; SLOTS];
+        self.slots[0] = w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::Villager).map(|e| e.id);
+        self.t = 0;
+        self.ret = 0.0;
+        self.villager_dead = false;
+        self.artifacts_taken = 0;
+        self.seen.clear();
+        self.explored = self.count_explored();
+        self.refresh_seen();
+        self.refresh_slots();
+    }
+
+    fn count_explored(&self) -> usize {
+        let w = &self.world;
+        let mut n = 0;
+        for y in 0..w.map.height as i32 {
+            for x in 0..w.map.width as i32 {
+                n += (w.view_state(P1, x, y) != FogState::Unexplored) as usize;
+            }
+        }
+        n
+    }
+
+    /// Value of things seen for the first time.
+    fn refresh_seen(&mut self) -> f32 {
+        let mut v = 0.0;
+        for (i, e) in self.world.entities.iter().enumerate() {
+            let val = if e.owner.is_gaia() {
+                discovery_value(e.kind)
+            } else if e.owner != P1 && e.kind == UnitKind::TownCenter {
+                2.0
+            } else {
+                0.0
+            };
+            if val > 0.0 && !self.seen.contains(&e.id) && self.world.shown_to(P1, i) {
+                self.seen.insert(e.id);
+                v += val;
+            }
+        }
+        v
+    }
+
+    /// Drops dead / lost units, adds newly owned artifacts. Returns artifacts gained.
+    fn refresh_slots(&mut self) -> u32 {
+        let w = &self.world;
+        let alive = |id: EntityId| w.entity(id).is_some_and(|e| e.owner == P1 && !e.is_dying());
+        if let Some(v) = self.slots[0]
+            && !alive(v)
+        {
+            self.slots[0] = None;
+            self.villager_dead = true;
+        }
+        for s in 1..SLOTS {
+            if self.slots[s].is_some_and(|id| !alive(id)) {
+                self.slots[s] = None;
+            }
+        }
+        let mut gained = 0;
+        for e in w.entities.iter().filter(|e| e.owner == P1 && e.kind == UnitKind::Artifact && !e.is_dying()) {
+            if self.slots.contains(&Some(e.id)) {
+                continue;
+            }
+            if let Some(free) = (1..SLOTS).find(|&s| self.slots[s].is_none()) {
+                self.slots[free] = Some(e.id);
+                gained += 1;
+            }
+        }
+        gained
+    }
+
+    fn active(&self) -> bool {
+        self.slots.iter().any(Option::is_some)
+    }
+
+    fn write(&self, s: usize, obs: &mut [f32], mask: &mut [bool]) {
+        obs.fill(0.0);
+        mask.fill(false);
+        mask[0] = true;
+        let Some(e) = self.slots[s].and_then(|id| self.world.entity(id)) else { return };
+        let w = &self.world;
+        let p = e.pos;
+        obs[0] = 1.0;
+        obs[1] = (e.kind == UnitKind::Artifact) as u8 as f32;
+        let to_tc = (self.tc - p) / 40.0;
+        obs[2] = to_tc.x;
+        obs[3] = to_tc.y;
+        obs[4] = self.t as f32 / MAX_DECISIONS as f32;
+        obs[5] = if e.max_hp > 0.0 { e.hp / e.max_hp } else { 1.0 };
+        // Nearest dangerous animal the player can see.
+        let danger = w
+            .entities
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| matches!(o.kind, UnitKind::Lion | UnitKind::Elephant) && !o.is_dying())
+            .filter(|(i, _)| w.shown_to(P1, *i))
+            .map(|(_, o)| o.pos - p)
+            .min_by(|a, b| a.length().total_cmp(&b.length()));
+        if let Some(d) = danger {
+            obs[6] = (d.x / 10.0).clamp(-1.5, 1.5);
+            obs[7] = (d.y / 10.0).clamp(-1.5, 1.5);
+            obs[8] = 1.0;
+        }
+        let friend = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|&(k, _)| k != s)
+            .filter_map(|(_, id)| id.and_then(|id| w.entity(id)))
+            .map(|o| o.pos - p)
+            .min_by(|a, b| a.length().total_cmp(&b.length()));
+        if let Some(d) = friend {
+            obs[9] = (d.x / 20.0).clamp(-1.5, 1.5);
+            obs[10] = (d.y / 20.0).clamp(-1.5, 1.5);
+            obs[11] = 1.0;
+        }
+        obs[12] = matches!(e.state, EntityState::Move(_)) as u8 as f32;
+        // Coarse unexplored fraction; -1 off the map.
+        let (cx, cy) = (p.x.floor() as i32, p.y.floor() as i32);
+        let (mw, mh) = (w.map.width as i32, w.map.height as i32);
+        let mut j = 13;
+        for gy in -COARSE_R..=COARSE_R {
+            for gx in -COARSE_R..=COARSE_R {
+                let (x0, y0) = (cx + gx * COARSE - COARSE / 2, cy + gy * COARSE - COARSE / 2);
+                let (mut un, mut tot) = (0, 0);
+                for y in y0..y0 + COARSE {
+                    for x in x0..x0 + COARSE {
+                        if x >= 0 && y >= 0 && x < mw && y < mh {
+                            tot += 1;
+                            un += (w.view_state(P1, x, y) == FogState::Unexplored) as u32;
+                        }
+                    }
+                }
+                obs[j] = if tot == 0 { -1.0 } else { un as f32 / tot as f32 };
+                j += 1;
+            }
+        }
+        for dy in -GRID..=GRID {
+            for dx in -GRID..=GRID {
+                obs[j] = crate::envs::hunt::walk_obs(w, cx + dx, cy + dy);
+                j += 1;
+            }
+        }
+        debug_assert_eq!(j, OBS);
+        for (k, &(dx, dy)) in DIRS.iter().enumerate() {
+            let q = p + Vec2::new(dx, dy).normalize() * STEP_TILES;
+            mask[1 + k] = crate::envs::hunt::walk_mask(w, q);
+        }
+    }
+
+    /// `acts[s]` for each slot. Returns (reward, done).
+    fn step(&mut self, acts: &[usize]) -> (f32, bool) {
+        let mut cmds = Vec::new();
+        for (s, &a) in acts.iter().enumerate() {
+            if a == 0 {
+                continue;
+            }
+            let Some(e) = self.slots[s].and_then(|id| self.world.entity(id)) else { continue };
+            let (dx, dy) = DIRS[a - 1];
+            cmds.push((P1, Command::Move { units: vec![e.id], target: e.pos + Vec2::new(dx, dy).normalize() * STEP_TILES }));
+        }
+        for k in 0..FRAME_SKIP {
+            self.world.step(if k == 0 { &cmds } else { &[] });
+        }
+        self.t += 1;
+        let explored = self.count_explored();
+        let mut r = (explored - self.explored) as f32 * 0.01;
+        self.explored = explored;
+        r += self.refresh_seen();
+        let was_dead = self.villager_dead;
+        let gained = self.refresh_slots();
+        self.artifacts_taken += gained;
+        r += gained as f32;
+        if self.villager_dead && !was_dead {
+            r -= 3.0;
+        }
+        self.ret += r;
+        (r, self.t >= MAX_DECISIONS || !self.active() || self.world.winner.is_some())
+    }
+}
+
+/// Per-episode outcome for evaluation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScoutOutcome {
+    pub explored: usize,
+    pub tiles: usize,
+    pub resources_seen: usize,
+    pub enemy_tc_seen: bool,
+    pub artifacts: u32,
+    pub villager_died: bool,
+}
+
+pub struct VillagerScout {
+    templates: Vec<World>,
+    envs: Vec<One>,
+    pub outcomes: Vec<ScoutOutcome>,
+}
+
+impl VillagerScout {
+    /// `n` envs (× `SLOTS` agents) over `n_maps` map seeds starting at `seed * 1000`.
+    pub fn new(n: usize, seed: u64, n_maps: usize, dat: Option<&DatFile>) -> Self {
+        let templates: Vec<World> = (0..n_maps as u64).into_par_iter().map(|s| template(seed * 1000 + s, dat)).collect();
+        let proto = One {
+            world: templates[0].clone(),
+            slots: [None; SLOTS],
+            tc: Vec2::ZERO,
+            explored: 0,
+            seen: HashSet::new(),
+            t: 0,
+            ret: 0.0,
+            rng: Rng::new(0),
+            villager_dead: false,
+            artifacts_taken: 0,
+        };
+        let envs = (0..n).map(|i| One { rng: Rng::new(seed.wrapping_mul(7919) + i as u64), ..proto.clone() }).collect();
+        VillagerScout { templates, envs, outcomes: Vec::new() }
+    }
+
+    /// Read-only access for scripted baselines.
+    pub fn world(&self, env: usize) -> &World {
+        &self.envs[env].world
+    }
+
+    pub fn slot_unit(&self, env: usize, slot: usize) -> Option<EntityId> {
+        self.envs[env].slots[slot]
+    }
+
+    fn outcome(e: &One) -> ScoutOutcome {
+        let tc_seen = e.seen.iter().any(|id| e.world.entity(*id).is_some_and(|x| x.kind == UnitKind::TownCenter));
+        ScoutOutcome {
+            explored: e.explored,
+            tiles: e.world.map.width * e.world.map.height,
+            resources_seen: e.seen.len() - tc_seen as usize,
+            enemy_tc_seen: tc_seen,
+            artifacts: e.artifacts_taken,
+            villager_died: e.villager_dead,
+        }
+    }
+}
+
+impl VecEnv for VillagerScout {
+    fn n_envs(&self) -> usize {
+        self.envs.len() * SLOTS
+    }
+    fn obs_dim(&self) -> usize {
+        OBS
+    }
+    fn n_actions(&self) -> usize {
+        ACT
+    }
+    fn reset(&mut self, obs: &mut [f32], mask: &mut [bool]) {
+        let t = &self.templates;
+        self.envs.par_iter_mut().for_each(|e| e.reset(t));
+        self.write_all(obs, mask);
+    }
+    fn step(&mut self, act: &[usize], obs: &mut [f32], mask: &mut [bool], rew: &mut [f32], done: &mut [bool]) -> Vec<Episode> {
+        let t = &self.templates;
+        let out: Vec<(f32, bool, Vec<bool>, Option<(Episode, ScoutOutcome)>)> = self
+            .envs
+            .par_iter_mut()
+            .zip(act.par_chunks(SLOTS))
+            .map(|(e, a)| {
+                let active: Vec<bool> = e.slots.iter().map(Option::is_some).collect();
+                let (r, d) = e.step(a);
+                let fin = d.then(|| (Episode { ret: e.ret, len: e.t, success: !e.villager_dead }, Self::outcome(e)));
+                if d {
+                    e.reset(t);
+                }
+                (r, d, active, fin)
+            })
+            .collect();
+        let mut eps = Vec::new();
+        for (i, (r, d, active, fin)) in out.into_iter().enumerate() {
+            for s in 0..SLOTS {
+                // The reward goes to slots that acted this step.
+                rew[i * SLOTS + s] = if active[s] { r } else { 0.0 };
+                done[i * SLOTS + s] = d;
+            }
+            if let Some((ep, oc)) = fin {
+                eps.push(ep);
+                self.outcomes.push(oc);
+            }
+        }
+        self.write_all(obs, mask);
+        eps
+    }
+}
+
+impl VillagerScout {
+    fn write_all(&self, obs: &mut [f32], mask: &mut [bool]) {
+        let chunks: Vec<(Vec<f32>, Vec<bool>)> = self
+            .envs
+            .par_iter()
+            .map(|e| {
+                let mut o = vec![0.0; SLOTS * OBS];
+                let mut m = vec![false; SLOTS * ACT];
+                for s in 0..SLOTS {
+                    e.write(s, &mut o[s * OBS..(s + 1) * OBS], &mut m[s * ACT..(s + 1) * ACT]);
+                }
+                (o, m)
+            })
+            .collect();
+        for (i, (o, m)) in chunks.into_iter().enumerate() {
+            obs[i * SLOTS * OBS..(i + 1) * SLOTS * OBS].copy_from_slice(&o);
+            mask[i * SLOTS * ACT..(i + 1) * SLOTS * ACT].copy_from_slice(&m);
+        }
+    }
+}
+
+/// Scripted baseline on the same observation: head for the coarse cell with the most
+/// unexplored tiles (nearer cells weigh more), away from a visible lion / elephant closer
+/// than 6 tiles; keep going while moving.
+pub fn frontier_action(obs: &[f32], mask: &[bool]) -> usize {
+    if obs[0] == 0.0 {
+        return 0;
+    }
+    let mut goal = Vec2::ZERO;
+    if obs[8] > 0.0 {
+        let d = Vec2::new(obs[6], obs[7]) * 10.0;
+        if d.length() < 6.0 {
+            goal = -d;
+        }
+    }
+    if goal == Vec2::ZERO {
+        if obs[12] > 0.0 {
+            return 0;
+        }
+        let mut best = (0.0f32, Vec2::ZERO);
+        let mut j = 13;
+        for gy in -COARSE_R..=COARSE_R {
+            for gx in -COARSE_R..=COARSE_R {
+                let u = obs[j];
+                j += 1;
+                if (gx, gy) == (0, 0) || u <= 0.0 {
+                    continue;
+                }
+                let v = Vec2::new(gx as f32, gy as f32);
+                let score = u / v.length();
+                if score > best.0 {
+                    best = (score, v);
+                }
+            }
+        }
+        goal = best.1;
+    }
+    if goal == Vec2::ZERO {
+        return 0;
+    }
+    (0..8)
+        .filter(|&k| mask[1 + k])
+        .max_by(|&a, &b| {
+            let s = |k: usize| Vec2::new(DIRS[k].0, DIRS[k].1).normalize().dot(goal.normalize());
+            s(a).total_cmp(&s(b))
+        })
+        .map_or(0, |k| k + 1)
+}

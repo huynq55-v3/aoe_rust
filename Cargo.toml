@@ -5,6 +5,8 @@ members = [
     "crates/aoe-core",
     "crates/aoe-client",
     "crates/aoe-bench",
+    "crates/aoe-env",
+    "crates/aoe-rl",
 ]
 
 [workspace.package]

@@ -638,7 +638,7 @@ impl World {
     /// `RGE_Action_Object::work2` / `move_to` with a unit AI: a player's command sets the
     /// order, action and target from the task it started (`setTaskedByPlayer` empties the
     /// notify queue). `Stop` is `RGE_Combat_Object::stop` → `stopObject(1)`.
-    pub(super) fn ai_tasked_by_player(&mut self, cmd: &Command) {
+    pub(super) fn ai_tasked_by_player(&mut self, player: PlayerId, cmd: &Command) {
         let (units, stop): (&[EntityId], bool) = match cmd {
             Command::Move { units, .. }
             | Command::AttackMove { units, .. }
@@ -655,7 +655,12 @@ impl World {
         };
         for &uid in units {
             let Some(idx) = self.entity_index(uid) else { continue };
-            if !self.entities[idx].kind.is_mobile() || self.entities[idx].is_dying() {
+            // A player's command only tasks that player's own units (an id list naming
+            // someone else's units used to stop or re-task them).
+            if self.entities[idx].owner != player
+                || !self.entities[idx].kind.is_mobile()
+                || self.entities[idx].is_dying()
+            {
                 continue;
             }
             if stop {

@@ -37,6 +37,12 @@ pub enum Command {
     /// `TRIBE_Command_Attack_Ground` → `RGE_Combat_Object::attack(x, y, 0, 1)`: keep
     /// firing at a spot (the UI offers it to missile units with a blast radius).
     AttackGround { units: Vec<EntityId>, target: Vec2 },
+    /// Tribute (`TRIBE_Command::do_command_give_attribute`, `tcommand.cpp:453`): `to` gets
+    /// `amount` of `resource`; the sender pays `amount × (1 + fee)`, fee = player attribute
+    /// 46 (0.25 in the DAT, 0 for Palmyra and after Coinage). With less than that in stock
+    /// the sender pays everything it has and `to` gets `stock × (1 − fee)`. Any other
+    /// player may receive it, allied or not.
+    Tribute { to: PlayerId, resource: ResourceType, amount: f32 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

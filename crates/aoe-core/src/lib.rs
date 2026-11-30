@@ -25,7 +25,7 @@ pub use types::{
     UnitStatsTable, VillagerAction, VillagerRole, VillagerTaskGraphics,
 };
 pub use world::{
-    Entity, EntityState, GatherPhase, MovePhase, PlayerState, Projectile, TrainJob, TrainJobKind,
+    Check, Entity, EntityState, GatherPhase, MovePhase, PlayerState, PlayerStats, Projectile, TrainJob, TrainJobKind,
     World,
 };
 

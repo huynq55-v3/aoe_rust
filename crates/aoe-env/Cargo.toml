@@ -1,0 +1,13 @@
+[package]
+name = "aoe-env"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aoe-assets = { path = "../aoe-assets" }
+aoe-core = { path = "../aoe-core" }
+glam.workspace = true
+rayon = "1.12"
+
+[dev-dependencies]
+rayon = "1.12"

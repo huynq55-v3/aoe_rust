@@ -15,6 +15,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 const MAP: usize = 96;
+/// Ticks per game minute (60 s at `TICK_RATE`).
+const TPM: usize = 60 * aoe_core::TICK_RATE as usize;
 
 struct Args {
     dat: Option<DatFile>,
@@ -239,7 +241,7 @@ fn bench_combat(args: &Args) {
             median(eng),
             tps,
             format!("{}/{}", res.survivors.0, res.survivors.1),
-            tps / 20.0
+            tps / aoe_core::TICK_RATE as f64
         );
         print_prof(&format!("combat {total}"), max_ticks * reps as u64);
     }
@@ -260,7 +262,7 @@ fn bench_economy(args: &Args) -> World {
     for m in 1..=minutes {
         let mut step_s = 0.0;
         let mut ai_s = 0.0;
-        for _ in 0..1200 {
+        for _ in 0..TPM {
             let t = Instant::now();
             let mut c = a1.decide(&w);
             c.extend(a2.decide(&w));
@@ -276,15 +278,15 @@ fn bench_economy(args: &Args) -> World {
             w.entities.len(),
             format!("{}/{}", w.player(PlayerId::PLAYER1).pop, w.player(PlayerId::PLAYER1).pop_cap),
             format!("{}/{}", w.player(PlayerId::PLAYER2).pop, w.player(PlayerId::PLAYER2).pop_cap),
-            1200.0 / step_s,
-            ai_s / 1200.0 * 1e6,
+            TPM as f64 / step_s,
+            ai_s / TPM as f64 * 1e6,
             format!("{:?}/{:?}", w.player(PlayerId::PLAYER1).age, w.player(PlayerId::PLAYER2).age),
         );
     }
     println!(
         "   overall: {:.0} ticks/s (step only) = {:.0}x realtime; winner={:?}",
-        (minutes * 1200) as f64 / total_step,
-        (minutes * 1200) as f64 / total_step / 20.0,
+        (minutes * TPM) as f64 / total_step,
+        (minutes * TPM) as f64 / total_step / aoe_core::TICK_RATE as f64,
         w.winner
     );
     let r1 = w.player(PlayerId::PLAYER1).resources;
@@ -292,7 +294,7 @@ fn bench_economy(args: &Args) -> World {
         "   P1 bank at end: food {:.0} wood {:.0} gold {:.0} stone {:.0}",
         r1.food, r1.wood, r1.gold, r1.stone
     );
-    print_prof("economy", (minutes * 1200) as u64);
+    print_prof("economy", (minutes * TPM) as u64);
     w
 }
 
