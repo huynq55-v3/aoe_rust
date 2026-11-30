@@ -24,6 +24,72 @@ use aoe_core::{Command, EntityId, EntityState, PlayerId, ResourceType, UnitKind,
 use aoe_env::scenario::open_tile_near;
 use glam::Vec2;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
+
+/// Time spent, summed over threads: in `plan_ways` (pushing / shooting picks), in whole env
+/// steps; how many picks of each and tries (ways run on a clone), and the seconds of game the
+/// tries simulated. Read with `plan_stats`.
+static PLAN_NS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static PLAN_CALLS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static TRIES: AtomicU64 = AtomicU64::new(0);
+static TRY_SECS: AtomicU64 = AtomicU64::new(0);
+static STEP_NS: AtomicU64 = AtomicU64::new(0);
+static STEPS: AtomicU64 = AtomicU64::new(0);
+
+/// Picks recorded for learning the planner (`record_plans`): per pick `FEATURES` inputs
+/// (`plan_features`) then `WAYS` scores, each way's score less the walk home now (NaN: a
+/// way the villager could not get round for).
+static RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RECORD: std::sync::Mutex<Vec<f32>> = std::sync::Mutex::new(Vec::new());
+/// Ways per pick, pushing (`PLAN_RADII` × `PLAN_ANGLES`); a shooting pick fills the first
+/// `PLAN_ANGLES`.
+pub const WAYS: usize = 24;
+/// The square of tiles round the gazelle the planner's inputs show.
+pub const PLAN_GRID: i32 = 15;
+pub const FEATURES: usize = 14 + 4 * (PLAN_GRID * PLAN_GRID) as usize;
+
+/// The learnt planner (`plan_net`), when set: a pick tries on clones only the `top_k` ways
+/// it ranks best (those it thinks the villager can get round for first, then by guessed
+/// score) instead of all. Set from the env vars PLAN_NET (a file from train_plan) and
+/// PLAN_TOPK (default 5) by `HuntGroup::new`.
+static PLAN_NET: std::sync::OnceLock<Option<(crate::plan_net::PlanMlp, usize)>> = std::sync::OnceLock::new();
+/// The learnt planner's hidden width (train_plan's default).
+pub const PLAN_HIDDEN: usize = 256;
+
+fn plan_net() -> Option<&'static (crate::plan_net::PlanMlp, usize)> {
+    PLAN_NET
+        .get_or_init(|| {
+            let path = std::env::var("PLAN_NET").ok()?;
+            let k = std::env::var("PLAN_TOPK").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+            Some((crate::plan_net::PlanMlp::load(&path, FEATURES, PLAN_HIDDEN, WAYS), k))
+        })
+        .as_ref()
+}
+
+/// Starts (or stops) recording planner picks.
+pub fn record_plans(on: bool) {
+    RECORDING.store(on, Relaxed);
+}
+
+/// The picks recorded so far, taken out (rows of `FEATURES + WAYS`).
+pub fn take_plans() -> Vec<f32> {
+    std::mem::take(&mut *RECORD.lock().unwrap())
+}
+
+/// (push ns, push picks, shoot ns, shoot picks, tries, try game-seconds, step ns, steps).
+pub fn plan_stats() -> [u64; 8] {
+    [
+        PLAN_NS[0].load(Relaxed),
+        PLAN_CALLS[0].load(Relaxed),
+        PLAN_NS[1].load(Relaxed),
+        PLAN_CALLS[1].load(Relaxed),
+        TRIES.load(Relaxed),
+        TRY_SECS.load(Relaxed),
+        STEP_NS.load(Relaxed),
+        STEPS.load(Relaxed),
+    ]
+}
 
 const P1: PlayerId = PlayerId(1);
 const FRAME_SKIP: u32 = 30;
@@ -32,18 +98,21 @@ pub const SLOTS: usize = 4;
 const GRID: i32 = 5;
 const N_OTHER: usize = 4;
 const TIME_COST: f32 = 0.02;
+/// How long a way of pushing runs once round, in tries and when carried out: two bolts of
+/// the gazelle (1.6 s rest, about 3 tiles run each) after stepping in (or a hit and the run
+/// after it). Measured against running a way until it stops working, or for one bolt: both
+/// got less food (bench_plan, 300 episodes: 16.4 and 16.7 against 17.1 food per
+/// villager-minute).
+const PLAN_AFTER: u32 = 8;
 /// Push planning (`plan_ways`): the ways tried, how long each try runs, and the scoring.
 /// Within `PLAN_NEAR` tiles a villager gets round a gazelle within the try (walking about
 /// 0.8 tiles a second); farther it first sneaks round behind it.
-/// Two bolts of the gazelle (1.6 s rest, about 3 tiles run each) after stepping in (or a
-/// hit and the run after it).
-const PLAN_AFTER: u32 = 8;
 /// Well inside the 1.84 tiles (measured) at which a gazelle bolts.
 /// The gazelle is home, to be shot, when it is this near the edge of a drop site
 /// (`home_dist`: walk to the nearest edge).
 const HOME_AT: f32 = 1.0;
 const PLAN_RADII: [f32; 2] = [1.0, 1.4];
-const PLAN_ANGLES: u32 = 12;
+pub const PLAN_ANGLES: u32 = 12;
 const PLAN_NEAR: f32 = 6.0;
 const STAGE: f32 = 3.0;
 const SCARE_COST: f32 = 1.0;
@@ -67,6 +136,11 @@ pub struct GroupOutcome {
     /// Hunters that left their gazelle: cornered too far from home, or it ran too far
     /// while being shot (the job ends; another one is found for the villager).
     pub dropped: usize,
+    /// Which env of the `HuntGroup` played it, and its how-manyth episode (from 0): the
+    /// same (env, seq) is the same setting whatever the villagers do (resets draw from the
+    /// env's own rng only).
+    pub env: u32,
+    pub seq: u32,
 }
 
 impl GroupOutcome {
@@ -86,15 +160,24 @@ struct Slot {
     plan: Option<Plan>,
     plan_to: Option<Vec2>,
     /// Ways of pushing in a row (or waits with none worth taking) after which the gazelle
-    /// was really no nearer home than when it was picked; two make it cornered.
+    /// was really no nearer home than when it was picked (than before a step back taken on
+    /// purpose, for the way after it); two make it cornered.
     no_gain: u32,
-    /// How far the gazelle was from home (`home_dist`) when the last way was picked.
+    /// How far the gazelle was from home (`home_dist`) when the last way was picked (None: the
+    /// last pick, a wait for a mate or a way dropped, does not count).
     picked_at: Option<f32>,
+    /// The way being carried out is a step back taken on purpose (`plan_ways` two ways
+    /// ahead), from this far from home; the way after it must end nearer than that.
+    step_back: bool,
+    back_from: Option<f32>,
     /// No way of pushing beats where the gazelle is now: stand still until it stops
     /// running, then pick again.
     hold: bool,
     /// Where the gazelle was a second ago (to tell it has stopped running).
     gz_last: Vec2,
+    /// Where the gazelle was each second in the try of the way being carried out (from the
+    /// pick on).
+    plan_traj: Vec<Vec2>,
     /// The way of shooting being carried out (gazelle home), until the villager shoots.
     shoot: Option<Plan>,
     vil: Option<EntityId>,
@@ -332,21 +415,28 @@ impl One {
     /// (`PLAN_ANGLES` directions; for pushing also how near to stand, `PLAN_RADII`): walk
     /// round out of every gazelle's sight to `STAGE` tiles out on that side, then step in to
     /// push, or shoot from there (`push_move`). Each way runs on a clone of the world until
-    /// `PLAN_AFTER` seconds after it got round (or, pushing, until the gazelle is home; or,
-    /// shooting, until it is dead); a way the villager cannot get round for (it stops
+    /// `PLAN_AFTER` seconds after it got round (or, pushing, until the gazelle is home; a
+    /// spear, until the gazelle it hit stops running; shooting, until it is dead); a way the villager cannot get round for (it stops
     /// moving for 2 s first) is left out. A way scores the gazelle's walk home at the end
     /// (0 if home), plus `SCARE_COST` per tile another hunter's gazelle ends farther from
     /// home than now, plus `LOST_COST` if the gazelle went out of sight. Returns the best way
     /// and its score (None: none), the gazelle's walk home now (`home_dist`), and whether any way
     /// keeping it in sight ends it nearer home than now; None when
     /// it has no walk home.
-    fn plan_ways(&self, s: usize, shoot: bool) -> Option<(Option<(Plan, f32)>, f32, bool)> {
+    fn plan_ways(&self, s: usize, shoot: bool) -> Option<(Option<(Plan, f32, Vec<Vec2>, f32)>, f32, bool, bool)> {
+        let t0 = Instant::now();
+        let r = self.plan_ways_inner(s, shoot);
+        PLAN_NS[shoot as usize].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        PLAN_CALLS[shoot as usize].fetch_add(1, Relaxed);
+        r
+    }
+
+    fn plan_ways_inner(&self, s: usize, shoot: bool) -> Option<(Option<(Plan, f32, Vec<Vec2>, f32)>, f32, bool, bool)> {
         let vid = self.slots[s].vil?;
         let ti = self.target_idx(s)?;
         let gid = self.world.entities[ti].id;
         let t = self.world.entities[ti].pos;
         let target = self.slots[s].target?;
-        let v0 = self.world.entity(vid)?.pos;
         let len_of = |w: &World, p: Vec2| if is_home(w, p) { Some(0.0) } else { home_dist(w, p) };
         let now = len_of(&self.world, t)?;
         // Only the gazelles other hunters are after: the rest of the herd running is no loss.
@@ -362,37 +452,71 @@ impl One {
         let mates = |w: &World| -> Vec<f32> { others.iter().map(|&o| w.entity(o).filter(|e| !e.is_carcass).and_then(|e| len_of(w, e.pos)).unwrap_or(0.0)).collect() };
         let mates_now = mates(&self.world);
         let radii: &[f32] = if shoot { &[STAGE] } else { &PLAN_RADII };
-        let mut best: Option<(Plan, f32)> = None;
-        let mut nearer = false;
-        for &r in radii {
-            for k in 0..PLAN_ANGLES {
+        let mut ways: Vec<(f32, u32)> = radii.iter().flat_map(|&r| (0..PLAN_ANGLES).map(move |k| (r, k))).collect();
+        let n_ways = ways.len();
+        let all_ways = ways.clone();
+        // A gazelle not yet hit can also be pushed by one spear from each side (`Plan::spear`;
+        // radius 0 marks these ways). Always all tried: the learnt planner does not rank them.
+        let unhit = |w: &World| w.entity(gid).is_some_and(|g| !g.is_carcass && g.hp >= g.max_hp);
+        let spears: Vec<(f32, u32)> = if !shoot && unhit(&self.world) { (0..PLAN_ANGLES).map(|k| (0.0, k)).collect() } else { Vec::new() };
+        // The learnt planner picks which ways are worth trying (not while recording: the
+        // data needs every way).
+        let mut slot_of: Vec<usize> = (0..n_ways).collect();
+        if let Some((net, k)) = plan_net().filter(|_| !RECORDING.load(Relaxed)) {
+            let (g, l) = net.forward(&self.plan_features(s, shoot, now));
+            slot_of.sort_by(|&a, &b| (l[a] <= 0.0).cmp(&(l[b] <= 0.0)).then(g[a].total_cmp(&g[b])));
+            slot_of.truncate(*k);
+            ways = slot_of.iter().map(|&w| all_ways[w]).collect();
+        }
+        // A way run on a clone of `base` (`left` seconds of the episode left): its plan, score,
+        // walk home, lost cost, the gazelle each second, and the world at the end.
+        let run = |base: &World, left: u32, &(r, k): &(f32, u32)| -> Option<Try> {
+                let v0 = base.entity(vid)?.pos;
+                let t = base.entity(gid)?.pos;
                 let dir = Vec2::from_angle(k as f32 * std::f32::consts::TAU / PLAN_ANGLES as f32);
-                let mut plan = Plan { dir, r, staged: false, after: 0, age: 0, deadline: 0, still: 0, last: v0 };
-                let mut w = self.world.clone();
+                let spear = r == 0.0;
+                let mut plan = Plan { dir, r, staged: false, after: 0, age: 0, deadline: 0, still: 0, last: v0, spear, hit: false };
+                let hp0 = base.entity(gid)?.hp;
+                let mut w = base.clone();
                 let mut sec = 0;
                 let mut last = v0;
                 let mut still = 0;
+                let mut traj = vec![t];
                 // Bounded only by the episode's end.
-                while sec < MAX_DECISIONS.saturating_sub(self.t) {
+                while sec < left {
                     let was = plan.staged;
                     let Some(q) = push_move(&w, vid, gid, &mut plan) else { break };
                     if plan.staged && !was {
                         plan.deadline = sec + 2;
                     }
-                    let cmd = if plan.staged && shoot {
-                        if was { vec![] } else { vec![(P1, Command::Gather { units: vec![vid], target })] }
+                    let cmd = if plan.staged && (shoot || spear) {
+                        if was || plan.hit { vec![] } else { vec![(P1, Command::Gather { units: vec![vid], target })] }
                     } else {
                         vec![(P1, Command::Move { units: vec![vid], target: q })]
                     };
+                    let mut stop = false;
                     for f in 0..30 {
-                        w.step(if f == 0 { &cmd } else { &[] });
+                        let halt = [(P1, Command::Stop { units: vec![vid] })];
+                        w.step(if f == 0 { &cmd } else if stop { &halt } else { &[] });
+                        stop = false;
+                        // One spear only: stop the thrower the frame after it hits (as
+                        // `HuntGroup::step` does when carrying it out).
+                        if spear && !plan.hit && w.entity(gid).is_some_and(|g| g.hp < hp0) {
+                            plan.hit = true;
+                            stop = true;
+                        }
                     }
                     sec += 1;
                     let g = w.entity(gid);
+                    traj.push(g.map_or(*traj.last().unwrap(), |g| g.pos));
                     if shoot && g.is_none_or(|g| g.is_carcass || g.is_dying()) {
                         break;
                     }
                     if !shoot && g.is_some_and(|g| is_home(&w, g.pos)) {
+                        break;
+                    }
+                    // A spear's way ends when the gazelle it hit stops running.
+                    if plan.hit && traj.len() >= 2 && traj[traj.len() - 1].distance(traj[traj.len() - 2]) < 0.1 {
                         break;
                     }
                     if plan.staged {
@@ -409,27 +533,142 @@ impl One {
                         }
                     }
                 }
-                if !plan.staged {
-                    continue;
+                TRIES.fetch_add(1, Relaxed);
+                TRY_SECS.fetch_add(sec as u64, Relaxed);
+                if !plan.staged || (spear && !plan.hit) {
+                    return None;
                 }
-                let Some(i) = w.entity_index(gid) else { continue };
-                let Some(len) = len_of(&w, w.entities[i].pos) else { continue };
+                let i = w.entity_index(gid)?;
+                let len = len_of(&w, w.entities[i].pos)?;
                 let lost = if w.entities[i].is_carcass || w.shown_to(P1, i) { 0.0 } else { LOST_COST };
                 let scare: f32 = mates(&w).iter().zip(&mates_now).map(|(a, b)| (a - b).max(0.0)).sum();
-                let score = len + lost + SCARE_COST * scare;
-                nearer |= lost == 0.0 && len < now;
                 if std::env::var("PLAN_DEBUG2").is_ok() {
                     eprintln!("   way {dir:?} r {r} shoot {shoot} secs {sec} len {len:.2} scare {scare:.2} lost {lost}");
                 }
-                if best.as_ref().is_none_or(|b| score < b.1) {
-                    best = Some((Plan { staged: false, after: 0, ..plan }, score));
+                let end = len + lost + SCARE_COST * scare;
+                Some(Try { plan, score: end, end, len, lost, traj, secs: sec, world: w })
+        };
+        let left = MAX_DECISIONS.saturating_sub(self.t);
+        // Each way on its own clone, in parallel; the results are taken in order, so the pick
+        // is as when run one after another.
+        let mut tried: Vec<Option<Try>> = ways.par_iter().map(|wy| run(&self.world, left, wy)).collect();
+        let spear_tried: Vec<Option<Try>> = spears.par_iter().map(|wy| run(&self.world, left, wy)).collect();
+        let gets_nearer = |x: &Try| x.lost == 0.0 && x.len < now;
+        // Only the learnt planner's best were tried and none gets the gazelle nearer home:
+        // try the rest too before that counts (it may make the gazelle cornered; a shooting
+        // pick makes nothing cornered).
+        if !shoot && slot_of.len() < n_ways && !tried.iter().flatten().any(gets_nearer) {
+            let rest: Vec<(f32, u32)> = (0..n_ways).filter(|w| !slot_of.contains(w)).map(|w| all_ways[w]).collect();
+            tried.extend(rest.par_iter().map(|wy| run(&self.world, left, wy)).collect::<Vec<_>>());
+        }
+        if RECORDING.load(Relaxed) {
+            let mut row = self.plan_features(s, shoot, now);
+            debug_assert_eq!(tried.len(), n_ways);
+            row.extend((0..WAYS).map(|w| tried.get(w).and_then(|x| x.as_ref()).map_or(f32::NAN, |x| x.score - now)));
+            RECORD.lock().unwrap().extend(row);
+        }
+        tried.extend(spear_tried);
+        let mut best: Option<(Plan, f32, Vec<Vec2>, f32)> = None;
+        let mut nearer = false;
+        let mut back = false;
+        for x in tried.iter().flatten() {
+            nearer |= gets_nearer(x);
+            if best.as_ref().is_none_or(|b| x.score < b.1) {
+                best = Some((Plan { staged: false, after: 0, hit: false, ..x.plan }, x.score, x.traj.clone(), x.end));
+            }
+        }
+        // No way gets it nearer: look two ways ahead. From where each way leaves the gazelle
+        // (in sight), try the ways again (the learnt planner's best, when set); take the first
+        // way of the pair that ends it nearest home, if that is nearer than now (a step back
+        // for two forward). Its score is the pair's.
+        if !shoot && !nearer {
+            let firsts: Vec<&Try> = tried.iter().flatten().filter(|x| x.lost == 0.0).collect();
+            let seconds = |x: &Try| -> Vec<(f32, u32)> {
+                match plan_net() {
+                    Some((net, k)) => {
+                        let (g, l) = net.forward(&self.plan_features_in(&x.world, s, false, x.len));
+                        let mut o: Vec<usize> = (0..n_ways).collect();
+                        o.sort_by(|&a, &b| (l[a] <= 0.0).cmp(&(l[b] <= 0.0)).then(g[a].total_cmp(&g[b])));
+                        o.truncate(*k);
+                        o.iter().map(|&w| all_ways[w]).collect()
+                    }
+                    None => all_ways.clone(),
                 }
+            };
+            let pairs: Vec<(usize, (f32, u32))> = firsts.iter().enumerate().flat_map(|(i, x)| seconds(x).into_iter().map(move |wy| (i, wy))).collect();
+            let ends: Vec<Option<(usize, f32, f32, f32)>> = pairs
+                .par_iter()
+                .map(|&(i, wy)| {
+                    let x = firsts[i];
+                    run(&x.world, left.saturating_sub(x.secs), &wy).filter(|y| y.lost == 0.0).map(|y| (i, y.len, y.score, y.end))
+                })
+                .collect();
+            if let Some(&(i, len2, score2, end2)) = ends.iter().flatten().filter(|e| e.1 < now).min_by(|a, b| a.2.total_cmp(&b.2)) {
+                let x = firsts[i];
+                debug_log(|| format!("t{} slot{s} two ways ahead: {:?} r {} first to {:.2}, then {len2:.2} (now {now:.2})", self.t, x.plan.dir, x.plan.r, x.len));
+                nearer = true;
+                back = true;
+                best = Some((Plan { staged: false, after: 0, hit: false, ..x.plan }, score2, x.traj.clone(), end2));
             }
         }
         if std::env::var("PLAN_DEBUG").is_ok() {
-            eprintln!("t{} slot{s} shoot {shoot} t {t:?} now {now:.2} best {:?}", self.t, best.map(|b| (b.0.dir, b.0.r, b.1)));
+            eprintln!("t{} slot{s} shoot {shoot} t {t:?} now {now:.2} best {:?}", self.t, best.as_ref().map(|b| (b.0.dir, b.0.r, b.1)));
         }
-        Some((best, now, nearer))
+        Some((best, now, nearer, back))
+    }
+
+    /// What the planner sees at a pick for slot `s` (`FEATURES` numbers, tiles / 10 for
+    /// positions, all relative to the gazelle): shooting or pushing; its walk home now; where
+    /// its villager is; points 1, 2, 4, 8 tiles along its walk home (`drop_route`); the
+    /// gazelle's place within its tile; then four `PLAN_GRID`×`PLAN_GRID` maps centred on its tile:
+    /// tiles one can walk on, gazelles alive, other villagers, and the gazelles other
+    /// hunters are after.
+    fn plan_features(&self, s: usize, shoot: bool, now: f32) -> Vec<f32> {
+        self.plan_features_in(&self.world, s, shoot, now)
+    }
+
+    /// `plan_features` as seen in world `w` (a clone during a try).
+    fn plan_features_in(&self, w: &World, s: usize, shoot: bool, now: f32) -> Vec<f32> {
+        let ti = self.slots[s].target.and_then(|id| w.entity_index(id)).unwrap();
+        let t = w.entities[ti].pos;
+        let v = self.slots[s].vil.and_then(|id| w.entity(id)).map_or(t, |e| e.pos);
+        let mut f = vec![shoot as u8 as f32, now / 10.0, (v.x - t.x) / 10.0, (v.y - t.y) / 10.0];
+        let path: Vec<Vec2> = drop_route(w, t).map(|(_, p, _)| std::iter::once(t).chain(p).collect()).unwrap_or_else(|| vec![t]);
+        for d in [1.0, 2.0, 4.0, 8.0] {
+            let q = point_at(&path, d);
+            f.extend([(q.x - t.x) / 10.0, (q.y - t.y) / 10.0]);
+        }
+        f.extend([t.x - t.x.floor() - 0.5, t.y - t.y.floor() - 0.5]);
+        let (cx, cy) = (t.x.floor() as i32, t.y.floor() as i32);
+        let h = PLAN_GRID / 2;
+        let cell = |p: Vec2| {
+            let (x, y) = (p.x.floor() as i32 - cx + h, p.y.floor() as i32 - cy + h);
+            (x >= 0 && y >= 0 && x < PLAN_GRID && y < PLAN_GRID).then_some((y * PLAN_GRID + x) as usize)
+        };
+        let n = (PLAN_GRID * PLAN_GRID) as usize;
+        let mut maps = vec![0.0f32; 4 * n];
+        for y in 0..PLAN_GRID {
+            for x in 0..PLAN_GRID {
+                maps[(y * PLAN_GRID + x) as usize] = w.map.is_walkable(cx - h + x, cy - h + y) as u8 as f32;
+            }
+        }
+        let mates: Vec<EntityId> = (0..SLOTS).filter(|&o| o != s && self.slots[o].active).filter_map(|o| self.slots[o].target).collect();
+        let me = self.slots[s].vil;
+        for e in &w.entities {
+            let Some(c) = cell(e.pos) else { continue };
+            if e.kind == UnitKind::Gazelle && !e.is_carcass && !e.is_dying() && e.hp > 0.0 && e.id != w.entities[ti].id {
+                maps[n + c] += 1.0;
+                if mates.contains(&e.id) {
+                    maps[3 * n + c] += 1.0;
+                }
+            }
+            if e.owner == P1 && e.kind == UnitKind::Villager && Some(e.id) != me {
+                maps[2 * n + c] += 1.0;
+            }
+        }
+        f.extend(maps);
+        debug_assert_eq!(f.len(), FEATURES);
+        f
     }
 
     /// Slot `s`'s gazelle is alive and in sight, farther than `HOME_AT` from home.
@@ -457,7 +696,7 @@ impl One {
     /// The gazelle is home: pick the way to shoot it (`plan_ways`) and take its first step;
     /// with no way found, shoot from where the villager is.
     fn start_shooting(&mut self, s: usize) -> Option<Command> {
-        self.slots[s].shoot = self.plan_ways(s, true).and_then(|(best, _, _)| best).map(|b| b.0);
+        self.slots[s].shoot = self.plan_ways(s, true).and_then(|(best, _, _, _)| best).map(|b| b.0);
         if self.slots[s].shoot.is_none() {
             return Some(Command::Gather { units: vec![self.slots[s].vil?], target: self.slots[s].target? });
         }
@@ -487,6 +726,32 @@ impl One {
         }
         self.slots[s].shoot = Some(plan);
         Some(Command::Move { units: vec![vid], target: q })
+    }
+
+    /// No way of pushing gets slot `s`'s gazelle home (`why`). Before leaving it, try
+    /// shooting it from each side (`plan_ways`): if one ends with the gazelle (or its carcass)
+    /// home, shoot from there (the first step's order); else the hunter is cornered.
+    fn cornered(&mut self, s: usize, why: &str) -> Option<Command> {
+        let sl = &mut self.slots[s];
+        sl.push.on = false;
+        sl.plan = None;
+        sl.hold = false;
+        sl.no_gain = 0;
+        sl.step_back = false;
+        sl.back_from = None;
+        sl.picked_at = None;
+        if let Some((Some((plan, _, _, end)), _, _, _)) = self.plan_ways(s, true)
+            && end <= 0.0
+        {
+            debug_log(|| format!("t{} slot{s} push ends: cornered ({why}), but shot from a side it ends home", self.t));
+            self.slots[s].shoot = Some(plan);
+            return self.continue_shooting(s);
+        }
+        let sl = &mut self.slots[s];
+        sl.push.gave_up = true;
+        sl.cornered = true;
+        debug_log(|| format!("t{} slot{s} push ends: cornered ({why})", self.t));
+        None
     }
 
     /// Slot `s`'s villager is looking for other food (the engine's `enter_gather_search`,
@@ -654,6 +919,14 @@ impl One {
                 // behind it to get to) nearer it, for the planner to take over.
                 if sl.hold && sl.push.on {
                     return Some(Command::Move { units: vec![id], target: e.pos });
+                }
+                // A spear's way, round: throw (`HuntGroup::step` stops it the frame it hits);
+                // hit: stand.
+                if let Some(p) = sl.plan.filter(|p| p.spear && p.staged && sl.push.on) {
+                    if p.hit {
+                        return Some(Command::Move { units: vec![id], target: e.pos });
+                    }
+                    return (!self.shooting(s)).then_some(Command::Gather { units: vec![id], target: sl.target? });
                 }
                 let spot = match sl.plan_to {
                     Some(p) if sl.push.on && sl.plan.is_some() => p,
@@ -830,6 +1103,8 @@ impl One {
             if !on {
                 self.slots[s].plan = None;
                 self.slots[s].no_gain = 0;
+                self.slots[s].step_back = false;
+                self.slots[s].back_from = None;
                 self.slots[s].picked_at = None;
                 self.slots[s].hold = false;
             }
@@ -842,7 +1117,10 @@ impl One {
                     self.slots[s].push.on = false;
                     self.slots[s].plan = None;
                     self.slots[s].no_gain = 0;
-                self.slots[s].picked_at = None;
+                self.slots[s].step_back = false;
+                self.slots[s].back_from = None;
+                    self.slots[s].picked_at = None;
+                    self.slots[s].hold = false;
                     debug_log(|| format!("t{} slot{s} push ends: home, shooting", self.t));
                     if let Some(c) = self.start_shooting(s) {
                         cmds.push((P1, c));
@@ -853,59 +1131,105 @@ impl One {
                 // one out, picking a new one when it is done. Farther: sneak round behind.
                 // (A way once picked is carried out even if getting round takes it farther.)
                 if self.slots[s].plan.is_none() && v.distance(t) > PLAN_NEAR {
+                    self.slots[s].hold = false;
                 } else if self.slots[s].plan.is_none() && !(self.slots[s].hold && t != self.slots[s].gz_last) {
                     // The last way is carried out (or the wait is over: the gazelle stopped
                     // running). Did it really get the gazelle nearer home?
+                    // A step back taken on purpose (two ways ahead, `plan_ways`) is not judged by
+                    // itself: the way after it must get the gazelle nearer than before it.
                     let now = home_dist(&self.world, t);
                     let sl = &mut self.slots[s];
-                    if let (Some(was), Some(now)) = (sl.picked_at, now) {
-                        sl.no_gain = if now < was { 0 } else { sl.no_gain + 1 };
+                    match (now, sl.picked_at) {
+                        (Some(now), Some(was)) => {
+                            if sl.step_back {
+                                sl.step_back = false;
+                            } else {
+                                let base = sl.back_from.take().unwrap_or(was);
+                                sl.no_gain = if now < base { 0 } else { sl.no_gain + 1 };
+                            }
+                        }
+                        _ => {
+                            sl.step_back = false;
+                            sl.back_from = None;
+                        }
                     }
                     sl.hold = false;
                     if sl.no_gain >= 2 {
-                        sl.push.on = false;
-                        sl.push.gave_up = true;
-                        sl.cornered = true;
-                        debug_log(|| format!("t{} slot{s} push ends: cornered (twice no nearer home after a way or a wait)", self.t));
+                        if let Some(c) = self.cornered(s, "twice no nearer home after a way or a wait") {
+                            cmds.push((P1, c));
+                        }
                         continue;
                     }
-                    if let Some((best, now, nearer)) = self.plan_ways(s, false) {
+                    if let Some((best, now, nearer, back)) = self.plan_ways(s, false) {
                         let sl = &mut self.slots[s];
                         // The gazelle stands and no way of pushing tried gets it any nearer
                         // home: cornered now.
                         if !nearer && t == sl.gz_last {
-                            sl.push.on = false;
-                            sl.push.gave_up = true;
-                            sl.cornered = true;
-                            debug_log(|| format!("t{} slot{s} push ends: cornered (the gazelle stands and no way of pushing gets it nearer home)", self.t));
+                            if let Some(c) = self.cornered(s, "the gazelle stands and no way of pushing gets it nearer home") {
+                                cmds.push((P1, c));
+                            }
                             continue;
                         }
                         sl.picked_at = Some(now);
                         // Carry out the best way unless it ends worse than now; then stand
                         // still and look again once the gazelle stops running.
-                        sl.plan = best.filter(|b| b.1 <= now).map(|b| b.0);
-                        sl.hold = sl.plan.is_none();
+                        let best = best.filter(|b| b.3 <= now);
+                        sl.hold = best.is_none();
+                        // A way gets it nearer home but would push a mate's gazelle away
+                        // (or lose it): waiting for the mate is no sign of a dead end, which
+                        // is judged by the walk home alone.
+                        if best.is_none() && nearer {
+                            sl.picked_at = None;
+                        }
+                        sl.plan = best.as_ref().map(|b| b.0);
+                        if back && sl.plan.is_some() {
+                            sl.step_back = true;
+                            sl.back_from = Some(now);
+                        }
+                        sl.plan_traj = best.map_or(Vec::new(), |b| b.2);
                     }
                 }
+                let gz_prev = self.slots[s].gz_last;
                 self.slots[s].gz_last = t;
                 let (vid, gid) = (self.slots[s].vil.unwrap(), self.world.entities[self.target_idx(s).unwrap()].id);
                 let mut plan = self.slots[s].plan;
                 self.slots[s].plan_to = plan.as_mut().and_then(|p| push_move(&self.world, vid, gid, p));
+                let mut done = false;
                 if let Some(p) = plan.as_mut() {
                     p.age += 1;
                     if p.staged {
                         p.after += 1;
+                        done = p.after > PLAN_AFTER;
                     } else {
                         p.still = if v.distance(p.last) < 0.1 { p.still + 1 } else { 0 };
                     }
                     p.last = v;
+                }
+                if done {
+                    plan = None;
+                }
+                // The gazelle ran while the villager was still getting round, where in the try
+                // it stood (a mate scared it, say): this is no longer the case that was tried.
+                // Pick again; the way does not count as one that got it no nearer.
+                if let Some(p) = plan
+                    && !p.staged
+                {
+                    let traj = &self.slots[s].plan_traj;
+                    let a = p.age as usize;
+                    let sim_ran = a < traj.len() && traj[a].distance(traj[a - 1]) >= 0.1;
+                    if t.distance(gz_prev) >= 0.1 && !sim_ran {
+                        debug_log(|| format!("t{} slot{s} way dropped: the gazelle ran while getting round, unlike in the try", self.t));
+                        plan = None;
+                        self.slots[s].picked_at = None;
+                    }
                 }
                 if let Some(p) = plan
                     && std::env::var("PLAN_DEBUG").is_ok()
                 {
                     eprintln!("t{} slot{s} plan age {} deadline {} still {} staged {} after {} to {:?} v {v:?}", self.t, p.age, p.deadline, p.still, p.staged, p.after, self.slots[s].plan_to);
                 }
-                self.slots[s].plan = plan.filter(|p| p.after <= PLAN_AFTER && self.slots[s].plan_to.is_some() && (p.staged || (p.age <= p.deadline && p.still < 2)));
+                // (A spear's way ends when the gazelle it hit stops running.)
+                self.slots[s].plan = plan.filter(|p| self.slots[s].plan_to.is_some() && (p.staged || (p.age <= p.deadline && p.still < 2)) && !(p.hit && t.distance(gz_prev) < 0.1));
 
             } else if was_on {
                 if self.slots[s].push.gave_up {
@@ -944,8 +1268,28 @@ impl One {
                 eprintln!("t{} slot{s} cmds {:?}", self.t, cmds.iter().filter(|c| format!("{:?}", c.1).contains(&format!("{id:?},")) || format!("{:?}", c.1).contains(&format!("{id:?}]"))).collect::<Vec<_>>());
             }
         }
+        // Villagers throwing a spear's way (`Plan::spear`), with their gazelle's hp: stopped the
+        // frame it hits, so only one spear flies.
+        let mut throwing: Vec<(usize, f32)> = (0..SLOTS)
+            .filter(|&s| self.slots[s].push.on && self.slots[s].plan.is_some_and(|p| p.spear && p.staged && !p.hit))
+            .filter_map(|s| self.target_idx(s).map(|i| (s, self.world.entities[i].hp)))
+            .collect();
+        let mut stop: Vec<EntityId> = Vec::new();
         for k in 0..FRAME_SKIP {
-            self.world.step(if k == 0 { &cmds } else { &[] });
+            let any = !stop.is_empty();
+            let halt = [(P1, Command::Stop { units: std::mem::take(&mut stop) })];
+            self.world.step(if k == 0 { &cmds } else if any { &halt } else { &[] });
+            throwing.retain(|&(s, hp)| {
+                let hit = self.target_idx(s).is_none_or(|i| self.world.entities[i].hp < hp);
+                if hit {
+                    if let Some(p) = self.slots[s].plan.as_mut() {
+                        p.hit = true;
+                    }
+                    stop.extend(self.slots[s].vil);
+                }
+                !hit
+            });
+
             if let Some((s, _, _)) = sd
                 && let Some(e) = self.slots[s].vil.and_then(|id| self.world.entity(id))
             {
@@ -1046,6 +1390,8 @@ pub struct HuntGroup {
     templates: Vec<World>,
     envs: Vec<One>,
     pub outcomes: Vec<GroupOutcome>,
+    /// Episodes finished by each env.
+    done_eps: Vec<u32>,
 }
 
 impl HuntGroup {
@@ -1053,7 +1399,14 @@ impl HuntGroup {
         let templates: Vec<World> = (0..n_maps as u64).into_par_iter().map(|s| template(seed * 1000 + s, dat)).collect();
         let proto = One { world: templates[0].clone(), slots: vec![Slot::default(); SLOTS], tc: Vec2::ZERO, t: 0, ret: 0.0, rng: Rng::new(0), oc: GroupOutcome::default(), stops: Vec::new() };
         let envs = (0..n).map(|i| One { rng: Rng::new(seed.wrapping_mul(104_729) + i as u64), ..proto.clone() }).collect();
-        HuntGroup { templates, envs, outcomes: Vec::new() }
+        HuntGroup { templates, envs, outcomes: Vec::new(), done_eps: vec![0; n] }
+    }
+
+    /// Keeps only env `i` (for replaying one episode of an eval: then reset it `seq` times).
+    pub fn keep_env(&mut self, i: usize) {
+        let e = self.envs.swap_remove(i);
+        self.envs = vec![e];
+        self.done_eps = vec![0];
     }
 
     pub fn world(&self, i: usize) -> &World {
@@ -1103,7 +1456,10 @@ impl VecEnv for HuntGroup {
             .par_iter_mut()
             .zip(act.par_chunks(SLOTS))
             .map(|(e, a)| {
+                let t0 = Instant::now();
                 let (r, ended, d) = e.step(a);
+                STEP_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                STEPS.fetch_add(1, Relaxed);
                 let fin = d.then(|| (Episode { ret: e.ret, len: e.t, success: e.oc.lost == 0 }, e.oc));
                 if d {
                     e.reset(t);
@@ -1117,8 +1473,11 @@ impl VecEnv for HuntGroup {
                 rew[i * SLOTS + s] = r[s];
                 done[i * SLOTS + s] = d || ended[s];
             }
-            if let Some((ep, oc)) = fin {
+            if let Some((ep, mut oc)) = fin {
                 eps.push(ep);
+                oc.env = i as u32;
+                oc.seq = self.done_eps[i];
+                self.done_eps[i] += 1;
                 self.outcomes.push(oc);
             }
         }
@@ -1314,6 +1673,22 @@ fn push_spot(w: &World, v: Vec2, t: Vec2, d: Vec2, mates: &[Vec2]) -> Option<Vec
         .or_else(|| push_target_avoiding(w, v, t, d, push_side(v, t, d), mates).map(|x| x.0))
 }
 
+/// One way run on a clone (`plan_ways`): the way, its score, the gazelle's walk home at the
+/// end, the cost of losing it from sight, where it was each second, the seconds it took,
+/// and the world at the end.
+struct Try {
+    plan: Plan,
+    score: f32,
+    /// What the score charges for where the way leaves things (in tiles): the gazelle's walk
+    /// home, and the lost and scare costs.
+    end: f32,
+    len: f32,
+    lost: f32,
+    traj: Vec<Vec2>,
+    secs: u32,
+    world: World,
+}
+
 /// A way of pushing a gazelle: from the side `dir` (unit vector from the gazelle), standing
 /// `r` tiles from it once in. `staged`: got round to `STAGE` tiles out on that side;
 /// `after`: seconds since. `age`: seconds since it was picked; `deadline`: by when it got
@@ -1330,7 +1705,14 @@ pub(crate) struct Plan {
     deadline: u32,
     still: u32,
     last: Vec2,
+    /// A way of pushing by one spear: once round (`STAGE` tiles out on its side), throw
+    /// one spear and stand (the gazelle, hit, runs straight away from the thrower, about 3
+    /// tiles; a second spear would kill it). Only for a gazelle not yet hit.
+    spear: bool,
+    /// The spear hit.
+    hit: bool,
 }
+
 
 /// Where villager `vid` walks this second to carry out `plan` on gazelle `gid` in `w`:
 /// until it is round, the next 2 tiles of the shortest walk to `STAGE` tiles out on the

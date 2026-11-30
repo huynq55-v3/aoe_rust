@@ -167,6 +167,30 @@ fn main() {
     let dat = path.exists().then(|| aoe_assets::DatFile::load_file(&path).unwrap());
     // `--per` episodes of each kind (default 2): every land map with the Storage Pit nearer the herd, the TC
     // nearer the herd, and no Storage Pit.
+    // `--bench env:seq,...`: those episodes of bench_plan's eval (32 envs, seed 5001, 32 maps).
+    if let Some(list) = args.iter().position(|a| a == "--bench").and_then(|i| args.get(i + 1)) {
+        let mut eps = Vec::new();
+        for item in list.split(',') {
+            let (i, seq) = item.split_once(':').unwrap();
+            let (i, seq): (usize, u32) = (i.parse().unwrap(), seq.parse().unwrap());
+            let mut env = HuntGroup::new(32, 5001, 32, dat.as_ref());
+            env.keep_env(i);
+            let (mut obs, mut mask) = (vec![0.0; SLOTS * OBS], vec![false; SLOTS * ACT]);
+            for _ in 0..seq {
+                env.reset(&mut obs, &mut mask);
+            }
+            match record(&mut env, None) {
+                Some(ep) => {
+                    eprintln!("== episode {} recorded above (env {i} seq {seq})", eps.len() + 1);
+                    eps.push(ep);
+                }
+                None => eprintln!("env {i} seq {seq}: fewer than 2 hunters, not recorded"),
+            }
+        }
+        std::fs::write(&out_path, format!("[{}]", eps.join(","))).unwrap();
+        println!("wrote {out_path} ({} episodes)", eps.len());
+        return;
+    }
     let mut json = String::from("[");
     let mut got = 0;
     let mut seed = 7001u64;

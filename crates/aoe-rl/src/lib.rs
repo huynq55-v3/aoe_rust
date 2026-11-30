@@ -7,6 +7,7 @@
 pub mod envs;
 pub mod gae;
 pub mod net;
+pub mod plan_net;
 pub mod ppo;
 pub mod rng;
 pub mod vecenv;
