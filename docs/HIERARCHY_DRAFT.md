@@ -121,7 +121,64 @@ enum Status { Running, Done(Report), Failed(Reason, Report), Event(Event) }
 - **Script làm thầy cho mọi tầng** (học bắt chước trước, PPO sau), như kế hoạch BC hiện tại ở §4.3.
 - **Bài học từ M1b vẫn đúng:** hành động phải lặp lại nhiều lần mới có lợi thì nên gói thành một kỹ năng con kéo dài. Với cây nhiều tầng, chuyện này có sẵn.
 
-## 7. Ánh xạ với những gì đã có
+## 7. Mạng cho cây kỹ năng (người dùng đồng ý 2026-11-30)
+
+**Ý chính:** một mạng cho mọi kỹ năng. Phần đọc trạng thái ván dùng chung; phần ra quyết định thay đổi theo kỹ năng đang chạy và tham số của nó. "Gọi kỹ năng con" chỉ là một loại hành động. Lệnh engine cũng là kỹ năng, chỉ khác là không có con.
+
+### 7.1 Cây khi chạy và lúc nào mạng được gọi
+
+- Một bộ điều phối giữ cây các kỹ năng đang chạy. Mỗi kỹ năng đang chạy có tham số, các đơn vị nó giữ, và danh sách con đang chạy.
+- Các con chạy song song. Ví dụ `LênĐời(2)` cho trinh sát, làm thức ăn và xây nhà cùng lúc, không phải xong cái này mới tới cái kia.
+- Mạng của một kỹ năng chỉ được gọi khi có chuyện cần quyết định:
+  - một con trả về (xong, không được, hoặc báo sự kiện);
+  - có đơn vị rảnh;
+  - tài nguyên vừa đủ cho một việc;
+  - hoặc định kỳ, ví dụ mỗi 5 s.
+- Mỗi lần được gọi, mạng ra một hành động, và được gọi tiếp cho tới khi chọn "chờ". Đây là vòng lặp chọn việc trong danh sách cần làm.
+
+### 7.2 Hành động: một động từ cộng tham số
+
+Các đầu ra nối tiếp nhau, mỗi đầu dựa trên lựa chọn của đầu trước:
+1. **Động từ:** gọi một kỹ năng con trong danh sách được phép; hủy một con đang chạy; chờ; kết thúc.
+   - Có mask: chỉ những con được phép, và chỉ khi đủ điều kiện. Ví dụ `NghiênCứu(Đời 2)` bị chặn tới khi có 500 food và đủ 2 nhà.
+2. **Giao đơn vị:** chấm điểm từng đơn vị của mình và chọn trực tiếp những đơn vị giao cho con.
+3. **Chỗ hoặc mục tiêu:** một ô trên bản đồ thô (chỗ xây), hoặc một đối tượng đã thấy (một đàn hươu).
+4. **Số lượng:** ví dụ số dân cho `ThứcĂn`.
+
+Kỹ năng thấp dùng đúng khuôn này. Động từ của nó là lệnh engine, cộng những con nó được gọi, ví dụ `SănHươu` gọi `ĐánhTrảThú`.
+
+### 7.3 Quan sát
+
+- **Trạng thái ván, dùng chung:**
+  - các đơn vị và đối tượng đã thấy, đọc bằng attention;
+  - bản đồ niềm tin (§5) dạng lưới thô: fog, đi được, nguồn thức ăn đã biết;
+  - kho tài nguyên, đời, thời gian.
+- **Phần riêng:** mã của kỹ năng đang chạy, cộng tham số của nó.
+- **Các con đang chạy:** loại, tham số, số đơn vị, đã chạy bao lâu, và V con tự báo. Cũng đọc bằng attention, để cha thấy con nào đang ổn, con nào đang kẹt.
+
+### 7.4 Một mạng chung, không phải mỗi kỹ năng một mạng
+
+- Vì một kỹ năng dùng được ở bất kỳ tầng nào, kỹ năng nào cũng cần hiểu cùng một trạng thái ván. Học một lần có lợi hơn học lại cho từng kỹ năng.
+- Thêm kỹ năng mới chỉ cần thêm một mã kỹ năng và một dòng trong danh sách "ai được gọi ai".
+- Lúc chạy, mọi kỹ năng đang cần quyết định, ở mọi env, được gom thành một lần suy luận. CPU là nút thắt (RL_DESIGN §2), nên điều này quan trọng.
+- Kỹ năng đang làm tốt bằng script hoặc bằng mô phỏng thì cứ giữ vậy, ví dụ `SănHươu`. Với cha, nó chỉ là một con nhận tham số và trả kết quả.
+
+### 7.5 Học
+
+- **Phần thưởng của cha** là mục tiêu của chính nó. Ví dụ `LênĐời(2)` bị trừ theo thời gian cho tới khi lên đời.
+- **Cách tính phần thưởng cho cha:** cha quyết định thưa và mỗi con chạy dài, nên phần thưởng được cộng dồn suốt lúc con chạy. Mức chiết khấu tính theo số giây đã trôi qua, không theo số lần quyết định.
+- **Học từ dưới lên:** khi học cha thì các con cố định, để cha không học trên một mục tiêu luôn thay đổi.
+- **Script làm thầy trước.** Ví dụ script cho `LênĐời`: một danh sách điều kiện (500 food, 2 nhà); mỗi lần quyết định thì chọn điều kiện chưa đạt rẻ nhất và giao việc cho nó. Mạng học bắt chước script trước, rồi PPO.
+
+### 7.6 Ví dụ `LênĐời(2)` khi chạy
+
+1. Dân rảnh → `TrinhSát(dân 1)`.
+2. Còn 3 dân → `ThứcĂn(3 dân)`. Bên trong, `ThứcĂn` gọi `SănHươu` hoặc `HáiQuả` tùy nguồn thức ăn đã biết.
+3. Đủ gỗ → `Xây(BS, gần rừng)`.
+4. `TrinhSát` báo thấy đàn hươu → cha có thể giao thêm dân cho `ThứcĂn`.
+5. Đủ 2 nhà và 500 food → mask mở `NghiênCứu(Đời 2)` → cha gọi nó → xong thì `LênĐời` trả `Xong`.
+
+## 8. Ánh xạ với những gì đã có
 
 | đã có | vị trí trong cây |
 |---|---|
@@ -133,12 +190,13 @@ enum Status { Running, Done(Report), Failed(Reason, Report), Event(Event) }
 
 **Việc đã chốt nằm ở các kỹ năng thấp:** `TrinhSát`, `ĐánhTrảThú` (sư tử), `SănVoi` và `CâuVoi`.
 
-## 8. Người dùng đã chốt (2026-11-30)
+## 9. Người dùng đã chốt (2026-11-30)
 
 1. Số tầng không giới hạn; làm tới đâu tính tới đó.
 2. Kỹ năng thấp được gọi kỹ năng con, ví dụ `SănHươu` gọi `ĐánhTrảThú`.
 3. Một kỹ năng dùng được ở bất kỳ tầng nào.
 4. Trinh sát có hai mức thưởng: mở fog (cao) và nhìn sáng lại ô đã mở (thấp).
 5. Tài nguyên dùng chung một kho.
+6. Mạng cho cây kỹ năng như §7: phần đọc trạng thái dùng chung, phần quyết định theo kỹ năng; gọi con là một loại hành động.
 
 Còn mở: mỗi ô chỉ thưởng một lần trong một lần gọi `TrinhSát` (§5), và tỉ lệ giữa hai mức thưởng.
