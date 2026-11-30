@@ -87,7 +87,7 @@ struct One {
 /// A footprint near `c` on walkable, unbuilt tiles with no unit on it. Not
 /// `find_build_spot_near`: that one also needs the tiles explored (`check_build_placement`),
 /// and the macro may have built this pit before.
-pub(crate) fn free_spot(w: &World, kind: UnitKind, c: Vec2, r: i32) -> Option<(i32, i32)> {
+pub fn free_spot(w: &World, kind: UnitKind, c: Vec2, r: i32) -> Option<(i32, i32)> {
     let (fw, fh) = kind.footprint();
     let (cx, cy) = (c.x.floor() as i32, c.y.floor() as i32);
     let mut best: Option<((i32, i32), i32)> = None;

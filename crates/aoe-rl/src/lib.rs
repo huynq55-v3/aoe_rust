@@ -5,6 +5,7 @@
 //! ScoutGoto arena.
 
 pub mod envs;
+pub mod skills;
 pub mod gae;
 pub mod net;
 pub mod plan_net;

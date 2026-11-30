@@ -827,6 +827,60 @@ Số 17,7 của script đẩy cũ ở trên đo trên env trước các thay đ�
    - cần khoảng 5 dân để giết một con voi;
    - câu voi về BS thì chỉ cần 1 dân.
 
+### 7.0e Kỹ năng script: săn voi, khai thác, xây nhà; điều kiện lên đời 2 (2026-11-30)
+
+Thư mục `crates/aoe-rl/src/skills/` chứa các kỹ năng dạng script, theo `docs/HIERARCHY_DRAFT.md`:
+- Mỗi kỹ năng giữ một nhóm dân và được gọi `tick` mỗi khung hình.
+- Mỗi lần `tick` nó ra lệnh cho nhóm dân và trả về trạng thái `Running`, `Done` hoặc `Failed` cho kỹ năng gọi nó.
+
+**Điều kiện lên đời 2** (`bin/probe_age.rs`; DAT tech 74 và 101)
+- Cần 500 thịt và 2 trong 4 nhà: Dock, BG, BS, Barracks. Không bắt buộc phải có cả BG lẫn BS.
+- Giá: BG 120 gỗ, BS 120 gỗ, Barracks 125 gỗ, nhà ở 30 gỗ, dân 50 thịt.
+- Thời gian nghiên cứu là 120 s.
+- Thử trên engine: dân xây BG và BS bằng lệnh Build, cho đủ 500 thịt rồi bấm `AdvanceAge`. Cả 16/16 map lên đời 2, mất 121 s.
+- Nhà tạo bằng `spawn_entity` (không do dân xây) cũng được tính.
+
+**Săn voi** (`skills/elephant.rs`; `bin/probe_elephant.rs`, `bin/bench_elephant.rs`)
+- Chỉ số DAT: voi 45 máu, sát thương 10, tốc độ 1,0, cho 300 thịt. Dân có tốc độ 1,1, nhanh hơn voi.
+- Cách người dùng chốt:
+  - 4 dân chờ ở mép nhà nộp (TC hoặc BS) mà voi đi tới gần nhất, phía bên voi.
+  - 1 dân ném một ngọn lao, dừng ngay, rồi đi về qua nhóm chờ.
+  - Khi voi vào tầm nhìn của chính nó tới nhóm chờ thì cả 5 cùng săn.
+  - Voi bỏ đuổi (1 s liền không đuổi ai) thì săn nó tại chỗ.
+- Bench: 400 ván, voi cách TC 10–30 ô, nửa số ván có BS cách voi 3–12 ô, 5 dân bắt đầu gần TC.
+
+| | xong | thịt mỗi dân mỗi phút | dân chết | voi bỏ đuổi |
+|---|---|---|---|---|
+| đi thẳng tới, săn tại chỗ | 97% | 13,6 | 0 | — |
+| **câu về** | 98% | **16,4** | 1/400 ván | 9/400 |
+
+  - Câu về lợi nhất khi voi xa: ở 24–31 ô là 13,7 so với 9,8 khi đi thẳng.
+
+**Khai thác: hái quả, chặt gỗ, đào mỏ** (`skills/harvest.rs`, `bin/bench_harvest.rs`)
+- Nhà nộp: BG cho bụi quả, BS cho các loại còn lại.
+  - Đặt ở chỗ có tổng quãng đi từ các nguồn tới mép nhà ngắn nhất, trong các chỗ engine cho đặt.
+  - Engine chỉ cho đặt khi đã thấy một phần chỗ đó, nên dân đi tới đó trước rồi mới chọn chỗ.
+- Dân đang rảnh, hoặc bị engine bỏ "đi khai thác" mà không có mục tiêu (target 0), được giao nguồn ít người nhất, gần nhà nộp nhất. Các nguồn đã giao trong cùng một khung hình cũng được đếm.
+- Cây: chỉ chọn cây có ô đi được bên cạnh, gần cây đầu tiên nhất, đủ cho lượng gỗ còn cần.
+- Bench: 300 ván mỗi dòng, 3–5 dân, tối đa 20 phút. Hái quả lấy một cụm bụi gần TC mình hơn TC địch. Chặt gỗ lấy 200 gỗ.
+
+| | mang về TC | xây nhà nộp tại chỗ |
+|---|---|---|
+| quả, cụm cách TC 0–10 ô | 16,7 | 22,9 |
+| quả, 10–16 ô | 12,9 | 20,1 |
+| quả, trên 16 ô | 7,3 | 14,9 |
+| gỗ 200, tổng | 11,6 | 4,6 (lãi 88 gỗ sau khi trừ 120 gỗ tiền BS) |
+
+  - Đơn vị: thịt hoặc gỗ mỗi dân mỗi phút. Dòng quả chưa trừ 120 gỗ tiền BG.
+  - Với 200 gỗ, xây BS không đáng. Nó chỉ đáng khi chặt lâu dài, hoặc để có đủ nhà lên đời.
+
+**Xây nhà** (`skills/build.rs`, `bin/bench_house.rs`)
+- Chỗ đặt: chỗ engine cho đặt, gần dân xây nhất, thỏa hai điều kiện:
+  - viền 1 ô quanh nhà đi được và chưa có nhà, để nhà không xếp thành tường chặn đường;
+  - cách nhà nộp và tài nguyên ít nhất 1 ô, để chừa lối cho dân khai thác.
+- Kết quả trên 16 map × 4 nhà: 64/64 nhà xây xong, mỗi nhà +4 dân tối đa. 1 dân xây mất 21,3 s, 2 dân mất 12,1 s (tính cả lúc đi tới).
+- Móng nhà xuất hiện ngay khung hình sau lệnh Build.
+
 ### 7.1 Kỹ năng bố trí căn cứ (bọc bằng nhà và nhà quân sự), cập nhật 2026-11-29
 
 Đề xuất trước dùng thuật toán min-cut viết tay. Người dùng phản biện là cách đó không đủ tổng quát vì ba lý do:

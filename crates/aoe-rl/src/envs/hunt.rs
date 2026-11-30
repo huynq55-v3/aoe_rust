@@ -85,7 +85,7 @@ pub fn walk_mask(w: &World, q: Vec2) -> bool {
     inside && (w.view_state(P1, x, y) == aoe_core::FogState::Unexplored || w.map.is_walkable(x, y))
 }
 
-pub(crate) fn template(seed: u64, dat: Option<&DatFile>) -> World {
+pub fn template(seed: u64, dat: Option<&DatFile>) -> World {
     let size = if seed % 2 == 0 { MapSize::Tiny } else { MapSize::Small };
     let mut cfg = two_side_config(size, 1, 1, seed);
     // The two maps without water in turn (the bot is not trained for water maps).
