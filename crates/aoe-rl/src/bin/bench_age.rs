@@ -12,6 +12,9 @@ use aoe_rl::skills::{P1, Status};
 use rayon::prelude::*;
 
 const MAX_SECS: u32 = 30 * 60;
+/// Time in the engine and in the script (AGE_PROF prints them).
+static STEP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SKILL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn start(seed: u64, dat: Option<&aoe_assets::DatFile>) -> World {
     let size = if seed % 2 == 0 { MapSize::Tiny } else { MapSize::Small };
@@ -40,12 +43,16 @@ fn run(seed: u64, dat: Option<&aoe_assets::DatFile>, target: usize) -> Res {
     let mut w = start(seed, dat);
     let mut sk = AgeUp::new(&w, target);
     sk.bronze_prep = std::env::var("AGE_BRONZE").is_ok();
+    sk.random = std::env::var("AGE_RANDOM").ok().and_then(|p| p.parse().ok()).unwrap_or(0.0);
+    sk.seed(seed * 7919 + std::env::var("AGE_RSEED").ok().and_then(|p| p.parse().ok()).unwrap_or(0));
     let mut cmds = Vec::new();
     let mut res = Res::default();
     let mut ever: Vec<aoe_core::EntityId> = Vec::new();
     for f in 0..30 * MAX_SECS {
         let now = std::mem::take(&mut cmds);
+        let t0 = std::time::Instant::now();
         w.step(&now);
+        STEP_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if f % 30 == 0 {
             for e in w.entities.iter().filter(|e| e.owner == P1 && e.kind == UnitKind::Villager) {
                 if !ever.contains(&e.id) {
@@ -53,7 +60,10 @@ fn run(seed: u64, dat: Option<&aoe_assets::DatFile>, target: usize) -> Res {
                 }
             }
         }
-        match sk.tick(&mut w, &mut cmds) {
+        let t1 = std::time::Instant::now();
+        let st = sk.tick(&mut w, &mut cmds);
+        SKILL_NS.fetch_add(t1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        match st {
             Status::Running => {}
             Status::Done => {
                 res.bronze = sk.bronze_at.map(|_| f as f32 / 30.0);
@@ -115,6 +125,10 @@ fn main() {
             br.iter().filter(|r| r.food >= BRONZE_FOOD).count(),
             br.len()
         );
+        if std::env::var("AGE_PROF").is_ok() {
+            let r = std::sync::atomic::Ordering::Relaxed;
+            eprintln!("CPU time: engine {:.1} s, script {:.1} s", STEP_NS.load(r) as f64 * 1e-9, SKILL_NS.load(r) as f64 * 1e-9);
+        }
         if std::env::var("AGE_TIMES").is_ok() {
             let t: Vec<String> = rs.iter().enumerate().map(|(i, r)| format!("{}:{:.0}", i + 1, r.tool.unwrap_or(-1.0))).collect();
             eprintln!("per map (s): {}", t.join(" "));

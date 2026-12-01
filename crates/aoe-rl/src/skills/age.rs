@@ -36,6 +36,33 @@ use glam::Vec2;
 /// measurements (RL_DESIGN §7.0d) lost most beyond herds 20 tiles away.
 const FAR: f32 = 20.0;
 
+/// Woodcutters while going up (the user: only 4; the Tool Age needs little wood).
+const WOOD_N: usize = 4;
+
+/// Length of `AgeUp::features`.
+pub const FEATURES: usize = 7 + 7 + 3 + 5 + 3 + 3 + 2 + 3 + 6 + 6;
+
+/// A free villager's job (the choice the RL `LênĐời2` makes: `envs::age_up`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Job {
+    /// Stays free (only when nothing else is allowed).
+    Wait,
+    Wood,
+    /// The first bush cluster: a bush without a forager, or the cluster itself when none
+    /// is foraged yet.
+    Berries,
+    /// The second cluster (its Granary), a bush without a forager.
+    Berries2,
+    /// A gazelle hunt with a free place, else a new herd (by a Storage Pit).
+    Gazelle,
+    /// Scouting for food.
+    Scout,
+}
+
+impl Job {
+    pub const ALL: [Job; 6] = [Job::Wait, Job::Wood, Job::Berries, Job::Berries2, Job::Gazelle, Job::Scout];
+}
+
 pub struct AgeUp {
     pub target_vils: usize,
     pub hunt_way: HuntWay,
@@ -81,6 +108,23 @@ pub struct AgeUp {
     explored_all: bool,
     pub clicked_at: Option<u64>,
     pub log: Vec<String>,
+    /// The opening (the user): the berries full, then 4 woodcutters, then the next villager
+    /// brings game to the TC
+    /// (0: not yet, 1: it scouts for game, 2: done).
+    opening: u8,
+    /// Commands from `apply` (sent with the next tick's).
+    join_cmds: Cmds,
+    open_scout: Option<Scout>,
+    /// The 5th villager hunting gazelles on its own (no one joins its hunt).
+    solo: Option<EntityId>,
+    /// Free villagers are left to the caller (`free`, then `apply`).
+    pub external: bool,
+    /// The free villagers of the last tick (with `external`).
+    pub free: Vec<EntityId>,
+    /// With this chance a free villager gets a random allowed job (AGE_RANDOM: how much
+    /// the job choice moves the time to Tool Age).
+    pub random: f32,
+    rng: crate::rng::Rng,
 }
 
 fn known(w: &World, p: Vec2) -> bool {
@@ -117,6 +161,14 @@ impl AgeUp {
             explored_all: false,
             clicked_at: None,
             log: Vec::new(),
+            opening: 0,
+            join_cmds: Vec::new(),
+            open_scout: None,
+            solo: None,
+            external: false,
+            free: Vec::new(),
+            random: 0.0,
+            rng: crate::rng::Rng::new(0),
         }
     }
 
@@ -132,7 +184,7 @@ impl AgeUp {
             "build"
         } else if self.gazelles.iter().any(|g| g.hunters().contains(&v)) {
             "gazelle"
-        } else if self.scout.as_ref().is_some_and(|s| s.unit == v) || self.food_scout.as_ref().is_some_and(|s| s.unit == v) || self.bush_scouts.iter().any(|s| s.unit == v) {
+        } else if self.scout.as_ref().is_some_and(|s| s.unit == v) || self.food_scout.as_ref().is_some_and(|s| s.unit == v) || self.bush_scouts.iter().any(|s| s.unit == v) || self.open_scout.as_ref().is_some_and(|s| s.unit == v) {
             "scout"
         } else {
             "free"
@@ -178,7 +230,73 @@ impl AgeUp {
         if let Some(s) = &self.food_scout {
             b.push(s.unit);
         }
+        if let Some(s) = &self.open_scout {
+            b.push(s.unit);
+        }
         b
+    }
+
+    /// A gazelle hunt with a free place (not the 5th villager's own).
+    fn hunt_room(&self, w: &World) -> Option<usize> {
+        self.gazelles.iter().position(|g| g.hunters().len() < crate::envs::hunt_group::SLOTS && g.has_prey(w) && self.solo.is_none_or(|s| !g.hunters().contains(&s)))
+    }
+
+    /// For villagers with nothing else to do (the user: none stands idle): any gazelle hunt
+    /// with a free place, the 5th villager's own too.
+    fn hunt_room_any(&self, w: &World) -> Option<usize> {
+        self.gazelles.iter().position(|g| g.hunters().len() < crate::envs::hunt_group::SLOTS && g.has_prey(w))
+    }
+
+    /// For them too: a herd within `FAR` of a meat drop (the TC too), no pit needed.
+    fn herd_any(&self, w: &World) -> Option<EntityId> {
+        w.entities
+            .iter()
+            .filter(|e| e.kind == UnitKind::Gazelle && !e.is_dying() && !e.is_carcass && e.hp > 0.0 && known(w, e.pos) && !self.hunted_gz.contains(&e.id))
+            .map(|e| (e.id, self.drop_dist(w, e.pos)))
+            .filter(|&(_, d)| d <= FAR)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|e| e.0)
+    }
+
+    /// A dead elephant of the hunt with meat left (by a drop site: anyone can carry it).
+    fn elephant_meat(&self, w: &World) -> bool {
+        self.elephant.as_ref().and_then(|h| w.entity(h.el)).is_some_and(|e| (e.is_carcass || e.hp <= 0.0) && e.resource_left > 0.0)
+    }
+
+    /// The opening's game: the known live gazelle or elephant nearest the TC.
+    fn open_game(&self, w: &World) -> Option<EntityId> {
+        w.entities
+            .iter()
+            .filter(|e| matches!(e.kind, UnitKind::Gazelle | UnitKind::Elephant) && !e.is_dying() && !e.is_carcass && e.hp > 0.0 && known(w, e.pos) && !self.hunted_gz.contains(&e.id))
+            .min_by(|a, b| a.pos.distance(self.home).total_cmp(&b.pos.distance(self.home)))
+            .map(|e| e.id)
+    }
+
+    /// The 5th villager `v` goes for game `g` (to the TC): a gazelle on its own, an elephant
+    /// lured to the 4 woodcutters, who wait at the TC. False when it cannot be done.
+    fn open_hunt(&mut self, w: &World, v: EntityId, g: EntityId) -> bool {
+        let Some(e) = w.entity(g) else { return false };
+        if e.kind == UnitKind::Gazelle {
+            let gap = 2.0 * w.stats_for(aoe_core::PlayerId::GAIA).get(UnitKind::Gazelle).los;
+            let h = herd(w, g, gap);
+            self.hunted_gz.extend(h.iter().copied());
+            self.gazelles.push(GazelleHunt::new(w, &[v], h, self.hunt_way));
+            self.solo = Some(v);
+            self.note(w, format!("opening: gazelles to the TC by {v:?}"));
+            return true;
+        }
+        let mut pick = vec![v];
+        pick.extend(self.wood.as_ref().map_or(vec![], |h| h.vils.iter().copied().take(WOOD_N).collect()));
+        let Some(mut h) = ElephantHunt::new(w, g, &pick, Way::Lure) else { return false };
+        h.call_late = true;
+        if let Some(wd) = self.wood.as_mut() {
+            for &u in &pick {
+                wd.remove(u);
+            }
+        }
+        self.elephant = Some(h);
+        self.note(w, format!("opening: elephant to the TC by {v:?}, {} woodcutters wait", pick.len() - 1));
+        true
     }
 
     /// Wood still needed for the plan, less the stock.
@@ -195,6 +313,11 @@ impl AgeUp {
         let house_room = UnitKind::House.pop_bonus() as usize;
         let houses = self.target_vils.saturating_sub(cap).div_ceil(house_room.max(1));
         need += houses as f32 * st.cost(UnitKind::House).wood;
+        // Game too far from every meat drop: its pit (map 6 stood still without it: the wood
+        // group was let go and nothing was left to hunt nearer).
+        if self.pit_up(w).is_some() && self.pit2.is_none() && self.far_game(w).is_some() {
+            need += st.cost(UnitKind::StoragePit).wood;
+        }
         // From the Tool Age click on: the Bronze Age buildings still missing.
         if self.bronze_prep && self.clicked_at.is_some() {
             for k in self.bronze_plan(w) {
@@ -239,11 +362,12 @@ impl AgeUp {
             .iter()
             .filter(|e| e.kind == UnitKind::Elephant && !e.is_dying() && !e.is_carcass && e.hp > 0.0 && known(w, e.pos))
             .map(|e| (e.id, self.drop_dist(w, e.pos)))
-            .filter(|&(_, d)| d <= FAR)
+            // (No `FAR` limit: it is lured to the drop site, not hunted where it stands.)
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|e| e.0)
     }
 
+    #[allow(dead_code)]
     /// A Granary stands, is being built, or is the berries group's site to build.
     fn granary_planned(&self, w: &World) -> bool {
         w.entities.iter().any(|e| e.owner == P1 && e.kind == UnitKind::Granary && !e.is_dying())
@@ -255,7 +379,7 @@ impl AgeUp {
     /// a gazelle no one hunts.
     fn food_room(&self, w: &World) -> bool {
         self.berries.as_ref().map_or(self.known_bush(w).is_some(), |h| h.vils.len() < self.bushes_left(w))
-            || self.gazelles.iter().any(|g| g.hunters().len() < crate::envs::hunt_group::SLOTS && g.has_prey(w))
+            || self.hunt_room(w).is_some()
             || self.known_herd(w).is_some()
     }
 
@@ -413,12 +537,192 @@ impl AgeUp {
             .map(|e| e.id)
     }
 
+    /// Seeds the random job choice (`random`).
+    pub fn seed(&mut self, s: u64) {
+        self.rng = crate::rng::Rng::new(s);
+    }
+
+    /// Wood still needed for the plan, public (for observations).
+    pub fn wood_still_needed(&self, w: &World) -> f32 {
+        self.wood_needed(w)
+    }
+
+    /// Which jobs a free villager may take now (indexed by `Job as usize`).
+    pub fn options(&self, w: &World) -> [bool; 6] {
+        let mut o = [false; 6];
+        o[Job::Wood as usize] = (self.wood.is_some() || self.nearest_tree(w).is_some()) && self.wood.as_ref().map_or(0, |h| h.vils.len()) < WOOD_N;
+        o[Job::Berries as usize] = self.berries.as_ref().map_or(self.known_bush(w).is_some(), |h| h.vils.len() < self.bushes_left(w));
+        let left2 = self.berries2.as_ref().map_or(0, |h| h.sources.iter().filter(|&&b| w.entity(b).is_some_and(|b| b.resource_left > 0.0)).count());
+        o[Job::Berries2 as usize] = self.berries2.as_ref().is_some_and(|h| h.vils.len() < left2);
+        o[Job::Gazelle as usize] = self.hunt_room_any(w).is_some() || self.herd_any(w).is_some() || self.elephant_meat(w);
+        o[Job::Scout as usize] = self.food_scout.is_none() && self.scout.is_none() && !self.explored_all;
+        o[Job::Wait as usize] = !o[1..].iter().any(|&b| b);
+        o
+    }
+
+    /// The script's job for a free villager, and the log line's ending when it starts a
+    /// wood group.
+    pub fn script_job(&self, w: &World, _v: EntityId, need_wood: bool) -> (Job, &'static str) {
+        // Wood only where a tree is known (else food, or scouting).
+        let can_wood = self.wood.is_some() || self.nearest_tree(w).is_some();
+        // Berries first: no wood while a bush has no forager (or no bush is known yet
+        // and the map is not all explored).
+        let berry_room = self.berries.as_ref().map_or(self.known_bush(w).is_some(), |h| h.vils.len() < self.bushes_left(w));
+        let berries_first = berry_room || (self.berries.is_none() && !self.explored_all);
+        // The user: the berries full first, then 4 woodcutters.
+        let to_wood = !berries_first && need_wood && can_wood && self.wood.as_ref().map_or(0, |h| h.vils.len()) < WOOD_N;
+        if to_wood {
+            return (Job::Wood, "");
+        }
+        // Food: berries while the cluster has a bush per forager; then gazelles (up to
+        // a hunt's 4 villagers per herd); then berries again; scouting when nothing known.
+        let room_berries = self.berries.as_ref().is_some_and(|h| h.vils.len() < self.bushes_left(w));
+        let new_berries = self.berries.is_none() && self.known_bush(w).is_some();
+        if !room_berries && !new_berries && (self.hunt_room(w).is_some() || self.known_herd(w).is_some()) {
+            return (Job::Gazelle, "");
+        }
+        if room_berries {
+            return (Job::Berries, "");
+        }
+        let left2 = self.berries2.as_ref().map_or(0, |h| h.sources.iter().filter(|&&b| w.entity(b).is_some_and(|b| b.resource_left > 0.0)).count());
+        if self.berries2.as_ref().is_some_and(|h| h.vils.len() < left2) {
+            return (Job::Berries2, "");
+        }
+        if new_berries {
+            return (Job::Berries, "");
+        }
+        // No food place left: one villager scouts for more (no elephant known either),
+        // the rest cut wood (where a tree is known).
+        let scouting = self.food_scout.is_some() || self.scout.is_some();
+        // (Not while food has room: the stop rule would end it at once, every frame.)
+        if !scouting && !self.explored_all && self.known_elephant(w).is_none() && !self.food_room(w) {
+            return (Job::Scout, "");
+        }
+        // No food place left: never more than 4 woodcutters, one forager per bush (the user).
+        if can_wood && !berries_first && self.wood.as_ref().map_or(0, |h| h.vils.len()) < WOOD_N {
+            return (Job::Wood, " (no food place)");
+        }
+        // Nothing else: gazelles (any hunt with room, or a herd near a meat drop).
+        if self.hunt_room_any(w).is_some() || self.herd_any(w).is_some() || self.elephant_meat(w) {
+            return (Job::Gazelle, "");
+        }
+        // Nothing to do: look for more food (not when the food scout would stop at once).
+        if !scouting && !self.explored_all && !self.food_room(w) && self.elephant_to_hunt(w).is_none() {
+            return (Job::Scout, "");
+        }
+        (Job::Wait, "")
+    }
+
+    /// Gives free villager `v` the job (one `options` allows).
+    pub fn apply(&mut self, w: &World, v: EntityId, job: Job, why: &str) {
+        match job {
+            Job::Wait => {}
+            Job::Wood => match self.wood.as_mut() {
+                Some(h) => h.add(v),
+                None => {
+                    if let Some(t) = self.wood_anchor(w) {
+                        // No pit of its own: the pit rule moves the group when the pit is paid for.
+                        self.wood = Some(Harvest::new(w, &[v], t, false, None));
+                        self.note(w, format!("wood by {v:?}{why}"));
+                    }
+                }
+            },
+            Job::Gazelle => {
+                if let Some(i) = self.hunt_room(w).or(self.known_herd(w).is_none().then(|| self.hunt_room_any(w)).flatten()) {
+                    self.gazelles[i].join(w, v);
+                } else if let Some(first) = self.known_herd(w).or(self.herd_any(w)) {
+                    let gap = 2.0 * w.stats_for(aoe_core::PlayerId::GAIA).get(UnitKind::Gazelle).los;
+                    let h = herd(w, first, gap);
+                    self.hunted_gz.extend(h.iter().copied());
+                    self.gazelles.push(GazelleHunt::new(w, &[v], h, self.hunt_way));
+                    self.note(w, format!("gazelles by {v:?}"));
+                } else if self.elephant_meat(w)
+                    && let Some(h) = self.elephant.as_mut()
+                {
+                    // Joins the elephant's carcass (the hunt keeps it till it is eaten up).
+                    h.waiters.push(v);
+                    let el = h.el;
+                    self.join_cmds.push((P1, Command::Gather { units: vec![v], target: el }));
+                }
+            }
+            Job::Berries => {
+                if let Some(h) = self.berries.as_mut() {
+                    h.add(v);
+                } else if let Some(b) = self.known_bush(w) {
+                    let has_granary = w.entities.iter().any(|e| e.owner == P1 && e.kind == UnitKind::Granary && !e.is_dying());
+                    self.berries = Some(Harvest::new(w, &[v], b, !has_granary, None));
+                    self.note(w, format!("berries by {v:?}"));
+                }
+            }
+            Job::Berries2 => {
+                if let Some(h) = self.berries2.as_mut() {
+                    h.add(v);
+                }
+            }
+            Job::Scout => {
+                self.food_scout = Some(Scout::new(v, self.home));
+                self.note(w, format!("food scout {v:?}"));
+            }
+        }
+    }
+
+    /// What the RL `LênĐời2` sees when giving a free villager a job (`FEATURES` values,
+    /// each about 0..1): time, stock, villagers by job, what food places are open, the
+    /// buildings, the jobs allowed and the script's pick. Only explored things are used.
+    pub fn features(&self, w: &World) -> Vec<f32> {
+        let p = w.player(P1);
+        let n = self.target_vils.max(1) as f32;
+        let vils = Self::villagers(w);
+        let mut f = Vec::with_capacity(FEATURES);
+        f.push(w.tick as f32 / aoe_core::types::TICK_RATE / 900.0);
+        f.push(p.resources.food / 500.0);
+        f.push(p.resources.wood / 300.0);
+        f.push(vils.len() as f32 / n);
+        f.push(n / 30.0);
+        f.push(p.pop_cap.saturating_sub(p.pop) as f32 / 10.0);
+        f.push(w.entity(self.tc).map_or(0, |t| t.train_queue.len()) as f32);
+        for job in ["berries", "wood", "elephant", "build", "gazelle", "scout", "free"] {
+            f.push(vils.iter().filter(|&&v| self.job_of(v) == job).count() as f32 / n);
+        }
+        f.push(self.berries2.as_ref().map_or(0, |h| h.vils.len()) as f32 / n);
+        f.push(self.bushes_left(w) as f32 / 8.0);
+        let left2 = self.berries2.as_ref().map_or(0, |h| h.sources.iter().filter(|&&b| w.entity(b).is_some_and(|b| b.resource_left > 0.0)).count());
+        f.push(left2 as f32 / 8.0);
+        let has = |k: UnitKind, done: bool| w.entities.iter().any(|e| e.owner == P1 && e.kind == k && !e.is_dying() && (!done || e.is_completed()));
+        f.push(has(UnitKind::Granary, false) as u8 as f32);
+        f.push(has(UnitKind::Granary, true) as u8 as f32);
+        f.push(has(UnitKind::StoragePit, false) as u8 as f32);
+        f.push(self.pit_up(w).is_some() as u8 as f32);
+        f.push(self.clicked_at.is_some() as u8 as f32);
+        let herd = self.known_herd(w).and_then(|g| w.entity(g)).map(|g| self.drop_dist(w, g.pos));
+        f.push(herd.is_some() as u8 as f32);
+        f.push(herd.map_or(1.0, |d| d / FAR));
+        f.push(self.gazelles.iter().filter(|g| g.has_prey(w)).map(|g| crate::envs::hunt_group::SLOTS.saturating_sub(g.hunters().len())).sum::<usize>() as f32 / 4.0);
+        let el = self.known_elephant(w).and_then(|e| w.entity(e)).map(|e| self.drop_dist(w, e.pos));
+        f.push(el.is_some() as u8 as f32);
+        f.push(el.map_or(1.0, |d| (d / FAR).min(3.0)));
+        f.push(self.elephant.is_some() as u8 as f32);
+        f.push(self.explored_all as u8 as f32);
+        f.push(self.herds_seen(w) as f32 / 2.0);
+        let wn = self.wood_needed(w);
+        f.push(wn / 300.0);
+        f.push((500.0 - p.resources.food) / 500.0);
+        f.push(self.far_game(w).is_some() as u8 as f32);
+        let opts = self.options(w);
+        f.extend(opts.iter().map(|&b| b as u8 as f32));
+        let pick = self.script_job(w, EntityId(0), wn > 0.0).0;
+        f.extend(Job::ALL.iter().map(|&j| (j == pick) as u8 as f32));
+        debug_assert_eq!(f.len(), FEATURES);
+        f
+    }
+
     fn note(&mut self, w: &World, s: String) {
         self.log.push(format!("{:.0}s {s}", w.tick as f32 / aoe_core::types::TICK_RATE));
     }
 
     /// Once a frame. Done when the Tool Age is reached.
     pub fn tick(&mut self, w: &mut World, out: &mut Cmds) -> Status {
+        out.append(&mut self.join_cmds);
         // Gazelle hunts run on the world itself (`HuntCtl` swaps it in).
         for g in &mut self.gazelles {
             g.tick(w, out);
@@ -512,7 +816,8 @@ impl AgeUp {
                 self.note(w, format!("scout {v:?}"));
             }
         }
-        let el_known = self.known_elephant(w).is_some();
+        // (An elephant that can be hunted: one known but not huntable yet is no reason to stop.)
+        let el_known = self.elephant_to_hunt(w).is_some();
         let food_room = self.food_room(w);
         if let Some(s) = self.scout.as_mut() {
             let st = s.tick(w, out);
@@ -539,9 +844,10 @@ impl AgeUp {
         if !granary_paid {
             pit_cost.wood += w.unit_cost(P1, UnitKind::Granary).wood;
         }
-        if self.granary_planned(w) && p.resources.can_afford(pit_cost) && !w.entities.iter().any(|e| e.owner == P1 && e.kind == UnitKind::StoragePit && !e.is_dying()) && self.extra.as_ref().is_none_or(|b| b.kind != UnitKind::StoragePit) && self.wood.as_ref().is_some_and(|h| !h.build && !h.no_spot && h.site.is_none() && !h.vils.is_empty()) && let Some(t) = self.pit_tree(w) {
-            // The wood is there (the first wood is cut by the TC): the woodcutters go to
-            // the trees by the game (`pit_tree`) and build the pit there.
+        // (The Granary first: its wood is kept until it is paid for.)
+        if p.resources.can_afford(pit_cost) && !w.entities.iter().any(|e| e.owner == P1 && e.kind == UnitKind::StoragePit && !e.is_dying()) && self.extra.as_ref().is_none_or(|b| b.kind != UnitKind::StoragePit) && self.wood.as_ref().is_some_and(|h| !h.build && !h.no_spot && h.site.is_none() && !h.vils.is_empty()) && let Some(t) = self.nearest_tree(w) {
+            // 120 wood (the user; the Granary paid for): the woodcutters build the pit by the
+            // trees they cut.
             let vils = self.wood.take().unwrap().vils;
             self.wood = Some(Harvest::new(w, &vils, t, true, None));
             self.note(w, "wood site by the trees".into());
@@ -649,7 +955,10 @@ impl AgeUp {
             }
             // The pit of a wood group is built by the pit rule above (by the game).
             let pit_rule = kind == UnitKind::StoragePit && self.wood.is_some();
-            if p.resources.can_afford(cost) && !pit_rule {
+            // A Granary goes by the bushes (the berries group builds it), unless none are
+            // left to find.
+            let granary_wait = kind == UnitKind::Granary && !self.explored_all;
+            if p.resources.can_afford(cost) && !pit_rule && !granary_wait {
                 let free = vils.iter().copied().find(|v| !self.busy().contains(v));
                 let from = free.or(self.wood.as_ref().and_then(|h| h.vils.first().copied())).or(self.berries.as_ref().and_then(|h| h.vils.first().copied()));
                 if let Some(v) = from {
@@ -709,6 +1018,8 @@ impl AgeUp {
         }
         // A bush ran out: foragers beyond one per bush left go elsewhere (not one carrying).
         let left = self.bushes_left(w);
+        let left2 = self.berries2.as_ref().map_or(0, |h| h.sources.iter().filter(|&&b| w.entity(b).is_some_and(|b| b.resource_left > 0.0)).count());
+        let _ = left2;
         if let Some(h) = self.berries.as_mut() && h.gathering() && h.vils.len() > left.max(1) {
             let extra: Vec<EntityId> = h.vils.iter().copied().filter(|&v| w.entity(v).is_some_and(|e| e.carry_amount <= 0.0)).take(h.vils.len() - left.max(1)).collect();
             for &v in &extra {
@@ -716,6 +1027,34 @@ impl AgeUp {
             }
             if !extra.is_empty() {
                 out.push((P1, Command::Stop { units: extra }));
+            }
+        }
+        // The opening: 4 woodcutters, then the next free villager goes for the game nearest
+        // the TC (scouting first when none is known).
+        let wood_n = self.wood.as_ref().map_or(0, |h| h.vils.len());
+        if self.opening == 0 && wood_n >= WOOD_N && let Some(v) = vils.iter().copied().find(|v| !self.busy().contains(v)) {
+            match self.open_game(w) {
+                Some(g) if self.open_hunt(w, v, g) => self.opening = 2,
+                _ => {
+                    self.open_scout = Some(Scout::new(v, self.home));
+                    self.opening = 1;
+                    self.note(w, format!("opening: {v:?} looks for game"));
+                }
+            }
+        }
+        if let Some(sc) = self.open_scout.as_mut() {
+            let st = sc.tick(w, out);
+            let v = sc.unit;
+            let found = self.open_game(w);
+            if st != Status::Running || found.is_some() {
+                self.open_scout = None;
+                self.opening = 2;
+                out.push((P1, Command::Stop { units: vec![v] }));
+                if let Some(g) = found
+                    && w.entity(v).is_some()
+                {
+                    self.open_hunt(w, v, g);
+                }
             }
         }
         // No bush known yet: all free villagers look for one, each in its own sector round
@@ -750,79 +1089,22 @@ impl AgeUp {
             let units: Vec<EntityId> = self.bush_scouts.drain(..).map(|s| s.unit).collect();
             out.push((P1, Command::Stop { units }));
         }
-        // Free villagers.
+        // Free villagers: each gets a job (the script's pick, a random allowed one for
+        // `random`, or, `external`, left for the caller to give with `apply`).
         let busy = self.busy();
+        self.free.clear();
         for v in vils.iter().copied().filter(|v| !busy.contains(v)) {
-            // Wood only where a tree is known (else food, or scouting).
-            let can_wood = self.wood.is_some() || self.nearest_tree(w).is_some();
-            // Berries first: no wood while a bush has no forager (or no bush is known yet
-            // and the map is not all explored).
-            let berry_room = self.berries.as_ref().map_or(self.known_bush(w).is_some(), |h| h.vils.len() < self.bushes_left(w));
-            let berries_first = berry_room || (self.berries.is_none() && !self.explored_all);
-            let to_wood = !berries_first && need_wood && can_wood && self.wood.as_ref().map_or(0, |h| h.vils.len()) < self.food_group().max(1);
-            if to_wood {
-                match self.wood.as_mut() {
-                    Some(h) => h.add(v),
-                    None => {
-                        if let Some(t) = self.wood_anchor(w) {
-                            // No pit of its own: the pit rule moves the group when the pit is paid for.
-                            self.wood = Some(Harvest::new(w, &[v], t, false, None));
-                            self.note(w, format!("wood by {v:?}"));
-                        }
-                    }
-                }
+            if self.external {
+                self.free.push(v);
                 continue;
             }
-            // Food: berries while the cluster has a bush per forager; then gazelles (up to
-            // a hunt's 4 villagers per herd); then berries again; scouting when nothing known.
-            let room_berries = self.berries.as_ref().is_some_and(|h| h.vils.len() < self.bushes_left(w));
-            let new_berries = self.berries.is_none() && self.known_bush(w).is_some();
-            if !room_berries && !new_berries && let Some(g) = self.gazelles.iter_mut().find(|g| g.hunters().len() < crate::envs::hunt_group::SLOTS && g.has_prey(w)) {
-                g.join(w, v);
-                continue;
+            let (mut job, why) = self.script_job(w, v, need_wood);
+            if self.random > 0.0 && self.rng.f32() < self.random {
+                let opts = self.options(w);
+                let ok: Vec<Job> = Job::ALL.into_iter().filter(|&j| opts[j as usize]).collect();
+                job = ok[self.rng.below(ok.len())];
             }
-            if !room_berries && !new_berries && let Some(first) = self.known_herd(w) {
-                let gap = 2.0 * w.stats_for(aoe_core::PlayerId::GAIA).get(UnitKind::Gazelle).los;
-                let h = herd(w, first, gap);
-                self.hunted_gz.extend(h.iter().copied());
-                self.gazelles.push(GazelleHunt::new(w, &[v], h, self.hunt_way));
-                self.note(w, format!("gazelles by {v:?}"));
-                continue;
-            }
-            if room_berries && let Some(h) = self.berries.as_mut() {
-                h.add(v);
-                continue;
-            }
-            let left2 = self.berries2.as_ref().map_or(0, |h| h.sources.iter().filter(|&&b| w.entity(b).is_some_and(|b| b.resource_left > 0.0)).count());
-            if let Some(h) = self.berries2.as_mut() && h.vils.len() < left2 {
-                h.add(v);
-                continue;
-            }
-            if self.berries.is_none() && let Some(b) = self.known_bush(w) {
-                let has_granary = w.entities.iter().any(|e| e.owner == P1 && e.kind == UnitKind::Granary && !e.is_dying());
-                self.berries = Some(Harvest::new(w, &[v], b, !has_granary, None));
-                self.note(w, format!("berries by {v:?}"));
-                continue;
-            }
-            // No food place left: one villager scouts for more (no elephant known either),
-            // the rest cut wood (where a tree is known).
-            let scouting = self.food_scout.is_some() || self.scout.is_some();
-            // (Not while food has room: the stop rule would end it at once, every frame.)
-            if !scouting && !self.explored_all && self.known_elephant(w).is_none() && !self.food_room(w) {
-                self.food_scout = Some(Scout::new(v, self.home));
-                self.note(w, format!("food scout {v:?}"));
-            } else if can_wood && !berries_first {
-                match self.wood.as_mut() {
-                    Some(h) => h.add(v),
-                    None => {
-                        if let Some(t) = self.wood_anchor(w) {
-                            // No pit of its own: the pit rule moves the group when the pit is paid for.
-                            self.wood = Some(Harvest::new(w, &[v], t, false, None));
-                            self.note(w, format!("wood by {v:?} (no food place)"));
-                        }
-                    }
-                }
-            }
+            self.apply(w, v, job, why);
         }
         if let Some(h) = self.wood.as_mut()
             && !h.vils.is_empty()
@@ -846,7 +1128,9 @@ impl AgeUp {
         }
         // The pit up and a herd no one hunts: up to a hunt's 4 villagers from the woodcutters
         // start it (free villagers join it below as they come).
-        if self.gazelles.is_empty() && let Some(first) = self.known_herd(w) && self.wood.as_ref().is_some_and(|h| !h.vils.is_empty()) {
+        // Off since the user's opening (the 4 woodcutters only cut wood; free villagers hunt).
+        const WOOD_TO_GAZELLES: bool = false;
+        if WOOD_TO_GAZELLES && self.gazelles.is_empty() && let Some(first) = self.known_herd(w) && self.wood.as_ref().is_some_and(|h| !h.vils.is_empty()) {
             let gap = 2.0 * w.stats_for(aoe_core::PlayerId::GAIA).get(UnitKind::Gazelle).los;
             let h = herd(w, first, gap);
             let gp = w.entity(first).map_or(self.home, |e| e.pos);
@@ -872,7 +1156,8 @@ impl AgeUp {
             let dist = |v: &EntityId| w.entity(*v).map_or(f32::INFINITY, |u| u.pos.distance(ep));
             pick.sort_by(|a, b| dist(a).total_cmp(&dist(b)));
             pick.truncate(5);
-            if pick.len() == 5 && let Some(h) = ElephantHunt::new(w, e, &pick, Way::Lure) {
+            if pick.len() == 5 && let Some(mut h) = ElephantHunt::new(w, e, &pick, Way::Lure) {
+                h.call_late = true;
                 if let Some(wd) = self.wood.as_mut() {
                     for &v in &pick {
                         wd.remove(v);

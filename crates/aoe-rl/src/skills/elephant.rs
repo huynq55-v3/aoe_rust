@@ -47,6 +47,10 @@ pub struct ElephantHunt {
     pub gave_up: bool,
     /// The lurer stands, waiting for the elephant to catch up.
     holding: bool,
+    /// The waiters go on with what they do (cutting wood) and walk to `wait_at` only when
+    /// the elephant is about to get there (the user: they stood idle the whole lure).
+    pub call_late: bool,
+    called: Vec<EntityId>,
 }
 
 impl ElephantHunt {
@@ -72,6 +76,8 @@ impl ElephantHunt {
             started: false,
             gave_up: false,
             holding: false,
+            call_late: false,
+            called: Vec::new(),
         })
     }
 
@@ -102,13 +108,16 @@ impl ElephantHunt {
             }
             return self.finish(w, &units, out);
         }
+        if self.call_late && self.phase != Phase::Hunt {
+            self.call(w, e.pos, &units, out);
+        }
         match self.phase {
             Phase::Throw => {
                 if !self.started {
                     self.started = true;
                     out.push((P1, Command::Gather { units: vec![self.lurer], target: self.el }));
                     let wait: Vec<EntityId> = self.waiters.iter().copied().filter(|v| units.contains(v)).collect();
-                    if !wait.is_empty() {
+                    if !wait.is_empty() && !self.call_late {
                         out.push((P1, Command::Move { units: wait, target: self.wait_at }));
                     }
                 }
@@ -155,6 +164,25 @@ impl ElephantHunt {
             }
         }
         Status::Running
+    }
+
+    /// Sends each waiter not called yet to `wait_at` once the elephant (walking straight to
+    /// it, at its speed) would get there within the waiter's own walk plus 5 s.
+    fn call(&mut self, w: &World, el: glam::Vec2, units: &[EntityId], out: &mut Cmds) {
+        let vs = w.stats_for(P1).get(UnitKind::Villager).speed.max(0.1);
+        let es = w.stats_for(PlayerId::GAIA).get(UnitKind::Elephant).speed.max(0.1);
+        let eta_e = el.distance(self.wait_at) / es;
+        let go: Vec<EntityId> = self
+            .waiters
+            .iter()
+            .copied()
+            .filter(|v| units.contains(v) && !self.called.contains(v))
+            .filter(|&v| w.entity(v).is_some_and(|u| eta_e <= u.pos.distance(self.wait_at) / vs + 5.0))
+            .collect();
+        if !go.is_empty() {
+            self.called.extend(go.iter().copied());
+            out.push((P1, Command::Move { units: go, target: self.wait_at }));
+        }
     }
 
     fn all_hunt(&mut self, units: &[EntityId], out: &mut Cmds) -> Status {
