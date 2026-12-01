@@ -881,6 +881,18 @@ Thư mục `crates/aoe-rl/src/skills/` chứa các kỹ năng dạng script, the
 - Kết quả trên 16 map × 4 nhà: 64/64 nhà xây xong, mỗi nhà +4 dân tối đa. 1 dân xây mất 21,3 s, 2 dân mất 12,1 s (tính cả lúc đi tới).
 - Móng nhà xuất hiện ngay khung hình sau lệnh Build.
 
+### 7.0f Săn hươu thành kỹ năng; script LênĐời2 theo góp ý từng map (2026-12-01)
+Chi tiết và số đo: `docs/SESSION_2026-12-01.md`.
+- **`skills/gazelle.rs` (SănHươu):** chạy đúng code của env `hunt_group` (`HuntCtl`) trên world dùng chung. `bench_plan` trước và sau khi tách cho kết quả trùng từng ván (17,1 ± 0,4). `bench_gazelle`: 1–4 dân được 18,7 / 16,9 / 15,0 / 13,1 thịt mỗi dân mỗi phút.
+- **Script `LênĐời2`, theo góp ý của người dùng:**
+  - 1 dân xây nhà, 2 dân đi tìm bụi quả theo 2 hướng.
+  - Granary trước, đặt sát bụi; mỗi bụi 1 dân.
+  - Gỗ đầu chặt cạnh TC. Storage Pit xây sát rừng, gần con voi hoặc đàn hươu gần nhất; có Storage Pit rồi mới săn (voi 5 dân, hươu 4 dân).
+  - Granary thứ 2 ở cụm quả thứ 2; Storage Pit thứ 2 (1 dân xây) cho thú cách mọi chỗ nộp thịt quá 20 ô.
+  - Xây nhà khi còn 2 chỗ (tính từ DAT). Trinh sát tới khi biết 2 đàn hươu và 1 voi.
+- **Chuẩn mới (người dùng):** 24 dân. Bronze Age để phase sau; trước đó lên đời 2 rồi đánh nhau trên map 1v1 nhỏ nhất. Bronze cần 800 thịt và 2 trong 3 nhà Market / Archery Range / Stable; Archery Range và Stable cần Barracks (`probe_age`).
+- **Cách làm:** quan sát replay từng map, map nào đạt tiêu chí thì sang map khác; ứng hết thì chuyển sang RL. Map 1 (24 dân): bấm lên đời 9:44, lên Tool Age 11:44, 678 thịt; người dùng cho rằng map xấu, chuyển sang map 2.
+
 ### 7.1 Kỹ năng bố trí căn cứ (bọc bằng nhà và nhà quân sự), cập nhật 2026-11-29
 
 Đề xuất trước dùng thuật toán min-cut viết tay. Người dùng phản biện là cách đó không đủ tổng quát vì ba lý do:

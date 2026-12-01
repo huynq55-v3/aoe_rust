@@ -2,6 +2,7 @@
 //! on the world and gives commands, and ends with a status for the skill that called it.
 
 pub mod elephant;
+pub mod gazelle;
 pub mod build;
 pub mod harvest;
 pub mod scout;

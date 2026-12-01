@@ -30,11 +30,16 @@ struct Res {
     vils: usize,
     dead: usize,
     log: Vec<String>,
+    /// Food in stock the moment the Bronze Age buildings are done (the script's end).
+    food: f32,
+    /// Seconds to the Bronze Age buildings done.
+    bronze: Option<f32>,
 }
 
 fn run(seed: u64, dat: Option<&aoe_assets::DatFile>, target: usize) -> Res {
     let mut w = start(seed, dat);
     let mut sk = AgeUp::new(&w, target);
+    sk.bronze_prep = std::env::var("AGE_BRONZE").is_ok();
     let mut cmds = Vec::new();
     let mut res = Res::default();
     let mut ever: Vec<aoe_core::EntityId> = Vec::new();
@@ -48,10 +53,11 @@ fn run(seed: u64, dat: Option<&aoe_assets::DatFile>, target: usize) -> Res {
                 }
             }
         }
-        match sk.tick(&w, &mut cmds) {
+        match sk.tick(&mut w, &mut cmds) {
             Status::Running => {}
             Status::Done => {
-                res.tool = Some(f as f32 / 30.0);
+                res.bronze = sk.bronze_at.map(|_| f as f32 / 30.0);
+                res.food = w.player(P1).resources.food;
                 break;
             }
             Status::Failed => break,
@@ -61,10 +67,14 @@ fn run(seed: u64, dat: Option<&aoe_assets::DatFile>, target: usize) -> Res {
     res.vils = alive;
     res.dead = ever.len().saturating_sub(alive);
     res.clicked = sk.clicked_at.map(|t| t as f32 / 30.0);
+    res.tool = sk.tool_at.map(|t| t as f32 / 30.0);
     res.log = sk.log.clone();
     let _ = w.player(P1).age == Age::Tool;
     res
 }
+
+/// Bronze Age's food cost (the user's goal: enough food for it on reaching Tool Age).
+const BRONZE_FOOD: f32 = 800.0;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -93,6 +103,17 @@ fn main() {
             fmt(ok.iter().filter_map(|r| r.clicked).sum::<f32>() / ok.len().max(1) as f32),
             rs.iter().map(|r| r.vils).sum::<usize>() as f32 / rs.len() as f32,
             rs.iter().map(|r| r.dead).sum::<usize>() as f32 / rs.len() as f32
+        );
+        // The user's goal: Bronze Age (800 food) clicked the moment its buildings are up.
+        let br: Vec<&Res> = rs.iter().filter(|r| r.bronze.is_some()).collect();
+        println!(
+            "    Bronze Age buildings done on {}/{} maps, mean {}; food then: mean {:.0}, at least {BRONZE_FOOD:.0} on {}/{} maps",
+            br.len(),
+            rs.len(),
+            fmt(br.iter().filter_map(|r| r.bronze).sum::<f32>() / br.len().max(1) as f32),
+            br.iter().map(|r| r.food).sum::<f32>() / br.len().max(1) as f32,
+            br.iter().filter(|r| r.food >= BRONZE_FOOD).count(),
+            br.len()
         );
         if std::env::var("AGE_TIMES").is_ok() {
             let t: Vec<String> = rs.iter().enumerate().map(|(i, r)| format!("{}:{:.0}", i + 1, r.tool.unwrap_or(-1.0))).collect();

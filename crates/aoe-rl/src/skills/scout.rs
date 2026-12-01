@@ -17,11 +17,19 @@ pub struct Scout {
     stuck: u32,
     best: f32,
     skip: Vec<(i32, i32)>,
+    /// Only tiles whose direction from home is within `half` radians of `angle`.
+    sector: Option<(f32, f32)>,
 }
 
 impl Scout {
     pub fn new(unit: EntityId, home: Vec2) -> Self {
-        Self { unit, home, target: None, stuck: 0, best: f32::INFINITY, skip: Vec::new() }
+        Self { unit, home, target: None, stuck: 0, best: f32::INFINITY, skip: Vec::new(), sector: None }
+    }
+
+    /// Scouts only the sector round `angle` (± `half`), seen from home; a new target now.
+    pub fn set_sector(&mut self, angle: f32, half: f32) {
+        self.sector = Some((angle, half));
+        self.target = None;
     }
 
     pub fn tick(&mut self, w: &World, out: &mut Cmds) -> Status {
@@ -52,6 +60,13 @@ impl Scout {
                     continue;
                 }
                 let c = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                if let Some((a, half)) = self.sector {
+                    let d = c - self.home;
+                    let off = (d.y.atan2(d.x) - a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+                    if off.abs() > half {
+                        continue;
+                    }
+                }
                 let s = c.distance(u.pos) + c.distance(self.home);
                 if best.is_none_or(|(_, b)| s < b) {
                     best = Some(((x, y), s));

@@ -70,7 +70,7 @@ fn record(seed: u64, vils: usize, dat: Option<&aoe_assets::DatFile>) -> String {
     for f in 0..30 * 30 * 60u32 {
         let now = std::mem::take(&mut cmds);
         w.step(&now);
-        let st = sk.tick(&w, &mut cmds);
+        let st = sk.tick(&mut w, &mut cmds);
         if f % 30 == 0 || st != Status::Running {
             let now = fog(&w);
             let diff: Vec<String> = last.iter().zip(&now).enumerate().filter(|(_, (a, b))| a != b).map(|(i, (_, b))| format!("{i},{b}")).collect();
@@ -112,8 +112,10 @@ fn record(seed: u64, vils: usize, dat: Option<&aoe_assets::DatFile>) -> String {
                 logs.join(",")
             ));
         }
+        if tool.is_none() && w.player(P1).age == Age::Tool {
+            tool = Some(f / 30);
+        }
         if st != Status::Running {
-            tool = (st == Status::Done).then_some(f / 30);
             break;
         }
     }

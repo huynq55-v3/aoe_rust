@@ -211,6 +211,21 @@ struct Slot {
     prev_carry: f32,
     delivered: f32,
     secs: f32,
+    /// Why the slot ended (`HuntCtl`).
+    end: Option<HuntEnd>,
+}
+
+/// Why a hunter's job on its gazelle ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HuntEnd {
+    /// Carcass eaten up and delivered.
+    Finished,
+    /// Not seen for 30 s at the last seen spot, or the engine kept it on other food, or stuck.
+    Lost,
+    /// Cornered too far from home: left.
+    Dropped,
+    /// The villager died.
+    Dead,
 }
 
 #[derive(Clone, Copy)]
@@ -1057,6 +1072,37 @@ impl One {
     /// Rewards per slot (0 for slots not hunting this step), slots that ended this step, and
     /// whether the episode is done.
     fn step(&mut self, acts: &[usize]) -> ([f32; SLOTS], [bool; SLOTS], bool) {
+        let (cmds, mut throwing, was_active) = self.decide(acts);
+        // STATE_DEBUG=slot,t0,t1: every frame of that slot's villager in those seconds.
+        let sd: Option<(usize, u32, u32)> = std::env::var("STATE_DEBUG").ok().and_then(|v| {
+            let x: Vec<u32> = v.split(',').filter_map(|p| p.parse().ok()).collect();
+            (x.len() == 3).then(|| (x[0] as usize, x[1], x[2]))
+        });
+        let sd = sd.filter(|&(_, t0, t1)| self.t >= t0 && self.t <= t1);
+        if let Some((s, _, _)) = sd {
+            if let Some(id) = self.slots[s].vil {
+                eprintln!("t{} slot{s} cmds {:?}", self.t, cmds.iter().filter(|c| format!("{:?}", c.1).contains(&format!("{id:?},")) || format!("{:?}", c.1).contains(&format!("{id:?}]"))).collect::<Vec<_>>());
+            }
+        }
+        let mut stop: Vec<EntityId> = Vec::new();
+        for k in 0..FRAME_SKIP {
+            let any = !stop.is_empty();
+            let halt = [(P1, Command::Stop { units: std::mem::take(&mut stop) })];
+            self.world.step(if k == 0 { &cmds } else if any { &halt } else { &[] });
+            stop.extend(self.hits(&mut throwing));
+
+            if let Some((s, _, _)) = sd
+                && let Some(e) = self.slots[s].vil.and_then(|id| self.world.entity(id))
+            {
+                eprintln!("  f{k} pos {:.2?} {:?} phase {:?} timer {:.2} carry {:.1} path {}", e.pos, e.state, e.gather_phase, e.action_timer, e.carry_amount, e.path.len());
+            }
+        }
+        self.account(&was_active)
+    }
+
+    /// The commands of one decision (a second) from the slots' actions, the villagers
+    /// throwing a spear's way with their gazelle's hp (`hits`), and which slots were active.
+    fn decide(&mut self, acts: &[usize]) -> (Vec<(PlayerId, Command)>, Vec<(usize, f32)>, Vec<bool>) {
         let was_active: Vec<bool> = self.slots.iter().map(|s| s.active).collect();
         let mut cmds = Vec::new();
         if !self.stops.is_empty() {
@@ -1257,45 +1303,34 @@ impl One {
                 self.slots[s].last_pos = self.world.entities[i].pos;
             }
         }
-        // STATE_DEBUG=slot,t0,t1: every frame of that slot's villager in those seconds.
-        let sd: Option<(usize, u32, u32)> = std::env::var("STATE_DEBUG").ok().and_then(|v| {
-            let x: Vec<u32> = v.split(',').filter_map(|p| p.parse().ok()).collect();
-            (x.len() == 3).then(|| (x[0] as usize, x[1], x[2]))
-        });
-        let sd = sd.filter(|&(_, t0, t1)| self.t >= t0 && self.t <= t1);
-        if let Some((s, _, _)) = sd {
-            if let Some(id) = self.slots[s].vil {
-                eprintln!("t{} slot{s} cmds {:?}", self.t, cmds.iter().filter(|c| format!("{:?}", c.1).contains(&format!("{id:?},")) || format!("{:?}", c.1).contains(&format!("{id:?}]"))).collect::<Vec<_>>());
-            }
-        }
         // Villagers throwing a spear's way (`Plan::spear`), with their gazelle's hp: stopped the
         // frame it hits, so only one spear flies.
-        let mut throwing: Vec<(usize, f32)> = (0..SLOTS)
+        let throwing: Vec<(usize, f32)> = (0..SLOTS)
             .filter(|&s| self.slots[s].push.on && self.slots[s].plan.is_some_and(|p| p.spear && p.staged && !p.hit))
             .filter_map(|s| self.target_idx(s).map(|i| (s, self.world.entities[i].hp)))
             .collect();
-        let mut stop: Vec<EntityId> = Vec::new();
-        for k in 0..FRAME_SKIP {
-            let any = !stop.is_empty();
-            let halt = [(P1, Command::Stop { units: std::mem::take(&mut stop) })];
-            self.world.step(if k == 0 { &cmds } else if any { &halt } else { &[] });
-            throwing.retain(|&(s, hp)| {
-                let hit = self.target_idx(s).is_none_or(|i| self.world.entities[i].hp < hp);
-                if hit {
-                    if let Some(p) = self.slots[s].plan.as_mut() {
-                        p.hit = true;
-                    }
-                    stop.extend(self.slots[s].vil);
-                }
-                !hit
-            });
+        (cmds, throwing, was_active)
+    }
 
-            if let Some((s, _, _)) = sd
-                && let Some(e) = self.slots[s].vil.and_then(|id| self.world.entity(id))
-            {
-                eprintln!("  f{k} pos {:.2?} {:?} phase {:?} timer {:.2} carry {:.1} path {}", e.pos, e.state, e.gather_phase, e.action_timer, e.carry_amount, e.path.len());
+    /// After a frame: the throwing villagers whose gazelle was hit (to stop, so only one
+    /// spear flies); they leave `throwing`.
+    fn hits(&mut self, throwing: &mut Vec<(usize, f32)>) -> Vec<EntityId> {
+        let mut stop = Vec::new();
+        throwing.retain(|&(s, hp)| {
+            let hit = self.target_idx(s).is_none_or(|i| self.world.entities[i].hp < hp);
+            if hit {
+                if let Some(p) = self.slots[s].plan.as_mut() {
+                    p.hit = true;
+                }
+                stop.extend(self.slots[s].vil);
             }
-        }
+            !hit
+        });
+        stop
+    }
+
+    /// After the decision's frames: deliveries, slots that ended, rewards.
+    fn account(&mut self, was_active: &[bool]) -> ([f32; SLOTS], [bool; SLOTS], bool) {
         self.t += 1;
         let dt = FRAME_SKIP as f32 / 30.0;
         let mut own = [0.0f32; SLOTS];
@@ -1350,6 +1385,15 @@ impl One {
             if finished || lost || dropped || me.is_none() {
                 sl.active = false;
                 sl.ended = true;
+                sl.end = Some(if me.is_none() {
+                    HuntEnd::Dead
+                } else if finished {
+                    HuntEnd::Finished
+                } else if lost {
+                    HuntEnd::Lost
+                } else {
+                    HuntEnd::Dropped
+                });
                 if let Some(id) = sl.vil {
                     self.stops.push(id);
                 }
@@ -1383,6 +1427,107 @@ impl One {
             ended_now[s] = was_active[s] && !self.slots[s].active;
         }
         (r, ended_now, done)
+    }
+}
+
+/// The hunting of this env run on a world it does not own, for `skills::gazelle`: up to
+/// `SLOTS` hunters, each on a gazelle, driven by the push script (`push_group`) with the
+/// planner, exactly as in the env. `tick` once a frame: every `FRAME_SKIP` frames it
+/// accounts for the last decision and takes the next; in between it stops a villager the
+/// frame its spear hits. The world is swapped into the env's state for the call (no copy).
+pub struct HuntCtl {
+    one: One,
+    frame: u32,
+    pending: Option<(Vec<bool>, Vec<(usize, f32)>)>,
+    /// A slot was assigned since the last decision: its target's walk home is found first.
+    fresh: bool,
+}
+
+impl HuntCtl {
+    pub fn new(w: &World) -> Self {
+        let tc = w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::TownCenter).map_or(Vec2::ZERO, |e| e.pos);
+        let one = One { world: w.clone(), slots: vec![Slot::default(); SLOTS], tc, t: 0, ret: 0.0, rng: Rng::new(0), oc: GroupOutcome::default(), stops: Vec::new() };
+        Self { one, frame: 0, pending: None, fresh: false }
+    }
+
+    /// A free slot (none ever used, or one that ended), if any.
+    pub fn free_slot(&self) -> Option<usize> {
+        (0..SLOTS).find(|&s| self.one.slots[s].vil.is_none() || self.one.slots[s].ended)
+    }
+
+    /// Slot `s` hunts gazelle `g` with villager `v` from the next decision on.
+    pub fn assign(&mut self, w: &World, s: usize, v: EntityId, g: EntityId) {
+        let gp = w.entity(g).map_or(Vec2::ZERO, |e| e.pos);
+        self.one.slots[s] = Slot { vil: Some(v), target: Some(g), join: self.one.t, last_seen: gp, last_pos: gp, ..Default::default() };
+        self.one.slots[s].active = true;
+        self.fresh = true;
+    }
+
+    /// (villager, gazelle) of the slots hunting.
+    pub fn hunting(&self) -> Vec<(EntityId, EntityId)> {
+        self.one.slots.iter().filter(|s| s.vil.is_some() && !s.ended).filter_map(|s| Some((s.vil?, s.target?))).collect()
+    }
+
+    /// Food delivered so far by all slots.
+    pub fn delivered(&self) -> f32 {
+        self.one.slots.iter().map(|s| s.delivered).sum()
+    }
+
+    /// Once a frame. Returns the slots that ended this frame: (slot, villager, gazelle, why);
+    /// their villagers have been stopped.
+    pub fn tick(&mut self, w: &mut World, out: &mut Vec<(PlayerId, Command)>) -> Vec<(usize, EntityId, EntityId, HuntEnd)> {
+        std::mem::swap(&mut self.one.world, w);
+        let ended = self.tick_inner(out);
+        std::mem::swap(&mut self.one.world, w);
+        ended
+    }
+
+    fn tick_inner(&mut self, out: &mut Vec<(PlayerId, Command)>) -> Vec<(usize, EntityId, EntityId, HuntEnd)> {
+        let mut ended = Vec::new();
+        if let Some((_, throwing)) = self.pending.as_mut() {
+            let mut t = std::mem::take(throwing);
+            let stop = self.one.hits(&mut t);
+            if let Some((_, th)) = self.pending.as_mut() {
+                *th = t;
+            }
+            if !stop.is_empty() {
+                out.push((P1, Command::Stop { units: stop }));
+            }
+        }
+        if self.frame % FRAME_SKIP == 0 {
+            if let Some((was_active, _)) = self.pending.take() {
+                let before: Vec<bool> = self.one.slots.iter().map(|s| s.ended).collect();
+                self.one.account(&was_active);
+                for s in 0..SLOTS {
+                    let sl = &self.one.slots[s];
+                    if sl.ended && !before[s] {
+                        ended.push((s, sl.vil.unwrap(), sl.target.unwrap(), sl.end.unwrap_or(HuntEnd::Lost)));
+                    }
+                }
+                if !self.one.stops.is_empty() {
+                    out.push((P1, Command::Stop { units: std::mem::take(&mut self.one.stops) }));
+                }
+            }
+            if self.fresh {
+                self.fresh = false;
+                self.one.refresh_ways();
+            }
+            if self.one.slots.iter().any(|s| s.active) {
+                let mut acts = vec![0; SLOTS];
+                let (mut obs, mut mask) = (vec![0.0; OBS], vec![false; ACT]);
+                for (s, a) in acts.iter_mut().enumerate() {
+                    if self.one.slots[s].active {
+                        self.one.write(s, &mut obs, &mut mask);
+                        *a = push_group(&obs, &mask);
+                    }
+                }
+                let (cmds, throwing, was_active) = self.one.decide(&acts);
+                out.extend(cmds);
+                self.pending = Some((was_active, throwing));
+            }
+        }
+        self.frame += 1;
+        ended
     }
 }
 

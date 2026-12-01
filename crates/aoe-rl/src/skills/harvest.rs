@@ -68,6 +68,12 @@ fn rect_dist(p: Vec2, tl: (i32, i32), fp: (i32, i32)) -> f32 {
     p.distance(p.clamp(lo, hi))
 }
 
+/// How far from a source a `site` next to it reaches: its footprint plus a tile.
+fn fp_reach(site: UnitKind) -> i32 {
+    let fp = site.footprint();
+    fp.0.max(fp.1) + 1
+}
+
 /// The `site` spot with the shortest walks from `sources`, or None (nothing accepted).
 pub fn site_spot(w: &World, site: UnitKind, sources: &[Vec2]) -> Option<(i32, i32)> {
     let fp = site.footprint();
@@ -116,6 +122,11 @@ pub struct Harvest {
     /// Frames since the Build command (the foundation appears the next frame when the
     /// engine takes it, `bench_house`).
     since_build: u32,
+    /// Sources a villager of the group has stood by (within half its sight).
+    visited: Vec<EntityId>,
+    /// Where the first source stood (trees are cut from round it; kept, since a tree cut
+    /// down leaves the world: looked up, it fell back to (0, 0), the map's corner).
+    anchor: Vec2,
 }
 
 impl Harvest {
@@ -141,6 +152,8 @@ impl Harvest {
             delivered: 0.0,
             carry: vec![0.0; vils.len()],
             since_build: 0,
+            visited: Vec::new(),
+            anchor: w.entity(first).map_or(Vec2::ZERO, |e| e.pos),
         }
     }
 
@@ -157,6 +170,16 @@ impl Harvest {
         if let Some(i) = self.vils.iter().position(|&u| u == v) {
             self.vils.remove(i);
             self.carry.remove(i);
+        }
+    }
+
+    /// A group made without a site of its own builds one now (placed by `site_spot`, by
+    /// its sources), unless it has one or found no spot before.
+    pub fn want_site(&mut self) {
+        if !self.build && self.site.is_none() && !self.no_spot {
+            self.build = true;
+            self.phase = Phase::Go;
+            self.sent = false;
         }
     }
 
@@ -215,8 +238,7 @@ impl Harvest {
         if self.kind != UnitKind::Tree {
             return self.live(w).collect();
         }
-        let Some(&first) = self.sources.first() else { return Vec::new() };
-        let anchor = w.entity(first).map_or(Vec2::ZERO, |e| e.pos);
+        let anchor = self.anchor;
         let mut all: Vec<&aoe_core::Entity> = w
             .entities
             .iter()
@@ -270,7 +292,35 @@ impl Harvest {
                     self.assign(w, &vils, &pos, out);
                     return Status::Running;
                 }
-                if let Some(tl) = site_spot(w, site, &pos) {
+                // Placed once the ground round every source (as far as a site next to it
+                // could reach) is explored, so the spot can be next to them (map 8: bushes
+                // on a slope, the only flat ground on their far side).
+                // Or once every source has had a villager by it (ground behind obstacles
+                // or at the map's edge may never be seen).
+                let sight = w.stats_for(P1).get(UnitKind::Villager).los;
+                let srcs: Vec<(EntityId, Vec2)> = self.open_sources(w, vils.len()).iter().map(|b| (b.id, b.pos)).collect();
+                for (id, p) in srcs {
+                    if !self.visited.contains(&id) && vils.iter().filter_map(|&v| w.entity(v)).any(|v| v.pos.distance(p) <= sight * 0.5) {
+                        self.visited.push(id);
+                    }
+                }
+                let all_visited = self.open_sources(w, vils.len()).iter().all(|b| self.visited.contains(&b.id));
+                let reach = fp_reach(site);
+                let there = all_visited || pos.iter().all(|b| {
+                    let (bx, by) = (b.x.floor() as i32, b.y.floor() as i32);
+                    (-reach..=reach).all(|dy| (-reach..=reach).all(|dx| !w.map.is_in_bounds(bx + dx, by + dy) || w.view_state(P1, bx + dx, by + dy) != aoe_core::FogState::Unexplored))
+                });
+                // Or a spot already seen right by a source (a tile from it).
+                let spot = site_spot(w, site, &pos);
+                let by = spot.is_some_and(|tl| pos.iter().any(|&b| rect_dist(b, tl, site.footprint()) <= 1.0));
+                // (Bushes only: by trees the spot is placed at once, as before; the trees
+                // cut change all the time, so "all visited" never holds there.)
+                if self.kind == UnitKind::BerryBush && !there && !by {
+                    // Meanwhile they gather (so they walk to the sources).
+                    self.assign(w, &vils, &pos, out);
+                    return Status::Running;
+                }
+                if let Some(tl) = spot {
                     self.tile = Some(tl);
                     self.phase = Phase::Build;
                     self.since_build = 0;

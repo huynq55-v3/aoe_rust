@@ -45,6 +45,8 @@ pub struct ElephantHunt {
     started: bool,
     /// The elephant gave up the chase: hunted where it stands.
     pub gave_up: bool,
+    /// The lurer stands, waiting for the elephant to catch up.
+    holding: bool,
 }
 
 impl ElephantHunt {
@@ -69,6 +71,7 @@ impl ElephantHunt {
             calm: 0,
             started: false,
             gave_up: false,
+            holding: false,
         })
     }
 
@@ -123,6 +126,20 @@ impl ElephantHunt {
                 let near = self.waiters.iter().filter_map(|&v| w.entity(v)).any(|v| v.pos.distance(e.pos) <= sight);
                 if near || e.pos.distance(self.wait_at) <= sight {
                     return self.all_hunt(&units, out);
+                }
+                // The lurer is faster than the elephant: it waits when it is about to leave
+                // the elephant's sight (else the elephant gives up and walks home), and goes
+                // on once it is a tile closer again.
+                if let Some(l) = w.entity(self.lurer).filter(|_| units.contains(&self.lurer)) {
+                    let gap = l.pos.distance(e.pos);
+                    if !self.holding && gap >= sight - 1.0 {
+                        self.holding = true;
+                        out.push((P1, Command::Stop { units: vec![self.lurer] }));
+                    } else if self.holding && gap <= sight - 2.0 {
+                        self.holding = false;
+                        let back = self.wait_at + (self.wait_at - e.pos).normalize_or_zero();
+                        out.push((P1, Command::Move { units: vec![self.lurer], target: back }));
+                    }
                 }
                 self.calm = if e.wildlife_aggro.is_none() { self.calm + 1 } else { 0 };
                 if self.calm >= aoe_core::types::TICK_RATE as u32 {
