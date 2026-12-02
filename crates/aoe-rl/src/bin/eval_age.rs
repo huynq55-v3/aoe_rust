@@ -5,7 +5,7 @@
 //!       [--maps 32] [--n 24] [--model target/age_model.bpk] [--sampled]
 
 use aoe_core::UnitKind;
-use aoe_rl::envs::age_up::{GRID, GRID_C, Game, MASK_LEN, N_VERBS, OBS, SCALAR_OBS, Verb};
+use aoe_rl::envs::age_up::{GRID, GRID_C, Game, MASK_LEN, N_VERBS, OBS, SCALAR_OBS, SIDES, Verb};
 use aoe_rl::ppo::PpoConfig;
 use aoe_rl::spatial_ppo::SpatialPpo;
 use burn::module::Module;
@@ -41,22 +41,24 @@ fn play(games: &mut [Game], mut ppo: Option<&mut SpatialPpo>, greedy: bool) {
     }
 }
 
+/// Both sides of every game count (2 per map); deaths are side 0's only.
 fn report(name: &str, games: &[Game]) {
-    let n = games.len() as f32;
-    let times: Vec<f32> = games.iter().filter_map(|g| g.tool).collect();
+    let sides: Vec<&aoe_rl::envs::age_up::Side> = games.iter().flat_map(|g| g.sides.iter()).collect();
+    let n = sides.len() as f32;
+    let times: Vec<f32> = sides.iter().filter_map(|s| s.tool).collect();
     let mut sorted = times.clone();
     sorted.sort_by(f32::total_cmp);
-    let bs_mean = games
+    let bs_mean = sides
         .iter()
-        .map(|g| g.belief.own_buildings().filter(|e| e.kind == UnitKind::StoragePit).count() as f32)
+        .map(|s| s.belief.own_buildings().filter(|e| e.kind == UnitKind::StoragePit).count() as f32)
         .sum::<f32>()
         / n;
-    let bg_mean = games
+    let bg_mean = sides
         .iter()
-        .map(|g| g.belief.own_buildings().filter(|e| e.kind == UnitKind::Granary).count() as f32)
+        .map(|s| s.belief.own_buildings().filter(|e| e.kind == UnitKind::Granary).count() as f32)
         .sum::<f32>()
         / n;
-    let lures = |g: &Game| g.sk.log.iter().filter(|l| l.contains("elephant lure")).count();
+    let lures = |g: &Game| g.sides[0].sk.log.iter().filter(|l| l.contains("elephant lure")).count();
     let lured_maps = games.iter().filter(|g| lures(g) > 0).count();
     let all_lures: usize = games.iter().map(lures).sum();
     let deaths: usize = games.iter().map(|g| g.deaths.len()).sum();
@@ -65,22 +67,22 @@ fn report(name: &str, games: &[Game]) {
     let el_job: usize = games.iter().map(|g| g.deaths.iter().filter(|d| d.1 == "elephant").count()).sum();
     let maps_el_death = games.iter().filter(|g| g.deaths.iter().any(|d| d.2 == Some(aoe_core::UnitKind::Elephant) || d.1 == "elephant")).count();
     println!(
-        "{name}: Tool Age on {}/{} maps, time mean {} median {} (best {}, worst {}), food mean {:.0}, BS {:.2}, BG {:.2}",
+        "{name} (both sides): Tool Age on {}/{} map-sides, time mean {} median {} (best {}, worst {}), food mean {:.0}, BS {:.2}, BG {:.2}",
         times.len(),
-        games.len(),
+        sides.len(),
         mmss(times.iter().sum::<f32>() / times.len().max(1) as f32),
         mmss(sorted.get(sorted.len() / 2).copied().unwrap_or(0.0)),
         mmss(sorted.first().copied().unwrap_or(0.0)),
         mmss(sorted.last().copied().unwrap_or(0.0)),
-        games.iter().map(|g| g.food).sum::<f32>() / n,
+        sides.iter().map(|s| s.food).sum::<f32>() / n,
         bs_mean,
         bg_mean
     );
     println!(
-        "  elephant lures: {all_lures} on {lured_maps}/{} maps ({:.2} per map); villager deaths {deaths} ({:.2}/map): next to an elephant {by_el}, lion {by_lion}, job 'elephant' {el_job}; maps with an elephant death {maps_el_death}/{}; deaths per lure {:.2}",
+        "  side 0 only: elephant lures: {all_lures} on {lured_maps}/{} maps ({:.2} per map); villager deaths {deaths} ({:.2}/map): next to an elephant {by_el}, lion {by_lion}, job 'elephant' {el_job}; maps with an elephant death {maps_el_death}/{}; deaths per lure {:.2}",
         games.len(),
-        all_lures as f32 / n,
-        deaths as f32 / n,
+        all_lures as f32 / games.len() as f32,
+        deaths as f32 / games.len() as f32,
         games.len(),
         if all_lures > 0 { by_el.max(el_job) as f32 / all_lures as f32 } else { 0.0 }
     );
@@ -110,7 +112,7 @@ fn main() {
         seeds
             .par_iter()
             .map(|&s| {
-                let mut g = Game::new(s, n, None, dat.as_ref());
+                let mut g = Game::new(s, n, [None; SIDES], dat.as_ref());
                 g.track_deaths = true;
                 g
             })
@@ -127,10 +129,13 @@ fn main() {
         Verb::BuildBG as usize,
         Device::flex(),
     );
-    let loaded = ppo.model().clone().load_file(model.trim_end_matches(".bpk"));
-    ppo.set_model(loaded);
+    let script_only = args.iter().any(|a| a == "--script-only");
+    if !script_only {
+        let loaded = ppo.model().clone().load_file(model.trim_end_matches(".bpk"));
+        ppo.set_model(loaded);
+    }
     let t0 = std::time::Instant::now();
-    if !args.iter().any(|a| a == "--script-only") {
+    if !script_only {
         let mut pol = new_games();
         play(&mut pol, Some(&mut ppo), greedy);
         report(&format!("policy ({}, {model})", if greedy { "greedy" } else { "sampled" }), &pol);

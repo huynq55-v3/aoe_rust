@@ -12,7 +12,7 @@
 
 use aoe_core::UnitKind;
 use aoe_rl::envs::age_up::{
-    AsyncAgeEnv, Base, GRID, GRID_C, Game, MASK_LEN, N_VERBS, OBS, SCALAR_OBS, SpatialAction, Verb,
+    AsyncAgeEnv, Base, GRID, GRID_C, Game, MASK_LEN, N_VERBS, OBS, SCALAR_OBS, SIDES, SpatialAction, Verb,
 };
 use aoe_rl::ppo::PpoConfig;
 use aoe_rl::spatial_ppo::SpatialPpo;
@@ -44,7 +44,7 @@ fn eval(
     greedy: bool,
     dat: Option<&aoe_assets::DatFile>,
 ) -> (Vec<Res>, [usize; N_VERBS]) {
-    let mut games: Vec<Game> = seeds.par_iter().map(|&s| Game::new(s, n, None, dat)).collect();
+    let mut games: Vec<Game> = seeds.par_iter().map(|&s| Game::new(s, n, [None; SIDES], dat)).collect();
     let mut hist = [0usize; N_VERBS];
     loop {
         let live: Vec<usize> = (0..games.len()).filter(|&i| !games[i].done).collect();
@@ -62,12 +62,15 @@ fn eval(
         let mut refs: Vec<&mut Game> = games.iter_mut().filter(|g| !g.done).collect();
         refs.par_iter_mut().zip(a.par_iter()).for_each(|(g, &x)| g.act(x));
     }
+    // One result per (map, side), in map order then side order (as `side_base`).
     let out = games
         .iter()
-        .map(|g| {
-            let bs = g.belief.own_buildings().filter(|e| e.kind == UnitKind::StoragePit).count();
-            let bg = g.belief.own_buildings().filter(|e| e.kind == UnitKind::Granary).count();
-            (g.seed, g.tool, g.food, g.idle as f32 / 30.0, g.steps, bs, bg)
+        .flat_map(|g| {
+            g.sides.iter().map(move |sd| {
+                let bs = sd.belief.own_buildings().filter(|e| e.kind == UnitKind::StoragePit).count();
+                let bg = sd.belief.own_buildings().filter(|e| e.kind == UnitKind::Granary).count();
+                (g.seed, sd.tool, sd.food, sd.idle as f32 / 30.0, sd.steps, bs, bg)
+            })
         })
         .collect();
     (out, hist)
@@ -92,8 +95,8 @@ fn main() {
         hub
     });
     let map_tag = std::env::var("AGE_MAP").map(|m| format!("_{m}")).unwrap_or_else(|_| "_hill".into());
-    let base_path = format!("target/age_base_{tag}{map_tag}.csv");
-    let bc_path = format!("target/age_bc_{tag}{map_tag}.bin");
+    let base_path = format!("target/age_base_{tag}{map_tag}_2p.csv");
+    let bc_path = format!("target/age_bc_{tag}{map_tag}_2p.bin");
     let t_all = Instant::now();
 
     // 1. Script baselines and BC samples.
@@ -117,7 +120,10 @@ fn main() {
         aoe_rl::envs::age_up::Samples::default()
     };
     base.fill(&base_path, &eval_pairs, dat.as_ref());
-    let ev_base: Vec<f32> = eval_seeds.iter().map(|&s| base.times[&(s, EVAL_N)]).collect();
+    // Per (map, side), as `eval` returns its results.
+    let side_base = |m: &std::collections::HashMap<(u64, usize), [f32; SIDES]>| -> Vec<f32> { eval_seeds.iter().flat_map(|&s| m[&(s, EVAL_N)]).collect() };
+    let ev_base: Vec<f32> = side_base(&base.times);
+    let ev_n = ev_base.len() as f32;
     println!(
         "script: eval maps mean {:.0} s; {} BC samples ({:.1} min)",
         ev_base.iter().sum::<f32>() / ev_base.len() as f32,
@@ -125,12 +131,11 @@ fn main() {
         t_all.elapsed().as_secs_f64() / 60.0
     );
 
-    let ev_food: Vec<f32> = eval_seeds.iter().map(|&s| base.food[&(s, EVAL_N)]).collect();
+    let ev_food = side_base(&base.food);
     println!(
-        "script on the eval maps: food >= 500 at Tool Age on {}/32, food mean {:.0}, idle {:.0} villager-s per game",
-        ev_food.iter().filter(|&&f| f >= aoe_rl::envs::age_up::FOOD_GOAL).count(),
-        ev_food.iter().sum::<f32>() / 32.0,
-        eval_seeds.iter().map(|&s| base.idle[&(s, EVAL_N)]).sum::<f32>() / 32.0
+        "script on the eval maps (both sides): food at the click mean {:.0}, idle {:.0} villager-s per side",
+        ev_food.iter().sum::<f32>() / ev_n,
+        side_base(&base.idle).iter().sum::<f32>() / ev_n
     );
     if args.iter().any(|a| a == "--script-only") {
         return;
@@ -173,7 +178,7 @@ fn main() {
     let vf_warm: usize = arg(&args, "--vf-warm", 10);
 
     let no_eval = args.iter().any(|a| a == "--no-eval");
-    let train_base: std::collections::HashMap<(u64, usize), f32> =
+    let train_base: std::collections::HashMap<(u64, usize), [f32; SIDES]> =
         base.times.iter().filter(|(k, _)| train_seeds.contains(&k.0)).map(|(k, v)| (*k, *v)).collect();
     if !no_eval && !args.iter().any(|a| a == "--skip-pre-eval") {
         if let Some(hub) = &stream {
@@ -182,13 +187,13 @@ fn main() {
         let (before, _) = eval(&mut ppo, &eval_seeds, EVAL_N, true, dat.as_ref());
         let d0: Vec<f32> = before.iter().zip(&ev_base).map(|(r, b)| r.1.unwrap_or(1800.0) - b).collect();
         println!(
-            "before PPO (greedy): {:+.1} s vs script ({} of 32 slower); food >= 500 on {}/32; BS {:.2} BG {:.2}; {:.0} choices",
-            d0.iter().sum::<f32>() / 32.0,
+            "before PPO (greedy, both sides): {:+.1} s vs script ({} of {ev_n} slower); food >= 500 on {}/{ev_n}; BS {:.2} BG {:.2}; {:.0} choices",
+            d0.iter().sum::<f32>() / ev_n,
             d0.iter().filter(|&&d| d > 0.5).count(),
             before.iter().filter(|r| r.1.is_some() && r.2 >= aoe_rl::envs::age_up::FOOD_GOAL).count(),
-            before.iter().map(|r| r.5 as f32).sum::<f32>() / 32.0,
-            before.iter().map(|r| r.6 as f32).sum::<f32>() / 32.0,
-            before.iter().map(|r| r.4 as f32).sum::<f32>() / 32.0
+            before.iter().map(|r| r.5 as f32).sum::<f32>() / ev_n,
+            before.iter().map(|r| r.6 as f32).sum::<f32>() / ev_n,
+            before.iter().map(|r| r.4 as f32).sum::<f32>() / ev_n
         );
     }
 
@@ -290,17 +295,17 @@ fn main() {
             let (res, hist) = eval(&mut ppo, &eval_seeds, EVAL_N, greedy, dat.as_ref());
             let d: Vec<f32> = res.iter().zip(&ev_base).map(|(r, b)| r.1.unwrap_or(1800.0) - b).collect();
             let per: Vec<String> = res.iter().zip(&d).map(|(r, d)| format!("{}:{d:+.0}/{:.0}", r.0, r.2)).collect();
-            let choices = res.iter().map(|r| r.4 as f32).sum::<f32>() / 32.0;
-            let bs_mean = res.iter().map(|r| r.5 as f32).sum::<f32>() / 32.0;
-            let bg_mean = res.iter().map(|r| r.6 as f32).sum::<f32>() / 32.0;
+            let choices = res.iter().map(|r| r.4 as f32).sum::<f32>() / ev_n;
+            let bs_mean = res.iter().map(|r| r.5 as f32).sum::<f32>() / ev_n;
+            let bg_mean = res.iter().map(|r| r.6 as f32).sum::<f32>() / ev_n;
             let food_ok = res.iter().filter(|r| r.1.is_some() && r.2 >= aoe_rl::envs::age_up::FOOD_GOAL).count();
             let idle = res.iter().map(|r| r.3).sum::<f32>() / res.len() as f32;
             let tot = hist.iter().sum::<usize>().max(1) as f32;
             let mix: Vec<String> = Verb::NAMES.iter().zip(&hist).map(|(nm, &h)| format!("{nm} {:.0}%", h as f32 / tot * 100.0)).collect();
             println!(
-                "EVAL {}: {:+.1} s vs script (faster {}, slower {} of 32); food >= 500 on {food_ok}/32; BS {bs_mean:.2} BG {bg_mean:.2}; idle {idle:.0}s; {choices:.0} choices; per map (s/food): {}; verbs: {}",
+                "EVAL {}: {:+.1} s vs script (faster {}, slower {} of {ev_n} map-sides); food >= 500 on {food_ok}/{ev_n}; BS {bs_mean:.2} BG {bg_mean:.2}; idle {idle:.0}s; {choices:.0} choices; per map (s/food): {}; verbs: {}",
                 if greedy { "greedy" } else { "sampled" },
-                d.iter().sum::<f32>() / 32.0,
+                d.iter().sum::<f32>() / ev_n,
                 d.iter().filter(|&&x| x < -0.5).count(),
                 d.iter().filter(|&&x| x > 0.5).count(),
                 per.join(" "),

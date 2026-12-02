@@ -215,19 +215,27 @@ impl StreamHub {
             }
         }
         let mut idle_vils = 0usize;
+        let (mut vils1, mut vils2) = (0usize, 0usize);
+        // Side 0's villagers by job; the other side's villagers as "enemy".
         let units: Vec<String> = w
             .entities
             .iter()
-            .filter(|e| e.owner == P1 && e.kind == UnitKind::Villager && !e.is_dying() && e.hp > 0.0)
+            .filter(|e| !e.owner.is_gaia() && e.kind == UnitKind::Villager && !e.is_dying() && e.hp > 0.0)
             .map(|e| {
-                if matches!(e.state, EntityState::Idle) {
-                    idle_vils += 1;
+                let mine = e.owner == P1;
+                if mine {
+                    vils1 += 1;
+                    if matches!(e.state, EntityState::Idle) {
+                        idle_vils += 1;
+                    }
+                } else {
+                    vils2 += 1;
                 }
                 format!(
                     "[{:.2},{:.2},\"{}\",{:.0},{:.2},{}]",
                     e.pos.x,
                     e.pos.y,
-                    sk.job_of(e.id),
+                    if mine { sk.job_of(e.id) } else { "enemy" },
                     e.carry_amount,
                     e.hp / e.max_hp.max(1.0),
                     e.id.0
@@ -238,12 +246,18 @@ impl StreamHub {
             .entities
             .iter()
             .enumerate()
-            .filter(|(_, e)| !e.is_dying() && (e.owner == P1 || e.owner.is_gaia()))
-            .filter(|(i, e)| e.owner == P1 || w.shown_to(P1, *i))
+            .filter(|(_, e)| !e.is_dying() && (e.owner.is_gaia() || e.kind.is_building()))
+            .filter(|(i, e)| !e.owner.is_gaia() || w.shown_to(P1, *i))
             .filter(|(_, e)| !(e.kind == UnitKind::BerryBush && e.resource_left <= 0.0))
             .filter_map(|(_, e)| {
                 let k = kind_tag(e.kind)?;
-                let k = if e.is_carcass { "carcass" } else { k };
+                let k = if e.is_carcass {
+                    "carcass"
+                } else if !e.owner.is_gaia() && e.owner != P1 {
+                    "enemy"
+                } else {
+                    k
+                };
                 Some(format!(
                     "[\"{k}\",{:.2},{:.2},{},{}]",
                     e.pos.x,
@@ -280,18 +294,19 @@ impl StreamHub {
         };
         let p = w.player(P1);
         let r = p.resources;
+        let p2 = w.players.iter().find(|q| !q.id.is_gaia() && q.id != P1);
+        let p2_json = p2.map_or("null".to_string(), |q| format!("[{:.0},{:.0},{vils2}]", q.resources.food, q.resources.wood));
         let age = if p.age == Age::Tool { 2 } else if p.researching_age.is_some() { 1 } else { 0 };
         let tool = sk.tool_at.map_or("null".to_string(), |t| (t / 30).to_string());
         let clicked = sk.clicked_at.map_or("null".to_string(), |t| (t / 30).to_string());
         let fog_json = if with_fog { format!("\"{fog}\"") } else { "null".to_string() };
         let payload = format!(
-            "event: frame\ndata: {{\"env\":{env},\"game_id\":{game_id},\"t\":{},\"food\":{:.0},\"wood\":{:.0},\"pop\":{},\"cap\":{},\"age\":{age},\"tool\":{tool},\"clicked\":{clicked},\"vils_alive\":{},\"idle\":{idle_vils},\"u\":[{}],\"o\":[{}],\"fog\":{fog_json},\"log\":[{}],\"act\":{act_json}}}\n\n",
+            "event: frame\ndata: {{\"env\":{env},\"game_id\":{game_id},\"t\":{},\"food\":{:.0},\"wood\":{:.0},\"pop\":{},\"cap\":{},\"age\":{age},\"tool\":{tool},\"clicked\":{clicked},\"vils_alive\":{vils1},\"p2\":{p2_json},\"idle\":{idle_vils},\"u\":[{}],\"o\":[{}],\"fog\":{fog_json},\"log\":[{}],\"act\":{act_json}}}\n\n",
             w.tick / 30,
             r.food,
             r.wood,
             p.pop,
             p.pop_cap,
-            units.len(),
             units.join(","),
             things.join(","),
             logs.join(",")

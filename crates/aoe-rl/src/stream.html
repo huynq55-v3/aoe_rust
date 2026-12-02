@@ -42,6 +42,7 @@
   .ts { background: #0d1117; border: 1px solid #222933; border-radius: 5px; padding: 3px 6px; min-width: 0; }
   .ts .k { font-size: 10px; color: var(--muted); }
   .ts .v { font-size: 13px; font-weight: 700; white-space: nowrap; }
+  .p2line { margin-top: 4px; font-size: 11px; color: #fda4af; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .badge { font-size: 11px; padding: 1px 7px; border-radius: 4px; background: #21262d; white-space: nowrap; }
   .badge.click { background: #143622; color: var(--good); }
   .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 8px 16px 0; font-size: 11px; color: var(--muted); }
@@ -83,7 +84,8 @@
   <span class="lg"><i class="sw" style="background:#f8f9fa"></i>Rảnh</span>
   <span class="lg"><i class="sw" style="background:#c026d3;border-radius:2px"></i>Bụi quả</span>
   <span class="lg"><i class="sw" style="background:#ef4444;border-radius:2px"></i>Sư tử</span>
-  <span class="lg"><i class="sw" style="background:#60a5fa;border-radius:2px"></i>Nhà P1</span>
+  <span class="lg"><i class="sw" style="background:#60a5fa;border-radius:2px"></i>Nhà phe 1</span>
+  <span class="lg"><i class="sw" style="background:#f43f5e"></i>Dân / nhà phe 2</span>
 </div>
 <div id="grid"></div>
 <section class="card">
@@ -111,11 +113,11 @@
 const N_ENVS = 8;
 const JOB_COLORS = {
   berries: "#e85999", wood: "#51cf66", gazelle: "#fcc419",
-  elephant: "#20c997", build: "#ffa94d", scout: "#74c0fc", free: "#f8f9fa"
+  elephant: "#20c997", build: "#ffa94d", scout: "#74c0fc", free: "#f8f9fa", enemy: "#f43f5e"
 };
 const OBJ_STYLE = {
   tc: ["#3b82f6", 6.2, true], house: ["#60a5fa", 4.2, true], granary: ["#818cf8", 5.0, true],
-  pit: ["#38bdf8", 5.0, true], barracks: ["#2563eb", 5.2, true],
+  pit: ["#38bdf8", 5.0, true], barracks: ["#2563eb", 5.2, true], enemy: ["#f43f5e", 5.0, true],
   bush: ["#c026d3", 2.8, false], gazelle: ["#d6a15c", 2.2, false],
   elephant: ["#94a3b8", 3.6, false], lion: ["#ef4444", 2.6, false], carcass: ["#b91c1c", 2.6, false]
 };
@@ -141,12 +143,14 @@ function makeEnv(i) {
       <div class="ts"><div class="k">Thịt</div><div class="v f" style="color:#f472b6">-</div></div>
       <div class="ts"><div class="k">Gỗ</div><div class="v w" style="color:#4ade80">-</div></div>
       <div class="ts"><div class="k">Dân</div><div class="v p" style="color:#93c5fd">-</div></div>
-    </div>`;
+    </div>
+    <div class="p2line">Phe 2: <span class="p2">-</span></div>`;
   $("grid").appendChild(el);
   const canvas = el.querySelector("canvas");
   return {
     i, el, canvas, ctx: canvas.getContext("2d"),
     sub: el.querySelector(".sub"), badge: el.querySelector(".badge"),
+    tP2: el.querySelector(".p2"),
     tT: el.querySelector(".t"), tF: el.querySelector(".f"), tW: el.querySelector(".w"), tP: el.querySelector(".p"),
     meta: null, terrain: null, fog: null, queue: [], latest: null, current: null,
     play: { t: null, rate: 1, shown: null }
@@ -254,6 +258,7 @@ function renderFrame(e, f) {
   e.tF.textContent = f.food;
   e.tW.textContent = f.wood;
   e.tP.textContent = `${f.vils_alive} (${f.pop}/${f.cap})`;
+  e.tP2.textContent = f.p2 ? `thịt ${f.p2[0]} · gỗ ${f.p2[1]} · dân ${f.p2[2]}` : "-";
   if (f.clicked != null) {
     e.badge.className = "badge click";
     e.badge.textContent = `Bấm lên đời ${fmtTime(f.clicked)}`;

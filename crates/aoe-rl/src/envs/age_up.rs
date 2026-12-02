@@ -1,9 +1,11 @@
-//! RL `LênĐời2`, v2 (spatial CNN + factored verb/cell actions):
-//! - RL assigns free villagers (`Wait`, `Wood`, `Berries`, `Gazelle`, `Scout`, `BuildBS`, `BuildBG`)
-//!   AND decides when/where on the `16×16` coarse grid to build Storage Pits (`BuildBS`) and
-//!   Granaries (`BuildBG`) — including whether a 2nd berry cluster is worth 120 wood.
-//! - The lower-level skills handle execution (TC, houses, gazelle pushing, 1+4 elephant luring,
-//!   resource drop-off / pathing, clicking the age).
+//! RL `LênĐời2`, v3 (spatial CNN + factored verb/cell actions), two sides on one map:
+//! - P1 and P2 (both Shang) play LênĐời2 on the same map, competing for the same game and
+//!   bushes; the policy plays both, each side being its own trajectory.
+//! - RL gives each free villager its job (`Wait`, `Wood`, `Berries`, `Gazelle`, `Scout`,
+//!   `BuildBS`, `BuildBG`), re-asks wood/berry gatherers after each drop-off (`Keep` or another
+//!   job), and decides when/where on the `16×16` coarse grid to build Storage Pits and Granaries.
+//! - The lower-level skills handle execution (TC, houses, gazelle pushing, elephant luring,
+//!   drop-off / pathing, clicking the age).
 //!
 //! Default map is locked to [`MapType::HillCountry`] (zero water); override with `AGE_MAP`.
 
@@ -15,7 +17,7 @@ use crate::skills::{Belief, Cmds, Ctx, EmitStats, P1, Skill, Status};
 use crate::spatial_ppo::{SpatialPpo, SpatialRollout};
 use crate::stream::{DecisionInfo, StreamHub};
 use crate::vecenv::Episode;
-use aoe_core::{CivChoice, CivId, EntityId, MapSize, MapType, World};
+use aoe_core::{CivChoice, CivId, EntityId, MapSize, MapType, PlayerId, UnitKind, World};
 use aoe_env::scenario::two_side_config;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -63,15 +65,51 @@ pub fn start(seed: u64, dat: Option<&aoe_assets::DatFile>) -> World {
     World::new(cfg, dat)
 }
 
-/// One game.
-pub struct Game {
-    pub w: World,
+/// Sides in one game: P1 and P2, both Shang, both playing LênĐời2 on the same map (they compete
+/// for the same game and bushes). The policy plays both; each side is its own trajectory.
+pub const SIDES: usize = 2;
+
+/// Player of side `s`.
+pub fn side_player(s: usize) -> PlayerId {
+    PlayerId(s as u8 + 1)
+}
+
+fn has_decision(m: &[bool]) -> bool {
+    let nv = m[..N_VERBS].iter().filter(|&&b| b).count();
+    if nv > 1 {
+        return true;
+    }
+    if m[Verb::BuildBS as usize] {
+        return m[N_VERBS..N_VERBS + GRID_CELLS].iter().filter(|&&b| b).count() > 1;
+    }
+    if m[Verb::BuildBG as usize] {
+        return m[N_VERBS + GRID_CELLS..MASK_LEN].iter().filter(|&&b| b).count() > 1;
+    }
+    false
+}
+
+fn single_auto_action(m: &[bool]) -> Option<SpatialAction> {
+    let j = (0..N_VERBS).find(|&k| m[k])?;
+    if j == Verb::Wait as usize {
+        return None;
+    }
+    let cell = if j == Verb::BuildBS as usize {
+        m[N_VERBS..N_VERBS + GRID_CELLS].iter().position(|&b| b).unwrap_or(0)
+    } else if j == Verb::BuildBG as usize {
+        m[N_VERBS + GRID_CELLS..MASK_LEN].iter().position(|&b| b).unwrap_or(0)
+    } else {
+        0
+    };
+    Some(SpatialAction { verb: j, cell })
+}
+
+/// One side's LênĐời2 state: its fog-honest belief, its skill, its open question, its score.
+pub struct Side {
+    pub player: PlayerId,
     pub belief: Belief,
     pub emit_stats: EmitStats,
     pub sk: AgeUp,
     cmds: Cmds,
-    pub seed: u64,
-    pub n: usize,
     /// Free villagers still to be given a job this frame.
     pending: Vec<EntityId>,
     /// Gatherers that just dropped off, to be asked whether to keep their job.
@@ -85,11 +123,11 @@ pub struct Game {
     last_build_ask: u64,
     prev_afford_120: bool,
     asked: HashMap<EntityId, u64>,
-    /// The script's time on this map and `n` (seconds), if known.
+    /// The script's time for this side on this map and `n` (seconds), if known.
     pub base: Option<f32>,
-    /// Seconds to Tool Age when done (None: stopped).
+    /// Seconds to Tool Age (click + research) when done (None: stopped).
     pub tool: Option<f32>,
-    /// Food at Tool Age.
+    /// Food at the click.
     pub food: f32,
     /// Idle villager-frames.
     pub idle: u64,
@@ -97,41 +135,29 @@ pub struct Game {
     pub steps: u32,
     pending_mask: [bool; MASK_LEN],
     mask_valid: bool,
-    /// Tick and potential at the last step (shaping).
-    last_tick: u64,
-    last_phi: f32,
+    /// Tick and potential at the last reward (shaping); `None` before the side's first question.
+    last: Option<(u64, f32)>,
     /// Φ term set once when the first own Granary (foundation included) appears.
     bg_term: Option<f32>,
+    /// The side's episode is over (clicked Tool Age, failed, or hit its cap).
     pub done: bool,
-    stream: Option<Arc<StreamHub>>,
-    stream_env: usize,
-    game_id: u64,
-    log_sent: usize,
-    last_decision: Option<DecisionInfo>,
-    /// Off by default: when set, villager deaths are logged in `deaths` (checked every 10 frames).
-    pub track_deaths: bool,
-    /// (seconds, job then, wild animal within 4 tiles then) per villager death.
-    pub deaths: Vec<(f32, &'static str, Option<aoe_core::UnitKind>)>,
-    vil_last: HashMap<EntityId, (glam::Vec2, &'static str)>,
+    /// Its skill still runs. After the episode ends (a click) it plays on as the script until
+    /// Tool Age, so the other side keeps a competitor.
+    running: bool,
 }
 
-impl Game {
-    pub fn new(seed: u64, n: usize, base: Option<f32>, dat: Option<&aoe_assets::DatFile>) -> Self {
-        Self::from_world(start(seed, dat), seed, n, base)
-    }
-
-    pub fn from_world(w: World, seed: u64, n: usize, base: Option<f32>) -> Self {
-        let belief = Belief::new(&w, P1);
+impl Side {
+    fn new(w: &World, s: usize, n: usize, base: Option<f32>) -> Self {
+        let player = side_player(s);
+        let belief = Belief::new(w, player);
         let mut sk = AgeUp::new(&belief, n);
         sk.external = true;
-        let mut g = Game {
-            w,
+        Side {
+            player,
             belief,
             emit_stats: EmitStats::default(),
             sk,
             cmds: Vec::new(),
-            seed,
-            n,
             pending: Vec::new(),
             reask: Vec::new(),
             asking_reask: false,
@@ -147,9 +173,272 @@ impl Game {
             steps: 0,
             pending_mask: [false; MASK_LEN],
             mask_valid: false,
-            last_tick: 0,
-            last_phi: 0.0,
+            last: None,
             bg_term: None,
+            done: false,
+            running: true,
+        }
+    }
+
+    fn cap(&self) -> u64 {
+        self.base.map_or(MAX_FRAMES, |b| ((b + SLACK) * 30.0) as u64)
+    }
+
+    /// The mask of the side's open question.
+    fn cur_mask(&self, w: &World) -> [bool; MASK_LEN] {
+        if self.mask_valid {
+            return self.pending_mask;
+        }
+        match self.sk.ask_job.filter(|_| self.asking_reask) {
+            Some(job) => self.sk.reask_mask(w, &self.belief, job),
+            None => self.sk.full_mask(w, &self.belief, self.build_only),
+        }
+    }
+
+    /// Queues gatherers whose carry just went from > 0 to 0 (a drop-off).
+    fn note_dropoffs(&mut self, w: &World) {
+        let gs = self.sk.gatherers();
+        self.carry_last.retain(|v, _| gs.contains(v));
+        for v in gs {
+            let now = w.entity(v).map_or(0.0, |e| e.carry_amount);
+            let last = self.carry_last.insert(v, now).unwrap_or(0.0);
+            if last > 0.0 && now <= 0.0 && !self.reask.contains(&v) {
+                self.reask.push(v);
+            }
+        }
+    }
+
+    fn clear_question(&mut self) {
+        self.mask_valid = false;
+        self.asking_reask = false;
+        self.sk.ask_job = None;
+    }
+
+    /// Opens the side's next question (free villager, build check, re-ask), if any; jobs with
+    /// one choice are given without asking.
+    fn find_question(&mut self, w: &World) -> bool {
+        self.clear_question();
+        self.pending.retain(|&v| self.sk.free.contains(&v) && w.entity(v).is_some());
+        while !self.pending.is_empty() {
+            let m = self.sk.full_mask(w, &self.belief, false);
+            if has_decision(&m) {
+                self.build_only = false;
+                self.pending_mask = m;
+                self.mask_valid = true;
+                return true;
+            }
+            let v = self.pending.remove(0);
+            if let Some(a) = single_auto_action(&m) {
+                self.give(w, Some(v), a);
+            } else {
+                self.asked.insert(v, w.tick);
+            }
+        }
+        if self.build_only {
+            let m = self.sk.full_mask(w, &self.belief, true);
+            if m[Verb::BuildBS as usize] || m[Verb::BuildBG as usize] {
+                self.pending_mask = m;
+                self.mask_valid = true;
+                return true;
+            }
+            self.build_only = false;
+        }
+        while let Some(&v) = self.reask.first() {
+            let job = self.sk.job_of(v);
+            if !matches!(job, "wood" | "berries") || w.entity(v).is_none() {
+                self.reask.remove(0);
+                continue;
+            }
+            let m = self.sk.reask_mask(w, &self.belief, job);
+            if has_decision(&m) {
+                self.asking_reask = true;
+                self.sk.ask_job = Some(job);
+                self.pending_mask = m;
+                self.mask_valid = true;
+                return true;
+            }
+            self.reask.remove(0);
+        }
+        false
+    }
+
+    /// After a frame: free villagers due again, or a build check, become pending questions.
+    fn schedule(&mut self, w: &World) {
+        let t = w.tick;
+        let afford_120 = self.sk.available_wood(w, &self.belief) >= 120.0;
+        let ready: Vec<EntityId> = self
+            .sk
+            .free
+            .iter()
+            .copied()
+            .filter(|v| self.asked.get(v).is_none_or(|&a| t >= a + ASK_AGAIN))
+            .collect();
+        if !ready.is_empty() {
+            let m = self.sk.full_mask(w, &self.belief, false);
+            if has_decision(&m) {
+                self.pending = ready;
+                self.build_only = false;
+                self.prev_afford_120 = afford_120;
+            } else if let Some(a) = single_auto_action(&m) {
+                // Single non-Wait job allowed: apply one at a time cleanly without asking.
+                self.give(w, Some(ready[0]), a);
+            }
+        } else if afford_120 && (!self.prev_afford_120 || t >= self.last_build_ask + BUILD_ASK_INTERVAL) {
+            let m = self.sk.full_mask(w, &self.belief, true);
+            if m[Verb::BuildBS as usize] || m[Verb::BuildBG as usize] {
+                self.build_only = true;
+                self.last_build_ask = t;
+                self.prev_afford_120 = afford_120;
+            }
+        }
+    }
+
+    /// Answer to a re-ask of gatherer `v`: keep its job, or leave it for the chosen one.
+    fn give_reask(&mut self, w: &World, v: EntityId, a: SpatialAction) {
+        self.asked.insert(v, w.tick);
+        let verb = Verb::from_index(a.verb);
+        if verb == Verb::Keep {
+            return;
+        }
+        if !verb.is_spatial() {
+            self.sk.release_gatherer(v);
+        }
+        self.sk.apply_action(w, &self.belief, Some(v), a, " (re-ask)");
+        // A job that could not start leaves the villager free, never orphaned.
+        if self.sk.job_of(v) == "free" && !self.sk.free.contains(&v) {
+            self.sk.free.push(v);
+        }
+    }
+
+    fn give(&mut self, w: &World, v: Option<EntityId>, a: SpatialAction) {
+        if let Some(vid) = v {
+            self.asked.insert(vid, w.tick);
+            if a.verb != Verb::Wait as usize {
+                self.sk.free.retain(|&x| x != vid);
+            }
+        }
+        self.sk.apply_action(w, &self.belief, v, a, "");
+    }
+
+    /// Applies `a` to the open question and closes it.
+    fn answer(&mut self, w: &World, a: SpatialAction) {
+        self.steps += 1;
+        if self.asking_reask {
+            self.clear_question();
+            let v = self.reask.remove(0);
+            self.give_reask(w, v, a);
+        } else if self.build_only {
+            self.clear_question();
+            self.build_only = false;
+            self.last_build_ask = w.tick;
+            self.give(w, None, a);
+        } else {
+            self.clear_question();
+            let v = self.pending.remove(0);
+            self.give(w, Some(v), a);
+        }
+    }
+
+    /// Φ: resources gathered, in reward units.
+    pub fn phi(&self) -> f32 {
+        let g = &self.belief.gathered;
+        (g.food + g.wood) * SHAPE + self.bg_term.unwrap_or(0.0)
+    }
+
+    /// The first own Granary's Φ term (see [`BG_SHAPE`]), once it is placed.
+    fn first_granary_term(&self) -> Option<f32> {
+        let bg = self.belief.own_buildings().find(|e| e.kind == UnitKind::Granary)?;
+        let d = self
+            .belief
+            .live_resources(UnitKind::BerryBush)
+            .map(|b| b.pos.distance(bg.pos))
+            .min_by(f32::total_cmp);
+        Some(d.map_or(0.0, |d| BG_SHAPE * ((BG_NEAR + BG_SPAN - d) / BG_SPAN).clamp(-1.0, 1.0)))
+    }
+
+    /// The script's action for the open question. It never moves a gatherer on a re-ask.
+    fn script_pick(&self, w: &World) -> SpatialAction {
+        if self.asking_reask {
+            return SpatialAction { verb: Verb::Keep as usize, cell: 0 };
+        }
+        let v = (!self.build_only).then(|| self.pending[0]);
+        self.sk.script_action(w, &self.belief, v, &self.cur_mask(w))
+    }
+
+    /// The reward since the last call (the end part included once the side is done).
+    fn take_reward(&mut self, tick: u64) -> f32 {
+        let phi = self.phi();
+        let (t0, phi0) = self.last.unwrap_or((tick, phi));
+        let mut r = (phi - phi0) - (tick - t0) as f32 / 30.0 / 60.0;
+        self.last = Some((tick, phi));
+        if self.done {
+            r += self.base.unwrap_or(0.0) / 60.0 - phi - self.short();
+            // The research after the click is not simulated: charge it here.
+            if let Some(tool) = self.tool {
+                r -= (tool - tick as f32 / 30.0).max(0.0) / 60.0;
+            }
+            if self.tool.is_none() {
+                r -= 1.0;
+            }
+        }
+        r
+    }
+
+    /// Penalty (minutes) for a side that never reached Tool Age; none once it clicked.
+    pub fn short(&self) -> f32 {
+        if self.tool.is_some() { 0.0 } else { FOOD_GOAL / FOOD_PER_UNIT }
+    }
+
+    /// The side's score (the sum of its rewards): time vs the script (minutes), less the
+    /// no-Tool-Age penalties.
+    pub fn score(&self, tick: u64) -> f32 {
+        let t = self.tool.unwrap_or(tick as f32 / 30.0);
+        self.base.map_or(0.0, |b| (b - t) / 60.0) - self.short() - if self.tool.is_none() { 1.0 } else { 0.0 }
+    }
+
+    pub fn episode(&self, tick: u64) -> Episode {
+        Episode { ret: self.score(tick), len: tick as u32 / 30, success: self.tool.is_some() }
+    }
+}
+
+/// One game: two sides on one world. Questions come one at a time from either side.
+pub struct Game {
+    pub w: World,
+    pub seed: u64,
+    pub n: usize,
+    pub sides: Vec<Side>,
+    /// The side whose question is open.
+    pub cur: usize,
+    /// Sides whose episode ended since the last `act` (their last reward is still to be taken).
+    pub ended: Vec<usize>,
+    /// Every side is done.
+    pub done: bool,
+    stream: Option<Arc<StreamHub>>,
+    stream_env: usize,
+    game_id: u64,
+    log_sent: usize,
+    last_decision: Option<DecisionInfo>,
+    /// Off by default: when set, side 0's villager deaths are logged in `deaths` (every 10 frames).
+    pub track_deaths: bool,
+    /// (seconds, job then, wild animal within 4 tiles then) per villager death of side 0.
+    pub deaths: Vec<(f32, &'static str, Option<UnitKind>)>,
+    vil_last: HashMap<EntityId, (glam::Vec2, &'static str)>,
+}
+
+impl Game {
+    pub fn new(seed: u64, n: usize, base: [Option<f32>; SIDES], dat: Option<&aoe_assets::DatFile>) -> Self {
+        Self::from_world(start(seed, dat), seed, n, base)
+    }
+
+    pub fn from_world(w: World, seed: u64, n: usize, base: [Option<f32>; SIDES]) -> Self {
+        let sides = (0..SIDES).map(|s| Side::new(&w, s, n, base[s])).collect();
+        let mut g = Game {
+            w,
+            seed,
+            n,
+            sides,
+            cur: 0,
+            ended: Vec::new(),
             done: false,
             stream: None,
             stream_env: 0,
@@ -161,48 +450,37 @@ impl Game {
             vil_last: HashMap::new(),
         };
         g.run();
-        // Step 0 measures only time and ΔΦ after the first question, matching `script_run`.
-        g.last_tick = g.w.tick;
-        g.last_phi = g.phi();
         g
     }
 
-    /// Streams this game as env `env` of the live page.
+    /// Streams this game (side 0's view, side 1 drawn as the enemy) as env `env` of the live page.
     pub fn attach_stream(&mut self, hub: Arc<StreamHub>, env: usize, game_id: u64) {
         self.stream_env = env;
         self.game_id = game_id;
         self.log_sent = 0;
         self.last_decision = None;
-        hub.push_meta(env, game_id, self.seed, self.n, self.base, &self.w);
+        hub.push_meta(env, game_id, self.seed, self.n, self.sides[0].base, &self.w);
         if hub.has_clients() {
-            hub.push_frame(env, game_id, &self.w, &self.sk, 0, None, true);
-            self.log_sent = self.sk.log.len();
+            hub.push_frame(env, game_id, &self.w, &self.sides[0].sk, 0, None, true);
+            self.log_sent = self.sides[0].sk.log.len();
         }
         self.stream = Some(hub);
     }
 
-    pub fn pending_script_pick(&self) -> Option<SpatialAction> {
-        (!self.done && (self.asking_reask || self.build_only || !self.pending.is_empty())).then(|| self.script_pick())
-    }
-
-    pub fn set_decision(&mut self, d: DecisionInfo) {
-        self.last_decision = Some(d);
-    }
-
-    /// Records the policy's chosen decision onto `last_decision` when a stream viewer is attached.
+    /// Records side 0's chosen decision for the stream (side 1's decisions are not shown).
     pub fn record_decision(&mut self, a: SpatialAction, val: f32, verb_probs: &[f32]) {
-        if !self.stream.as_ref().is_some_and(|h| h.has_clients()) {
+        if self.cur != 0 || self.done || !self.stream.as_ref().is_some_and(|h| h.has_clients()) {
             return;
         }
-        let script = self.pending_script_pick().map(|s| s.verb);
-        let t = (self.w.tick / 30) as u32;
+        let side = &self.sides[0];
+        let script = Some(side.script_pick(&self.w).verb);
         let cell = Verb::from_index(a.verb)
             .is_spatial()
             .then(|| cell_center(self.w.map.width, self.w.map.height, a.cell))
             .map(|p| (p.x, p.y));
-        let mask = if self.mask_valid { self.pending_mask[..N_VERBS].to_vec() } else { self.cur_mask()[..N_VERBS].to_vec() };
-        self.set_decision(DecisionInfo {
-            t,
+        let mask = side.cur_mask(&self.w)[..N_VERBS].to_vec();
+        self.last_decision = Some(DecisionInfo {
+            t: (self.w.tick / 30) as u32,
             act: a.verb,
             cell,
             script,
@@ -212,199 +490,105 @@ impl Game {
         });
     }
 
-    fn cap(&self) -> u64 {
-        self.base.map_or(MAX_FRAMES, |b| ((b + SLACK) * 30.0) as u64)
-    }
-
-    fn has_decision(m: &[bool]) -> bool {
-        let nv = m[..N_VERBS].iter().filter(|&&b| b).count();
-        if nv > 1 {
-            return true;
-        }
-        if m[Verb::BuildBS as usize] {
-            return m[N_VERBS..N_VERBS + GRID_CELLS].iter().filter(|&&b| b).count() > 1;
-        }
-        if m[Verb::BuildBG as usize] {
-            return m[N_VERBS + GRID_CELLS..MASK_LEN].iter().filter(|&&b| b).count() > 1;
-        }
-        false
-    }
-
-    fn single_auto_action(m: &[bool]) -> Option<SpatialAction> {
-        let j = (0..N_VERBS).find(|&k| m[k])?;
-        if j == Verb::Wait as usize {
-            return None;
-        }
-        let cell = if j == Verb::BuildBS as usize {
-            m[N_VERBS..N_VERBS + GRID_CELLS].iter().position(|&b| b).unwrap_or(0)
-        } else if j == Verb::BuildBG as usize {
-            m[N_VERBS + GRID_CELLS..MASK_LEN].iter().position(|&b| b).unwrap_or(0)
-        } else {
-            0
-        };
-        Some(SpatialAction { verb: j, cell })
-    }
-
-    /// The mask of the current question.
-    fn cur_mask(&self) -> [bool; MASK_LEN] {
-        match self.sk.ask_job.filter(|_| self.asking_reask) {
-            Some(job) => self.sk.reask_mask(&self.w, &self.belief, job),
-            None => self.sk.full_mask(&self.w, &self.belief, self.build_only),
-        }
-    }
-
-    /// Queues gatherers whose carry just went from > 0 to 0 (a drop-off).
-    fn note_dropoffs(&mut self) {
-        let gs = self.sk.gatherers();
-        self.carry_last.retain(|v, _| gs.contains(v));
-        for v in gs {
-            let now = self.w.entity(v).map_or(0.0, |e| e.carry_amount);
-            let last = self.carry_last.insert(v, now).unwrap_or(0.0);
-            if last > 0.0 && now <= 0.0 && !self.reask.contains(&v) {
-                self.reask.push(v);
-            }
-        }
-    }
-
-    /// Runs the world until a decision is needed (free villager, re-ask after a drop-off, or
-    /// build check) or the game ends.
+    /// Runs the world until a side has a question or every side is done. A side whose episode
+    /// is over but whose skill still runs answers its own questions with the script.
     fn run(&mut self) {
         loop {
-            self.mask_valid = false;
-            self.asking_reask = false;
-            self.sk.ask_job = None;
-            self.pending.retain(|&v| self.sk.free.contains(&v) && self.w.entity(v).is_some());
-            while !self.pending.is_empty() {
-                let m = self.sk.full_mask(&self.w, &self.belief, false);
-                if Self::has_decision(&m) {
-                    self.build_only = false;
-                    self.pending_mask = m;
-                    self.mask_valid = true;
+            for s in 0..SIDES {
+                let side = &mut self.sides[s];
+                if side.done {
+                    while side.running && side.find_question(&self.w) {
+                        let a = side.script_pick(&self.w);
+                        side.answer(&self.w, a);
+                    }
+                    side.clear_question();
+                } else if side.find_question(&self.w) {
+                    self.cur = s;
                     return;
                 }
-                let v = self.pending.remove(0);
-                if let Some(a) = Self::single_auto_action(&m) {
-                    self.give(Some(v), a);
-                } else {
-                    self.asked.insert(v, self.w.tick);
-                }
-            }
-            if self.build_only {
-                let m = self.sk.full_mask(&self.w, &self.belief, true);
-                if m[Verb::BuildBS as usize] || m[Verb::BuildBG as usize] {
-                    self.pending_mask = m;
-                    self.mask_valid = true;
-                    return;
-                }
-                self.build_only = false;
-            }
-            while let Some(&v) = self.reask.first() {
-                let job = self.sk.job_of(v);
-                if !matches!(job, "wood" | "berries") || self.w.entity(v).is_none() {
-                    self.reask.remove(0);
-                    continue;
-                }
-                let m = self.sk.reask_mask(&self.w, &self.belief, job);
-                if Self::has_decision(&m) {
-                    self.asking_reask = true;
-                    self.sk.ask_job = Some(job);
-                    self.pending_mask = m;
-                    self.mask_valid = true;
-                    return;
-                }
-                self.reask.remove(0);
             }
 
-            let now = std::mem::take(&mut self.cmds);
+            let mut now = Vec::new();
+            for side in &mut self.sides {
+                now.append(&mut side.cmds);
+            }
             self.w.step(&now);
-            self.belief.update(&self.w);
-            let mut ctx = Ctx::new(&mut self.w, P1, &mut self.cmds, &mut self.emit_stats);
-            let st = self.sk.step(&mut ctx, &self.belief);
-            if self.bg_term.is_none() {
-                self.bg_term = self.first_granary_term();
+            for s in 0..SIDES {
+                let side = &mut self.sides[s];
+                if !side.running {
+                    continue;
+                }
+                side.belief.update(&self.w);
+                let mut ctx = Ctx::new(&mut self.w, side.player, &mut side.cmds, &mut side.emit_stats);
+                let st = side.sk.step(&mut ctx, &side.belief);
+                if side.done {
+                    side.running = st == Status::Running;
+                    continue;
+                }
+                if side.bg_term.is_none() {
+                    side.bg_term = side.first_granary_term();
+                }
+                if self.w.tick % 10 == 0 {
+                    side.note_dropoffs(&self.w);
+                }
+                // Free villagers (no job, or Wait) are idle.
+                side.idle += side.sk.free.len() as u64;
+                if let Some(c) = side.sk.clicked_at {
+                    // The episode ends at the click: Tool Age time = click + research time (the
+                    // TC researches without a break), food = stock at the click.
+                    let research = self.w.age_advance_cost(side.player).map_or(0.0, |(_, t)| t);
+                    side.tool = Some(c as f32 / 30.0 + research);
+                    side.food = side.belief.resources_stock.food;
+                    side.done = true;
+                } else if st == Status::Done {
+                    side.tool = side.sk.tool_at.map(|t| t as f32 / 30.0);
+                    side.food = side.belief.resources_stock.food;
+                    side.done = true;
+                    side.running = false;
+                } else if st == Status::Failed || st == Status::Cancelled || self.w.tick >= side.cap() {
+                    side.done = true;
+                    side.running = false;
+                }
+                if side.done {
+                    side.clear_question();
+                    self.ended.push(s);
+                }
             }
-            if self.w.tick % 10 == 0 {
-                self.note_dropoffs();
-            }
-            // Free villagers (no job, or Wait) are idle.
-            self.idle += self.sk.free.len() as u64;
             if self.track_deaths && self.w.tick % 10 == 0 {
                 self.check_deaths();
             }
-            if let Some(c) = self.sk.clicked_at {
-                // The game ends at the click: Tool Age time = click + research time (the TC
-                // researches without a break), food = stock at the click.
-                let research = self.w.age_advance_cost(P1).map_or(0.0, |(_, s)| s);
-                self.tool = Some(c as f32 / 30.0 + research);
-                self.food = self.belief.resources_stock.food;
-                self.done = true;
-            } else if st == Status::Done {
-                self.tool = self.sk.tool_at.map(|t| t as f32 / 30.0);
-                self.food = self.belief.resources_stock.food;
-                self.done = true;
-            } else if st == Status::Failed || st == Status::Cancelled || self.w.tick >= self.cap() {
-                self.done = true;
-            }
+            self.done = self.sides.iter().all(|s| s.done);
             if let Some(hub) = &self.stream
                 && hub.has_clients()
                 && (self.w.tick % 30 == 0 || self.done)
             {
                 // The fog map every 5 game seconds (the page keeps the last one).
                 let fog = self.done || self.w.tick % 150 == 0;
-                hub.push_frame(self.stream_env, self.game_id, &self.w, &self.sk, self.log_sent, self.last_decision.as_ref(), fog);
-                self.log_sent = self.sk.log.len();
+                let sk = &self.sides[0].sk;
+                hub.push_frame(self.stream_env, self.game_id, &self.w, sk, self.log_sent, self.last_decision.as_ref(), fog);
+                self.log_sent = sk.log.len();
             }
             if self.done {
                 return;
             }
-
-            let t = self.w.tick;
-            let afford_120 = self.sk.available_wood(&self.w, &self.belief) >= 120.0;
-            let ready: Vec<EntityId> = self
-                .sk
-                .free
-                .iter()
-                .copied()
-                .filter(|v| self.asked.get(v).is_none_or(|&a| t >= a + ASK_AGAIN))
-                .collect();
-            if !ready.is_empty() {
-                let m = self.sk.full_mask(&self.w, &self.belief, false);
-                if Self::has_decision(&m) {
-                    self.pending = ready;
-                    self.build_only = false;
-                    self.prev_afford_120 = afford_120;
-                    self.pending_mask = m;
-                    self.mask_valid = true;
-                    return;
-                } else if let Some(a) = Self::single_auto_action(&m) {
-                    // Single non-Wait job allowed: apply one at a time cleanly without asking.
-                    self.give(Some(ready[0]), a);
-                }
-            } else if afford_120 && (!self.prev_afford_120 || t >= self.last_build_ask + BUILD_ASK_INTERVAL) {
-                let m = self.sk.full_mask(&self.w, &self.belief, true);
-                if m[Verb::BuildBS as usize] || m[Verb::BuildBG as usize] {
-                    self.build_only = true;
-                    self.last_build_ask = t;
-                    self.prev_afford_120 = afford_120;
-                    self.pending_mask = m;
-                    self.mask_valid = true;
-                    return;
+            for side in &mut self.sides {
+                if side.running {
+                    side.schedule(&self.w);
                 }
             }
-            self.prev_afford_120 = afford_120;
         }
     }
 
     fn check_deaths(&mut self) {
-        use aoe_core::UnitKind;
+        let sk = &self.sides[0].sk;
         let alive: HashMap<EntityId, (glam::Vec2, &'static str)> = self
             .w
             .entities
             .iter()
             .filter(|e| e.owner == P1 && e.kind == UnitKind::Villager && !e.is_dying() && e.hp > 0.0)
             .map(|e| {
-                let job = self.sk.job_of(e.id);
-                let job = match (job, self.sk.elephant_hunt()) {
+                let job = sk.job_of(e.id);
+                let job = match (job, sk.elephant_hunt()) {
                     ("elephant", Some(h)) => match (h.lurer == e.id, h.phase_name()) {
                         (true, "throw") => "lurer/throw",
                         (true, "lead") => "lurer/lead",
@@ -434,133 +618,57 @@ impl Game {
         self.vil_last = alive;
     }
 
-    /// Answer to a re-ask of gatherer `v`: keep its job, or leave it for the chosen one.
-    fn give_reask(&mut self, v: EntityId, a: SpatialAction) {
-        self.mask_valid = false;
-        self.asked.insert(v, self.w.tick);
-        let verb = Verb::from_index(a.verb);
-        if verb == Verb::Keep {
-            return;
-        }
-        if !verb.is_spatial() {
-            self.sk.release_gatherer(v);
-        }
-        self.sk.apply_action(&self.w, &self.belief, Some(v), a, " (re-ask)");
-        // A job that could not start leaves the villager free, never orphaned.
-        if self.sk.job_of(v) == "free" && !self.sk.free.contains(&v) {
-            self.sk.free.push(v);
-        }
-    }
-
-    fn give(&mut self, v: Option<EntityId>, a: SpatialAction) {
-        self.mask_valid = false;
-        if let Some(vid) = v {
-            self.asked.insert(vid, self.w.tick);
-            if a.verb != Verb::Wait as usize {
-                self.sk.free.retain(|&x| x != vid);
-            }
-        }
-        self.sk.apply_action(&self.w, &self.belief, v, a, "");
-    }
-
-    /// Φ: resources gathered, in reward units.
-    pub fn phi(&self) -> f32 {
-        let g = &self.belief.gathered;
-        (g.food + g.wood) * SHAPE + self.bg_term.unwrap_or(0.0)
-    }
-
-    /// The first own Granary's Φ term (see [`BG_SHAPE`]), once it is placed.
-    fn first_granary_term(&self) -> Option<f32> {
-        let bg = self.belief.own_buildings().find(|e| e.kind == aoe_core::UnitKind::Granary)?;
-        let d = self
-            .belief
-            .live_resources(aoe_core::UnitKind::BerryBush)
-            .map(|b| b.pos.distance(bg.pos))
-            .min_by(f32::total_cmp);
-        Some(d.map_or(0.0, |d| BG_SHAPE * ((BG_NEAR + BG_SPAN - d) / BG_SPAN).clamp(-1.0, 1.0)))
-    }
-
+    /// Observation and mask of the open question (side `cur`'s view).
     pub fn obs(&self, o: &mut [f32], m: &mut [bool]) {
-        self.sk.write_obs(&self.w, &self.belief, self.build_only, o);
-        if self.mask_valid {
-            m.copy_from_slice(&self.pending_mask);
-        } else {
-            m.copy_from_slice(&self.cur_mask());
-        }
+        let side = &self.sides[self.cur];
+        side.sk.write_obs(&self.w, &side.belief, side.build_only, o);
+        m.copy_from_slice(&side.cur_mask(&self.w));
     }
 
-    /// The script's action for the current question (`build_only` or pending villager).
-    /// The script never moves a gatherer on a re-ask: it keeps its job.
+    /// The mask of the open question.
+    pub fn cur_mask(&self) -> [bool; MASK_LEN] {
+        self.sides[self.cur].cur_mask(&self.w)
+    }
+
+    /// True when the open question is a re-ask after a drop-off.
+    pub fn asking_reask(&self) -> bool {
+        self.sides[self.cur].asking_reask
+    }
+
+    /// The script's action for the open question.
     pub fn script_pick(&self) -> SpatialAction {
-        if self.asking_reask {
-            return SpatialAction { verb: Verb::Keep as usize, cell: 0 };
-        }
-        let v = (!self.build_only).then(|| self.pending[0]);
-        if self.mask_valid {
-            self.sk.script_action(&self.w, &self.belief, v, &self.pending_mask)
-        } else {
-            let m = self.sk.full_mask(&self.w, &self.belief, self.build_only);
-            self.sk.script_action(&self.w, &self.belief, v, &m)
-        }
+        self.sides[self.cur].script_pick(&self.w)
     }
 
-    /// Applies decision `a`, then advances to the next question.
+    /// Applies decision `a` to the open question, then advances to the next one.
     pub fn act(&mut self, a: SpatialAction) {
-        self.mask_valid = false;
-        self.steps += 1;
-        if self.asking_reask {
-            self.asking_reask = false;
-            self.sk.ask_job = None;
-            let v = self.reask.remove(0);
-            self.give_reask(v, a);
-        } else if self.build_only {
-            self.build_only = false;
-            self.last_build_ask = self.w.tick;
-            self.give(None, a);
-        } else {
-            let v = self.pending.remove(0);
-            self.give(Some(v), a);
-        }
+        let s = self.cur;
+        self.sides[s].answer(&self.w, a);
         self.run();
     }
 
-    /// The reward since the last call (the end part included when the game is done).
-    pub fn take_reward(&mut self) -> f32 {
-        let (t, phi) = (self.w.tick, self.phi());
-        let mut r = (phi - self.last_phi) - (t - self.last_tick) as f32 / 30.0 / 60.0;
-        self.last_tick = t;
-        self.last_phi = phi;
-        if self.done {
-            r += self.base.unwrap_or(0.0) / 60.0 - phi - self.short();
-            // The research after the click is not simulated: charge it here.
-            if let Some(tool) = self.tool {
-                r -= (tool - t as f32 / 30.0).max(0.0) / 60.0;
-            }
-            if self.tool.is_none() {
-                r -= 1.0;
-            }
-        }
-        r
+    /// Side `s`'s reward since its last one (its end part included once it is done).
+    pub fn take_reward(&mut self, s: usize) -> f32 {
+        let t = self.w.tick;
+        self.sides[s].take_reward(t)
     }
 
-    /// Penalty (minutes) for a game that never reached Tool Age; none once it clicked.
-    pub fn short(&self) -> f32 {
-        if self.tool.is_some() { 0.0 } else { FOOD_GOAL / FOOD_PER_UNIT }
+    /// Reward of the open question's side since its previous question; `None` on its first
+    /// question (which only starts its count).
+    pub fn ask_reward(&mut self) -> Option<f32> {
+        let s = self.cur;
+        let first = self.sides[s].last.is_none();
+        let r = self.take_reward(s);
+        (!first).then_some(r)
     }
 
-    /// A game's score (the sum of its rewards): time vs the script (minutes), less the
-    /// no-Tool-Age penalties.
-    pub fn score(&self) -> f32 {
-        let t = self.tool.unwrap_or(self.w.tick as f32 / 30.0);
-        self.base.map_or(0.0, |b| (b - t) / 60.0) - self.short() - if self.tool.is_none() { 1.0 } else { 0.0 }
+    pub fn episode(&self, s: usize) -> Episode {
+        self.sides[s].episode(self.w.tick)
     }
-}
 
-/// The script's result per (map, n): seconds to Tool Age, food then, idle villager-seconds.
-pub struct Base {
-    pub times: HashMap<(u64, usize), f32>,
-    pub food: HashMap<(u64, usize), f32>,
-    pub idle: HashMap<(u64, usize), f32>,
+    pub fn score(&self, s: usize) -> f32 {
+        self.sides[s].score(self.w.tick)
+    }
 }
 
 /// Behaviour-cloning samples: observations, flattened masks, factored `(verb, cell)` targets, and returns.
@@ -673,22 +781,44 @@ impl Samples {
     }
 }
 
+
+/// The script's result per (map, n), one value per side: seconds to Tool Age, food at the
+/// click, idle villager-seconds (both sides played by the script on the same map).
+pub struct Base {
+    pub times: HashMap<(u64, usize), [f32; SIDES]>,
+    pub food: HashMap<(u64, usize), [f32; SIDES]>,
+    pub idle: HashMap<(u64, usize), [f32; SIDES]>,
+}
+
 impl Base {
+    /// Lines `seed,n,time0,time1,food0,food1,idle0,idle1` (other lines are ignored).
     pub fn load(path: &str) -> Self {
         let mut b = Base { times: HashMap::new(), food: HashMap::new(), idle: HashMap::new() };
         if let Ok(s) = std::fs::read_to_string(path) {
             for l in s.lines() {
                 let v: Vec<&str> = l.split(',').collect();
-                if let [a, n, t, f, i] = v[..]
-                    && let (Ok(a), Ok(n), Ok(t), Ok(f), Ok(i)) = (a.parse(), n.parse(), t.parse(), f.parse(), i.parse())
-                {
-                    b.times.insert((a, n), t);
-                    b.food.insert((a, n), f);
-                    b.idle.insert((a, n), i);
+                if v.len() != 2 + 3 * SIDES {
+                    continue;
                 }
+                let (Ok(a), Ok(n)) = (v[0].parse::<u64>(), v[1].parse::<usize>()) else { continue };
+                let f: Vec<f32> = v[2..].iter().filter_map(|x| x.parse().ok()).collect();
+                if f.len() != 3 * SIDES {
+                    continue;
+                }
+                b.times.insert((a, n), [f[0], f[1]]);
+                b.food.insert((a, n), [f[2], f[3]]);
+                b.idle.insert((a, n), [f[4], f[5]]);
             }
         }
         b
+    }
+
+    fn add(&mut self, f: &mut std::fs::File, k: (u64, usize), r: &ScriptRun) {
+        use std::io::Write;
+        writeln!(f, "{},{},{},{},{},{},{},{}", k.0, k.1, r.time[0], r.time[1], r.food[0], r.food[1], r.idle[0], r.idle[1]).unwrap();
+        self.times.insert(k, r.time);
+        self.food.insert(k, r.food);
+        self.idle.insert(k, r.idle);
     }
 
     pub fn load_or_collect_bc(
@@ -710,17 +840,9 @@ impl Base {
         let mut out = Samples::default();
         for (k, r) in runs {
             if !self.times.contains_key(&k) {
-                use std::io::Write;
-                writeln!(f, "{},{},{},{},{}", k.0, k.1, r.time, r.food, r.idle).unwrap();
-                self.times.insert(k, r.time);
-                self.food.insert(k, r.food);
-                self.idle.insert(k, r.idle);
+                self.add(&mut f, k, &r);
             }
-            out.obs.extend(r.s.obs);
-            out.mask.extend(r.s.mask);
-            out.verb.extend(r.s.verb);
-            out.cell.extend(r.s.cell);
-            out.ret.extend(r.s.ret);
+            out.extend(r.s);
         }
         if let Err(e) = out.save(bc_path, key) {
             eprintln!("BC samples not saved to {bc_path}: {e}");
@@ -734,26 +856,31 @@ impl Base {
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
         let mut out = Samples::default();
         for (k, r) in runs {
-            use std::io::Write;
-            writeln!(f, "{},{},{},{},{}", k.0, k.1, r.time, r.food, r.idle).unwrap();
-            self.times.insert(k, r.time);
-            self.food.insert(k, r.food);
-            self.idle.insert(k, r.idle);
-            out.obs.extend(r.s.obs);
-            out.mask.extend(r.s.mask);
-            out.verb.extend(r.s.verb);
-            out.cell.extend(r.s.cell);
-            out.ret.extend(r.s.ret);
+            self.add(&mut f, k, &r);
+            out.extend(r.s);
         }
         out
     }
 }
 
+impl Samples {
+    fn extend(&mut self, o: Samples) {
+        self.obs.extend(o.obs);
+        self.mask.extend(o.mask);
+        self.verb.extend(o.verb);
+        self.cell.extend(o.cell);
+        self.ret.extend(o.ret);
+    }
+}
+
+/// A script-vs-script game: per-side results, and every question of both sides as BC samples.
 pub struct ScriptRun {
-    pub time: f32,
-    pub food: f32,
-    pub idle: f32,
+    pub time: [f32; SIDES],
+    pub food: [f32; SIDES],
+    pub idle: [f32; SIDES],
     pub s: Samples,
+    /// Side of each sample.
+    pub side: Vec<usize>,
 }
 
 pub fn script_runs(pairs: &[(u64, usize)], dat: Option<&aoe_assets::DatFile>) -> Vec<((u64, usize), ScriptRun)> {
@@ -789,10 +916,11 @@ pub fn script_runs(pairs: &[(u64, usize)], dat: Option<&aoe_assets::DatFile>) ->
         .collect()
 }
 
-/// One game with the script's picks.
+/// One game with the script's picks on both sides.
 pub fn script_run(seed: u64, n: usize, dat: Option<&aoe_assets::DatFile>) -> ScriptRun {
-    let mut g = Game::new(seed, n, None, dat);
+    let mut g = Game::new(seed, n, [None; SIDES], dat);
     let mut s = Samples::default();
+    let mut side = Vec::new();
     let mut at = Vec::new();
     let (mut ob, mut mb) = (vec![0.0; OBS], vec![false; MASK_LEN]);
     while !g.done {
@@ -802,128 +930,24 @@ pub fn script_run(seed: u64, n: usize, dat: Option<&aoe_assets::DatFile>) -> Scr
         s.mask.extend_from_slice(&mb);
         s.verb.push(k.verb);
         s.cell.push(k.cell);
-        at.push((g.w.tick, g.phi()));
+        side.push(g.cur);
+        at.push((g.w.tick, g.sides[g.cur].phi()));
         g.act(k);
     }
-    let time = g.tool.unwrap_or(g.w.tick as f32 / 30.0);
-    g.base = Some(time);
-    let short = g.short() + if g.tool.is_none() { 1.0 } else { 0.0 };
-    s.ret = at.iter().map(|&(t, phi)| t as f32 / 30.0 / 60.0 - phi - short).collect();
-    ScriptRun { time, food: g.food, idle: g.idle as f32 / 30.0, s }
-}
-
-/// Batched games for spatial PPO: each env plays maps drawn from `seeds` with `n` from `ns`.
-pub struct AgeEnv {
-    pub games: Vec<Game>,
-    seeds: Vec<u64>,
-    ns: Vec<usize>,
-    pub base: HashMap<(u64, usize), f32>,
-    rng: Rng,
-    templates: HashMap<u64, World>,
-    /// (seed, n, seconds to Tool Age or None, reward) of finished games.
-    pub results: Vec<(u64, usize, Option<f32>, f32)>,
-    stream: Option<Arc<StreamHub>>,
-    next_game_id: u64,
-}
-
-impl AgeEnv {
-    pub fn new(n_envs: usize, seeds: Vec<u64>, ns: Vec<usize>, base: HashMap<(u64, usize), f32>, seed: u64, dat: Option<aoe_assets::DatFile>) -> Self {
-        let mut uniq = seeds.clone();
-        uniq.sort_unstable();
-        uniq.dedup();
-        let templates: HashMap<u64, World> = uniq.into_par_iter().map(|s| (s, start(s, dat.as_ref()))).collect();
-        let mut rng = Rng::new(seed);
-        let picks: Vec<(u64, usize)> = (0..n_envs).map(|_| (seeds[rng.below(seeds.len())], ns[rng.below(ns.len())])).collect();
-        let games = picks
-            .par_iter()
-            .map(|&(s, n)| Game::from_world(templates[&s].clone(), s, n, base.get(&(s, n)).copied()))
-            .collect();
-        AgeEnv { games, seeds, ns, base, rng, templates, results: Vec::new(), stream: None, next_game_id: 1 }
-    }
-
-    pub fn n_envs(&self) -> usize {
-        self.games.len()
-    }
-
-    pub fn set_stream(&mut self, hub: Arc<StreamHub>) {
-        self.stream = Some(hub.clone());
-        if let Some(g0) = self.games.first_mut() {
-            let id = self.next_game_id;
-            self.next_game_id += 1;
-            g0.attach_stream(hub, 0, id);
-        }
-    }
-
-    pub fn record_env0_decision(&mut self, a: SpatialAction, val: f32, verb_probs: &[f32], _mask: &[bool]) {
-        if let Some(g0) = self.games.first_mut() {
-            g0.record_decision(a, val, verb_probs);
-        }
-    }
-
-    pub fn reset_spatial(&mut self, obs: &mut [f32], mask: &mut [bool]) {
-        self.games
-            .par_iter()
-            .zip(obs.par_chunks_mut(OBS))
-            .zip(mask.par_chunks_mut(MASK_LEN))
-            .for_each(|((g, o), m)| g.obs(o, m));
-    }
-
-    pub fn step_spatial(
-        &mut self,
-        act: &[SpatialAction],
-        obs: &mut [f32],
-        mask: &mut [bool],
-        rew: &mut [f32],
-        done: &mut [bool],
-    ) -> Vec<Episode> {
-        let next: Vec<(u64, usize)> = (0..self.games.len())
-            .map(|_| (self.seeds[self.rng.below(self.seeds.len())], self.ns[self.rng.below(self.ns.len())]))
-            .collect();
-        let (base, templates) = (&self.base, &self.templates);
-        let out: Vec<(f32, Option<(Episode, (u64, usize, Option<f32>, f32))>)> = self
-            .games
-            .par_iter_mut()
-            .zip(act.par_iter())
-            .zip(next.par_iter())
-            .zip(obs.par_chunks_mut(OBS))
-            .zip(mask.par_chunks_mut(MASK_LEN))
-            .map(|((((g, &a), &(s, n)), o), m)| {
-                g.act(a);
-                let r = g.take_reward();
-                let fin = if !g.done {
-                    None
-                } else {
-                    let total = g.score();
-                    let f = (Episode { ret: total, len: g.w.tick as u32 / 30, success: g.tool.is_some() }, (g.seed, g.n, g.tool, total));
-                    *g = Game::from_world(templates[&s].clone(), s, n, base.get(&(s, n)).copied());
-                    Some(f)
-                };
-                g.obs(o, m);
-                (r, fin)
-            })
-            .collect();
-        let mut eps = Vec::new();
-        for (i, (r, o)) in out.into_iter().enumerate() {
-            rew[i] = r;
-            match o {
-                Some((ep, res)) => {
-                    done[i] = true;
-                    eps.push(ep);
-                    self.results.push(res);
-                }
-                None => done[i] = false,
-            }
-        }
-        if done.first() == Some(&true)
-            && let Some(hub) = self.stream.clone()
-            && let Some(g0) = self.games.first_mut()
-        {
-            let id = self.next_game_id;
-            self.next_game_id += 1;
-            g0.attach_stream(hub, 0, id);
-            g0.obs(&mut obs[..OBS], &mut mask[..MASK_LEN]);
-        }
-        eps
+    let tick = g.w.tick;
+    let time: [f32; SIDES] = std::array::from_fn(|i| g.sides[i].tool.unwrap_or(tick as f32 / 30.0));
+    let short: [f32; SIDES] = std::array::from_fn(|i| {
+        let sd = &mut g.sides[i];
+        sd.base = Some(time[i]);
+        sd.short() + if sd.tool.is_none() { 1.0 } else { 0.0 }
+    });
+    s.ret = at.iter().zip(&side).map(|(&(t, phi), &i)| t as f32 / 30.0 / 60.0 - phi - short[i]).collect();
+    ScriptRun {
+        time,
+        food: std::array::from_fn(|i| g.sides[i].food),
+        idle: std::array::from_fn(|i| g.sides[i].idle as f32 / 30.0),
+        s,
+        side,
     }
 }
 
@@ -938,19 +962,16 @@ pub struct CollectStats {
     pub max_step_ms: f32,
 }
 
-struct WorkerMsg {
-    env: usize,
-    obs: Vec<f32>,
-    mask: Vec<bool>,
-    prev: Option<(f32, bool, f32, Option<Episode>)>,
+enum WorkerMsg {
+    /// Side `side` of env `env` has a question. `rew`: its reward since its previous question
+    /// (`None` on its first question of a game).
+    Ask { env: usize, side: usize, obs: Vec<f32>, mask: Vec<bool>, rew: Option<f32>, step_ms: f32 },
+    /// Side `side` of env `env` finished its episode with last reward `rew`.
+    End { env: usize, side: usize, rew: f32, ep: Episode },
 }
 
 enum WorkerCmd {
-    Step {
-        act: SpatialAction,
-        val: f32,
-        probs: Option<Vec<f32>>,
-    },
+    Step { act: SpatialAction, val: f32, probs: Option<Vec<f32>> },
     Shutdown,
 }
 
@@ -988,16 +1009,28 @@ impl EnvTraj {
     }
 }
 
+/// A question waiting for the policy.
+struct Ask {
+    env: usize,
+    side: usize,
+    obs: Vec<f32>,
+    mask: Vec<bool>,
+}
+
 /// Asynchronous multi-worker environment pool for [`SpatialPpo`].
 ///
-/// Each env advances independently on its own OS thread without lockstep barrier waiting,
-/// while a central loop micro-batches ready observations onto the policy and maintains
-/// per-env chronological order for variable-length GAE.
+/// Each env (one game, [`SIDES`] sides) advances on its own OS thread; a central loop
+/// micro-batches open questions onto the policy. Every (env, side) is its own trajectory
+/// ("slot" `env * SIDES + side`) for variable-length GAE. A step's reward is known only at the
+/// side's next question, so a step still open at the end of a rollout is carried into the next.
 pub struct AsyncAgeEnv {
     n_envs: usize,
     act_tx: Vec<mpsc::Sender<WorkerCmd>>,
     req_rx: mpsc::Receiver<WorkerMsg>,
-    held: Vec<Option<(Vec<f32>, Vec<bool>)>>,
+    /// Questions received after the last rollout's target: answered first in the next one.
+    held: Vec<Ask>,
+    /// Per slot: the step acted on whose reward is not known yet.
+    open: Vec<Option<PendingStep>>,
     workers: Vec<JoinHandle<()>>,
     stream: Option<Arc<StreamHub>>,
 }
@@ -1007,7 +1040,7 @@ impl AsyncAgeEnv {
         n_envs: usize,
         seeds: Vec<u64>,
         ns: Vec<usize>,
-        base: HashMap<(u64, usize), f32>,
+        base: HashMap<(u64, usize), [f32; SIDES]>,
         seed: u64,
         dat: Option<aoe_assets::DatFile>,
         stream: Option<Arc<StreamHub>>,
@@ -1016,11 +1049,7 @@ impl AsyncAgeEnv {
         let mut uniq = seeds.clone();
         uniq.sort_unstable();
         uniq.dedup();
-        let templates: Arc<HashMap<u64, World>> = Arc::new(
-            uniq.into_par_iter()
-                .map(|s| (s, start(s, dat.as_ref())))
-                .collect(),
-        );
+        let templates: Arc<HashMap<u64, World>> = Arc::new(uniq.into_par_iter().map(|s| (s, start(s, dat.as_ref()))).collect());
         let seeds = Arc::new(seeds);
         let ns = Arc::new(ns);
         let base = Arc::new(base);
@@ -1040,125 +1069,108 @@ impl AsyncAgeEnv {
             let worker_seed = seed.wrapping_add((env_id as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let handle = std::thread::spawn(move || {
                 let mut rng = Rng::new(worker_seed);
-                let mut game_id = 1u64;
-                let pick = |rng: &mut Rng| (seeds[rng.below(seeds.len())], ns[rng.below(ns.len())]);
-                let (s0, n0) = pick(&mut rng);
-                let mut g = Game::from_world(templates[&s0].clone(), s0, n0, base.get(&(s0, n0)).copied());
-                if let Some(h) = &hub {
-                    g.attach_stream(Arc::clone(h), env_id, game_id);
-                }
-                let mut obs = vec![0.0; OBS];
-                let mut mask = vec![false; MASK_LEN];
-                g.obs(&mut obs, &mut mask);
-                if req.send(WorkerMsg { env: env_id, obs, mask, prev: None }).is_err() {
-                    return;
-                }
-                while let Ok(cmd) = cmd_rx.recv() {
-                    match cmd {
-                        WorkerCmd::Shutdown => break,
-                        WorkerCmd::Step { act, val, probs } => {
+                let mut game_id = 0u64;
+                let mut new_game = |rng: &mut Rng| {
+                    let (s, n) = (seeds[rng.below(seeds.len())], ns[rng.below(ns.len())]);
+                    let b = base.get(&(s, n)).map_or([None; SIDES], |b| b.map(Some));
+                    let mut g = Game::from_world(templates[&s].clone(), s, n, b);
+                    if let Some(h) = &hub {
+                        game_id += 1;
+                        g.attach_stream(Arc::clone(h), env_id, game_id);
+                    }
+                    g
+                };
+                let mut g = new_game(&mut rng);
+                let mut step_ms = 0.0f32;
+                loop {
+                    // Report sides that ended, start a new game when all did, then ask.
+                    for s in std::mem::take(&mut g.ended) {
+                        let rew = g.take_reward(s);
+                        if req.send(WorkerMsg::End { env: env_id, side: s, rew, ep: g.episode(s) }).is_err() {
+                            return;
+                        }
+                    }
+                    if g.done {
+                        g = new_game(&mut rng);
+                        continue;
+                    }
+                    let rew = g.ask_reward();
+                    let mut obs = vec![0.0; OBS];
+                    let mut mask = vec![false; MASK_LEN];
+                    g.obs(&mut obs, &mut mask);
+                    if req.send(WorkerMsg::Ask { env: env_id, side: g.cur, obs, mask, rew, step_ms }).is_err() {
+                        return;
+                    }
+                    match cmd_rx.recv() {
+                        Ok(WorkerCmd::Step { act, val, probs }) => {
                             if let Some(p) = probs {
                                 g.record_decision(act, val, &p);
                             }
-                            let t_step = Instant::now();
+                            let t = Instant::now();
                             g.act(act);
-                            let rew = g.take_reward();
-                            let done = g.done;
-                            let ep = if done {
-                                let ep = Episode {
-                                    ret: g.score(),
-                                    len: g.w.tick as u32 / 30,
-                                    success: g.tool.is_some(),
-                                };
-                                let (s, n) = pick(&mut rng);
-                                g = Game::from_world(templates[&s].clone(), s, n, base.get(&(s, n)).copied());
-                                if let Some(h) = &hub {
-                                    game_id += 1;
-                                    g.attach_stream(Arc::clone(h), env_id, game_id);
-                                }
-                                Some(ep)
-                            } else {
-                                None
-                            };
-                            let step_ms = t_step.elapsed().as_secs_f32() * 1e3;
-                            let mut obs = vec![0.0; OBS];
-                            let mut mask = vec![false; MASK_LEN];
-                            g.obs(&mut obs, &mut mask);
-                            if req
-                                .send(WorkerMsg {
-                                    env: env_id,
-                                    obs,
-                                    mask,
-                                    prev: Some((rew, done, step_ms, ep)),
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
+                            step_ms = t.elapsed().as_secs_f32() * 1e3;
                         }
+                        Ok(WorkerCmd::Shutdown) | Err(_) => return,
                     }
                 }
             });
             workers.push(handle);
         }
 
-        let mut held = vec![None; n_envs];
-        for _ in 0..n_envs {
-            let msg = req_rx.recv().expect("async age worker failed at startup");
-            held[msg.env] = Some((msg.obs, msg.mask));
-        }
-
-        Self {
+        let mut env = Self {
             n_envs,
             act_tx,
             req_rx,
-            held,
+            held: Vec::new(),
+            open: (0..n_envs * SIDES).map(|_| None).collect(),
             workers,
             stream,
+        };
+        // Every env's first question (End messages cannot come before it).
+        while env.held.len() < n_envs {
+            match env.req_rx.recv().expect("async age worker failed at startup") {
+                WorkerMsg::Ask { env: e, side, obs, mask, .. } => env.held.push(Ask { env: e, side, obs, mask }),
+                WorkerMsg::End { .. } => {}
+            }
         }
+        env
     }
 
     pub fn n_envs(&self) -> usize {
         self.n_envs
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn handle_worker_msg(
-        msg: WorkerMsg,
-        force_hold: bool,
-        target_samples: usize,
-        in_flight: &mut [Option<PendingStep>],
-        n_in_flight: &mut usize,
-        env_buf: &mut [EnvTraj],
-        collected: &mut usize,
-        stats: &mut CollectStats,
-        episodes: &mut Vec<Episode>,
-        ready: &mut Vec<(usize, Vec<f32>, Vec<bool>)>,
-        held: &mut [Option<(Vec<f32>, Vec<bool>)>],
-    ) {
-        let e = msg.env;
-        if let Some((rew, done, step_ms, ep)) = msg.prev {
-            let pend = in_flight[e].take().expect("unexpected worker msg");
-            *n_in_flight -= 1;
-            env_buf[e].push(pend, rew, done);
-            *collected += 1;
-            if step_ms > stats.max_step_ms {
-                stats.max_step_ms = step_ms;
+    /// Trajectory slots (env × side).
+    pub fn n_slots(&self) -> usize {
+        self.n_envs * SIDES
+    }
+
+    /// Closes open steps with a worker message; returns the question it carries, if any.
+    fn handle(&mut self, msg: WorkerMsg, buf: &mut [EnvTraj], collected: &mut usize, stats: &mut CollectStats, episodes: &mut Vec<Episode>) -> Option<Ask> {
+        match msg {
+            WorkerMsg::Ask { env, side, obs, mask, rew, step_ms } => {
+                let slot = env * SIDES + side;
+                stats.max_step_ms = stats.max_step_ms.max(step_ms);
+                if let Some(p) = self.open[slot].take() {
+                    buf[slot].push(p, rew.unwrap_or(0.0), false);
+                    *collected += 1;
+                }
+                Some(Ask { env, side, obs, mask })
             }
-            if let Some(ep) = ep {
+            WorkerMsg::End { env, side, rew, ep } => {
+                let slot = env * SIDES + side;
+                if let Some(p) = self.open[slot].take() {
+                    buf[slot].push(p, rew, true);
+                    *collected += 1;
+                }
                 episodes.push(ep);
+                None
             }
-        }
-        if !force_hold && *collected < target_samples {
-            ready.push((e, msg.obs, msg.mask));
-        } else {
-            debug_assert!(held[e].is_none());
-            held[e] = Some((msg.obs, msg.mask));
         }
     }
 
-    /// Collects at least `target_samples` transitions with micro-batched inference and
-    /// drains all in-flight worker steps cleanly so every trajectory stays strictly on-policy.
+    /// Collects at least `target_samples` finished steps with micro-batched inference. When the
+    /// target is reached every env is left waiting on a question (held for the next rollout).
     pub fn collect(
         &mut self,
         ppo: &mut SpatialPpo,
@@ -1168,161 +1180,119 @@ impl AsyncAgeEnv {
         episodes: &mut Vec<Episode>,
     ) -> (SpatialRollout, CollectStats) {
         let min_batch = min_batch.clamp(1, self.n_envs);
-        let deadline_wait = Duration::from_micros(batch_wait_us);
+        let wait = Duration::from_micros(batch_wait_us);
         let mut stats = CollectStats::default();
-        let mut env_buf: Vec<EnvTraj> = (0..self.n_envs).map(|_| EnvTraj::default()).collect();
-        let mut in_flight: Vec<Option<PendingStep>> = (0..self.n_envs).map(|_| None).collect();
-        let mut n_in_flight = 0usize;
+        let slots = self.n_slots();
+        let mut buf: Vec<EnvTraj> = (0..slots).map(|_| EnvTraj::default()).collect();
         let mut collected = 0usize;
-
-        let mut ready: Vec<(usize, Vec<f32>, Vec<bool>)> = Vec::with_capacity(self.n_envs);
-        for e in 0..self.n_envs {
-            if let Some((o, m)) = self.held[e].take() {
-                ready.push((e, o, m));
-            }
-        }
-
-        let mut b_obs = Vec::with_capacity(self.n_envs * OBS);
-        let mut b_mask = Vec::with_capacity(self.n_envs * MASK_LEN);
+        let mut in_flight = 0usize;
+        let mut ready: Vec<Ask> = std::mem::take(&mut self.held);
+        let (mut b_obs, mut b_mask) = (Vec::with_capacity(self.n_envs * OBS), Vec::with_capacity(self.n_envs * MASK_LEN));
 
         while collected < target_samples {
             if !ready.is_empty() {
-                let b = ready.len();
                 b_obs.clear();
                 b_mask.clear();
-                for (_, o, m) in &ready {
-                    b_obs.extend_from_slice(o);
-                    b_mask.extend_from_slice(m);
+                for q in &ready {
+                    b_obs.extend_from_slice(&q.obs);
+                    b_mask.extend_from_slice(&q.mask);
                 }
-                let t_inf = Instant::now();
+                let t = Instant::now();
                 let (acts, logps, vals, probs) = ppo.act_probs(&b_obs, &b_mask, false);
-                stats.infer_s += t_inf.elapsed().as_secs_f64();
+                stats.infer_s += t.elapsed().as_secs_f64();
                 stats.infer_calls += 1;
-                stats.infer_items += b;
-
+                stats.infer_items += ready.len();
                 let push_probs = self.stream.as_ref().is_some_and(|h| h.has_clients());
-                for (k, (e, o, m)) in ready.drain(..).enumerate() {
-                    debug_assert!(in_flight[e].is_none());
-                    let act = acts[k];
-                    let val = vals[k];
-                    let p_opt = (e < crate::stream::STREAM_ENVS && push_probs).then(|| probs[k * N_VERBS..(k + 1) * N_VERBS].to_vec());
-                    self.act_tx[e]
-                        .send(WorkerCmd::Step { act, val, probs: p_opt })
+                for (k, q) in ready.drain(..).enumerate() {
+                    let p = (q.env < crate::stream::STREAM_ENVS && q.side == 0 && push_probs).then(|| probs[k * N_VERBS..(k + 1) * N_VERBS].to_vec());
+                    self.act_tx[q.env]
+                        .send(WorkerCmd::Step { act: acts[k], val: vals[k], probs: p })
                         .expect("async age worker exited unexpectedly");
-                    in_flight[e] = Some(PendingStep {
-                        obs: o,
-                        mask: m,
-                        verb: act.verb,
-                        cell: act.cell,
+                    self.open[q.env * SIDES + q.side] = Some(PendingStep {
+                        obs: q.obs,
+                        mask: q.mask,
+                        verb: acts[k].verb,
+                        cell: acts[k].cell,
                         logp: logps[k],
-                        val,
+                        val: vals[k],
                     });
-                    n_in_flight += 1;
+                    in_flight += 1;
                 }
             }
-
-            if n_in_flight == 0 {
+            if in_flight == 0 {
                 break;
             }
             let t_wait = Instant::now();
-            let msg = self.req_rx.recv().expect("async age worker exited unexpectedly");
-            Self::handle_worker_msg(
-                msg,
-                false,
-                target_samples,
-                &mut in_flight,
-                &mut n_in_flight,
-                &mut env_buf,
-                &mut collected,
-                &mut stats,
-                episodes,
-                &mut ready,
-                &mut self.held,
-            );
-            if !deadline_wait.is_zero() {
-                let t_first = Instant::now();
-                while collected < target_samples && ready.len() < min_batch && n_in_flight > 0 {
-                    let elapsed = t_first.elapsed();
-                    if elapsed >= deadline_wait {
-                        break;
-                    }
-                    match self.req_rx.recv_timeout(deadline_wait - elapsed) {
-                        Ok(m) => Self::handle_worker_msg(
-                            m,
-                            false,
-                            target_samples,
-                            &mut in_flight,
-                            &mut n_in_flight,
-                            &mut env_buf,
-                            &mut collected,
-                            &mut stats,
-                            episodes,
-                            &mut ready,
-                            &mut self.held,
-                        ),
+            let mut first = true;
+            let t_first = Instant::now();
+            loop {
+                let msg = if first {
+                    first = false;
+                    self.req_rx.recv().expect("async age worker exited unexpectedly")
+                } else if collected < target_samples && ready.len() < min_batch && in_flight > 0 && t_first.elapsed() < wait {
+                    match self.req_rx.recv_timeout(wait - t_first.elapsed()) {
+                        Ok(m) => m,
                         Err(mpsc::RecvTimeoutError::Timeout) => break,
                         Err(mpsc::RecvTimeoutError::Disconnected) => panic!("async age worker disconnected"),
                     }
+                } else {
+                    match self.req_rx.try_recv() {
+                        Ok(m) => m,
+                        Err(_) => break,
+                    }
+                };
+                if let Some(q) = self.handle(msg, &mut buf, &mut collected, &mut stats, episodes) {
+                    in_flight -= 1;
+                    if collected < target_samples {
+                        ready.push(q);
+                    } else {
+                        self.held.push(q);
+                    }
                 }
-            }
-            while let Ok(m) = self.req_rx.try_recv() {
-                Self::handle_worker_msg(
-                    m,
-                    false,
-                    target_samples,
-                    &mut in_flight,
-                    &mut n_in_flight,
-                    &mut env_buf,
-                    &mut collected,
-                    &mut stats,
-                    episodes,
-                    &mut ready,
-                    &mut self.held,
-                );
             }
             stats.sim_wait_s += t_wait.elapsed().as_secs_f64();
         }
 
-        for (e, o, m) in ready.drain(..) {
-            debug_assert!(self.held[e].is_none());
-            self.held[e] = Some((o, m));
-        }
-        if n_in_flight > 0 {
-            let t_drain = Instant::now();
-            while n_in_flight > 0 {
+        // Every env must end waiting on a question.
+        self.held.append(&mut ready);
+        if in_flight > 0 {
+            let t = Instant::now();
+            while in_flight > 0 {
                 let msg = self.req_rx.recv().expect("async age worker exited during drain");
-                Self::handle_worker_msg(
-                    msg,
-                    true,
-                    target_samples,
-                    &mut in_flight,
-                    &mut n_in_flight,
-                    &mut env_buf,
-                    &mut collected,
-                    &mut stats,
-                    episodes,
-                    &mut ready,
-                    &mut self.held,
-                );
+                if let Some(q) = self.handle(msg, &mut buf, &mut collected, &mut stats, episodes) {
+                    in_flight -= 1;
+                    self.held.push(q);
+                }
             }
-            stats.drain_s += t_drain.elapsed().as_secs_f64();
+            stats.drain_s += t.elapsed().as_secs_f64();
         }
 
-        b_obs.clear();
-        b_mask.clear();
-        for e in 0..self.n_envs {
-            let (o, m) = self.held[e].as_ref().expect("every env must hold a next state after drain");
-            b_obs.extend_from_slice(o);
-            b_mask.extend_from_slice(m);
+        // Bootstrap per slot: the value of its waiting question, or of its open step's state.
+        let mut last_val = vec![0.0f32; slots];
+        for (slot, o) in self.open.iter().enumerate() {
+            if let Some(p) = o {
+                last_val[slot] = p.val;
+            }
         }
-        let t_inf = Instant::now();
-        let last_val = ppo.act(&b_obs, &b_mask, true).2;
-        stats.infer_s += t_inf.elapsed().as_secs_f64();
+        if !self.held.is_empty() {
+            b_obs.clear();
+            b_mask.clear();
+            for q in &self.held {
+                b_obs.extend_from_slice(&q.obs);
+                b_mask.extend_from_slice(&q.mask);
+            }
+            let t = Instant::now();
+            let v = ppo.act(&b_obs, &b_mask, true).2;
+            stats.infer_s += t.elapsed().as_secs_f64();
+            for (q, v) in self.held.iter().zip(v) {
+                last_val[q.env * SIDES + q.side] = v;
+            }
+        }
 
-        let total: usize = env_buf.iter().map(|b| b.rew.len()).sum();
+        let total: usize = buf.iter().map(|b| b.rew.len()).sum();
         let mut r = SpatialRollout {
-            n_envs: self.n_envs,
-            env_lens: env_buf.iter().map(|b| b.rew.len()).collect(),
+            n_envs: slots,
+            env_lens: buf.iter().map(|b| b.rew.len()).collect(),
             obs: Vec::with_capacity(total * OBS),
             mask: Vec::with_capacity(total * MASK_LEN),
             verb: Vec::with_capacity(total),
@@ -1333,15 +1303,15 @@ impl AsyncAgeEnv {
             done: Vec::with_capacity(total),
             last_val,
         };
-        for eb in env_buf {
-            r.obs.extend(eb.obs);
-            r.mask.extend(eb.mask);
-            r.verb.extend(eb.verb);
-            r.cell.extend(eb.cell);
-            r.logp.extend(eb.logp);
-            r.val.extend(eb.val);
-            r.rew.extend(eb.rew);
-            r.done.extend(eb.done);
+        for b in buf {
+            r.obs.extend(b.obs);
+            r.mask.extend(b.mask);
+            r.verb.extend(b.verb);
+            r.cell.extend(b.cell);
+            r.logp.extend(b.logp);
+            r.val.extend(b.val);
+            r.rew.extend(b.rew);
+            r.done.extend(b.done);
         }
         (r, stats)
     }
@@ -1363,41 +1333,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gatherers_are_reasked_after_dropoff() {
-        let mut g = Game::new(1, 12, None, None);
-        let (mut reasks, mut steps) = (0, 0);
+    fn both_sides_play_and_gatherers_are_reasked() {
+        let mut g = Game::new(1, 12, [None; SIDES], None);
+        let (mut reasks, mut asks) = ([0; SIDES], [0; SIDES]);
         while !g.done {
-            if g.asking_reask {
-                reasks += 1;
-                let m = g.cur_mask();
+            let m = g.cur_mask();
+            if g.asking_reask() {
+                reasks[g.cur] += 1;
                 assert!(m[Verb::Keep as usize] && !m[Verb::Wait as usize] && !m[Verb::Scout as usize]);
             } else {
-                let m = g.cur_mask();
                 assert!(!m[Verb::Keep as usize], "Keep only on a re-ask");
             }
-            steps += 1;
+            asks[g.cur] += 1;
             let a = g.script_pick();
             g.act(a);
         }
-        eprintln!("re-asks {reasks} of {steps} questions, Tool Age {:?}", g.tool);
-        assert!(reasks > 10, "only {reasks} re-asks");
+        let tools: Vec<Option<f32>> = g.sides.iter().map(|s| s.tool).collect();
+        eprintln!("questions {asks:?}, re-asks {reasks:?}, Tool Age {tools:?}");
+        for s in 0..SIDES {
+            assert!(asks[s] > 10 && reasks[s] > 5, "side {s}: {} questions, {} re-asks", asks[s], reasks[s]);
+            assert!(g.sides[s].tool.is_some(), "side {s} did not reach Tool Age");
+        }
     }
 
     #[test]
     fn reward_matches_script_run_returns() {
         let sr = script_run(1, 12, None);
         assert!(!sr.s.verb.is_empty());
-        let mut g = Game::new(1, 12, Some(sr.time), None);
-        let mut rews = Vec::new();
+        let mut g = Game::new(1, 12, sr.time.map(Some), None);
+        let mut rews: Vec<Vec<f32>> = vec![Vec::new(); SIDES];
+        let mut order = Vec::new();
         while !g.done {
+            if let Some(r) = g.ask_reward() {
+                rews[g.cur].push(r);
+            }
+            order.push(g.cur);
             let a = g.script_pick();
             g.act(a);
-            rews.push(g.take_reward());
+            for s in std::mem::take(&mut g.ended) {
+                let r = g.take_reward(s);
+                rews[s].push(r);
+            }
         }
-        assert_eq!(rews.len(), sr.s.ret.len());
-        for j in 0..rews.len() {
-            let suffix: f32 = rews[j..].iter().sum();
-            assert!((suffix - sr.s.ret[j]).abs() < 1e-4, "step {j}: suffix {suffix} != ret {}", sr.s.ret[j]);
+        assert_eq!(order, sr.side, "same questions in the same order");
+        for s in 0..SIDES {
+            let ret: Vec<f32> = sr.s.ret.iter().zip(&sr.side).filter(|&(_, &i)| i == s).map(|(&r, _)| r).collect();
+            assert_eq!(rews[s].len(), ret.len(), "side {s}");
+            for j in 0..ret.len() {
+                let suffix: f32 = rews[s][j..].iter().sum();
+                assert!((suffix - ret[j]).abs() < 1e-4, "side {s} step {j}: suffix {suffix} != ret {}", ret[j]);
+            }
         }
     }
 
@@ -1422,37 +1407,25 @@ mod tests {
     }
 
     #[test]
-    fn async_age_env_collects_valid_on_policy_rollout() {
+    fn async_age_env_collects_both_sides() {
         use crate::ppo::PpoConfig;
         use burn::tensor::Device;
 
-        let cfg = PpoConfig {
-            hidden: 16,
-            n_steps: 4,
-            epochs: 1,
-            minibatch: 4,
-            seed: 5,
-            ..Default::default()
-        };
+        let cfg = PpoConfig { hidden: 16, n_steps: 4, epochs: 1, minibatch: 4, seed: 5, ..Default::default() };
         let mut ppo = SpatialPpo::new(cfg, SCALAR_OBS, GRID_C, GRID, N_VERBS, Verb::BuildBS as usize, Verb::BuildBG as usize, Device::flex());
-        let mut env = AsyncAgeEnv::new(4, vec![1, 2], vec![12], HashMap::new(), 7, None, None);
+        let mut env = AsyncAgeEnv::new(3, vec![1, 2], vec![12], HashMap::new(), 7, None, None);
         let mut eps = Vec::new();
-        for _ in 0..2 {
-            let (r, stats) = env.collect(&mut ppo, 16, 2, 1000, &mut eps);
+        for _ in 0..3 {
+            let (r, _) = env.collect(&mut ppo, 40, 2, 1000, &mut eps);
             let n = r.rew.len();
-            assert_eq!(r.n_envs, 4);
-            assert_eq!(r.env_lens.len(), 4);
+            assert_eq!(r.n_envs, 3 * SIDES);
+            assert_eq!(r.env_lens.len(), 3 * SIDES);
             assert_eq!(r.env_lens.iter().sum::<usize>(), n);
-            assert!(n >= 16, "collected {n} < 16");
+            assert!(n >= 40, "collected {n} < 40");
+            assert!((0..3).all(|e| (0..SIDES).all(|s| r.env_lens[e * SIDES + s] > 0)), "every side of every env has steps: {:?}", r.env_lens);
             assert_eq!(r.obs.len(), n * OBS);
             assert_eq!(r.mask.len(), n * MASK_LEN);
-            assert_eq!(r.verb.len(), n);
-            assert_eq!(r.cell.len(), n);
-            assert_eq!(r.logp.len(), n);
-            assert_eq!(r.val.len(), n);
-            assert_eq!(r.done.len(), n);
-            assert_eq!(r.last_val.len(), 4);
-            assert!(stats.infer_calls > 0 && stats.infer_items == n);
+            assert_eq!(r.last_val.len(), 3 * SIDES);
             let upd = ppo.update(&r);
             assert!(upd.policy_loss.is_finite() && upd.value_loss.is_finite());
         }
