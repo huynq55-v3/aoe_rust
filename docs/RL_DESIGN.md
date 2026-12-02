@@ -893,6 +893,103 @@ Chi tiết và số đo: `docs/SESSION_2026-12-01.md`.
 - **Chuẩn mới (người dùng):** 24 dân. Bronze Age để phase sau; trước đó lên đời 2 rồi đánh nhau trên map 1v1 nhỏ nhất. Bronze cần 800 thịt và 2 trong 3 nhà Market / Archery Range / Stable; Archery Range và Stable cần Barracks (`probe_age`).
 - **Cách làm:** quan sát replay từng map, map nào đạt tiêu chí thì sang map khác; ứng hết thì chuyển sang RL. Map 1 (24 dân): bấm lên đời 9:44, lên Tool Age 11:44, 678 thịt; người dùng cho rằng map xấu, chuyển sang map 2.
 
+### 7.0g Từ LênĐời2 sang 1v1 Shang chỉ thưởng thắng/thua (người dùng chốt 2026-12-02)
+
+**Hiện trạng LênĐời2 RL (commit `73b0557`):**
+- RL giao việc cho từng dân rảnh và chọn chỗ đặt BS/BG. Các kỹ năng (hái, săn, câu voi, xây) chạy bằng script.
+- Ván kết thúc ngay khi bấm lên đời 2. Thời gian lên đời = lúc bấm + thời gian nghiên cứu (DAT). Không phạt food: đủ 500 là phải bấm ngay.
+- Reward: tổng cả ván = (thời gian của script − thời gian của AI) tính bằng phút; không lên đời thì phạt thêm.
+- Shaping theo hiệu thế năng (`gamma = 1`, đòi lại ở cuối ván nên không đổi cách chơi tối ưu):
+  - Tài nguyên đã hái: 400 tài nguyên = 1 phút.
+  - Vị trí BG đầu tiên so với bụi quả đã thấy: ±0,2 phút.
+  - `--lam 0.9` để shaping có tác dụng thật lên advantage.
+- Quân Shang (dân 35 food). Env chạy bất đồng bộ, mỗi env một luồng.
+- **Điều kiện chuyển sang 1v1:** Score50 ≥ 0 so với script và Done50 gần 100%. Kiểm tra lại bằng `eval_age` trên 32 map cố định.
+
+**Mục tiêu:** 2 quân Shang đánh nhau trên map nhỏ nhất. Reward duy nhất là thắng/thua (hòa khi hết giờ). Shaping chỉ được dùng loại theo hiệu thế năng.
+
+**Luật ván:**
+- **Khóa đời 4 (Iron) cho cả hai bên.** Engine hiện chưa có cấu hình giới hạn đời; cần thêm vào `GameConfig` và kiểm tra trong `can_advance_age`.
+- Giới hạn độ dài ván, dự kiến 30 phút game. Hết giờ thì phân thắng thua theo điểm (quân, nhà, dân còn lại) hoặc tính hòa; chốt khi viết env.
+
+**Hai giai đoạn chiến thuật:**
+1. **Đời 2, đánh sớm.** Map nhỏ nên quân tới nhà địch nhanh. Shang dân rẻ nên vừa đánh vừa đẻ dân được. Quyết định của AI:
+   - Loại quân và số nhà lính.
+   - Lúc xuất quân: bao nhiêu quân thì đi.
+   - Mục tiêu: dân đang hái, hay nhà và TC.
+   - Lúc rút quân.
+2. **Đời 3, khi đánh đời 2 không thắng được.** Quyết định quan trọng nhất là lúc bỏ đánh để bấm lên đời 3: sớm quá thì phí đợt đánh, muộn quá thì tụt kinh tế. Ở đời 3: chọn đội quân chính và lúc đánh trận quyết định. Đời 3 coi như đủ để kết thúc ván.
+
+**Kiến trúc: hai tầng.**
+- **Tầng chiến thuật / kinh tế:** đẻ lính gì, xây nhà lính, lên đời 3, giao việc cho dân. Quyết định vài chục giây một lần, hoặc khi có sự kiện. Phần kinh tế dùng các kỹ năng hiện có; LênĐời2 là kỹ năng đầu tiên.
+- **Tầng micro: điều khiển riêng từng con lính, không có tầng nhóm.** Đây là chỗ AI vượt người rõ nhất. Người chơi giỏi thường cho cả đội quân đi cùng nhau hoặc đưa quân ra dần từng tốp. AI có thể ra lệnh cho từng con mỗi phần giây: dồn sát thương vừa đủ hạ một con, kéo con sắp chết ra sau, bắt tốp quân lẻ trước khi chúng gộp lại.
+- Shaping (tùy chọn, theo hiệu thế năng): chênh lệch giá trị quân và kinh tế giữa hai bên.
+
+**Micro: 3 lệnh cho mỗi con lính (người dùng chốt 2026-12-02):**
+1. **Hold** → `Command::Stop`: đứng tại chỗ.
+2. **Đi tới tọa độ X** → `Command::Move`. X chọn theo một trong hai cách:
+   - Ô quanh con lính (ví dụ 8 hướng × 3 khoảng cách) cho micro: lùi, né, dàn quân.
+   - Ô trên lưới thô cả bản đồ (như lưới 16×16 của BS/BG) để đi xa.
+3. **Tấn công Y** → `Command::AttackUnit`. Mạng chọn trong danh sách đơn vị và nhà địch đang thấy được (dạng pointer). Mask chỉ mở mục tiêu nhìn thấy và còn sống.
+
+Không có lệnh "đi theo": gộp quân là nhiều con cùng nhận lệnh đi tới một tọa độ.
+
+**Mạng và chi phí tính toán:**
+- Mọi con lính dùng **chung một mạng**, nhìn thấy cả quân mình lẫn quân địch (attention trên danh sách đơn vị). Phối hợp như dồn sát thương hay chờ nhau trước khi đánh phải tự hình thành khi train, như OpenAI Five điều khiển từng hero.
+- Mỗi lệnh kéo dài tới khi con lính được **hỏi lại**:
+  - Đã tới nơi, hoặc mục tiêu chết hay ra khỏi tầm nhìn.
+  - Bị đánh.
+  - Đang ở gần địch: hỏi định kỳ 2–4 lần mỗi giây game.
+  - Ở xa địch: chỉ hỏi khi lệnh cũ kết thúc. Một con có thể đi cả bản đồ với một quyết định.
+- Mọi con cần hỏi trong cùng một tick được gom thành một lô (kết hợp với env bất đồng bộ), nên chi phí chủ yếu theo số con đang giao tranh, không theo tổng số quân.
+- **Được và mất:** hỏi dày thì micro giỏi hơn nhưng mô phỏng chậm hơn, nên train được ít ván hơn. Tần suất hỏi khi đang đánh là một tham số; chọn bằng số đo, ví dụ so 2 / 4 / 8 lần mỗi giây game theo tỉ lệ thắng và số ván mỗi giờ.
+
+**Phải kiểm tra trong engine trước khi làm micro:**
+- Sau `Stop`, đơn vị về trạng thái rảnh. Nếu unit AI làm nó tự lao vào đánh và đuổi theo địch, thì Hold không thực sự là đứng yên. Khi đó cần sửa: đơn vị do RL điều khiển chỉ bắn mục tiêu trong tầm, không tự đuổi.
+- Khi đang `Move`, đơn vị có tự đánh trả hay không.
+- Lệnh của RL không bị unit AI ghi đè giữa chừng (xem §3.3: `is_human = true` cho cả hai phe).
+
+**Đánh giá micro trước khi ghép vào ván đầy đủ:** các bài 5v5 và 10v10 với hai kiểu đối thủ: đưa quân ra dần từng tốp, và đi cả đội. So với unit AI mặc định và với baseline viết tay biết dồn sát thương (M2, §7).
+
+**Một mô hình chung cho mọi loại đơn vị (người dùng chốt 2026-12-02):**
+- Không làm mỗi loại quân một mô hình: quân hiếm (lạc đà, ngựa chém) sẽ thiếu dữ liệu, các mô hình riêng không thấy ý đồ của nhau, và nhiều lần chạy lô nhỏ thì phí GPU.
+- Mỗi đơn vị vào mô hình kèm embedding loại, máu, vị trí, việc đang làm. Phần thân attention trên danh sách đơn vị của cả hai phe.
+- Đầu ra theo nhóm lệnh, chọn bằng mask theo loại đơn vị:
+  - **Lệnh chung cho mọi đơn vị, kể cả dân:** di chuyển tới X, tấn công Y, hold. Dân cũng tấn công được dân hay thợ săn của địch.
+  - **Lệnh riêng của dân:** tiếp tục việc đang làm (Keep), gỗ, quả, hươu, làm ruộng, xây, sửa.
+- Săn voi vẫn là script cho cả đội 5–6 dân; dân trong đội voi ra khỏi vòng lặp tới khi xong.
+- Chỉ tách mô hình nếu đo được hai việc làm hỏng nhau. Có thể bắt đầu bằng hai mô hình (kinh tế, chiến đấu) rồi gộp phần thân sau.
+
+**Vòng lặp hỏi từng đơn vị (bước 1 đã làm, 2026-12-02):**
+- Trước đây dân chỉ được hỏi khi rảnh; đã đi chặt gỗ thì chặt mãi.
+- Bước 1: dân chặt gỗ và hái quả được hỏi lại **ngay sau mỗi lần nộp hàng** (lúc đổi việc không mất gì). Lệnh mới Keep; script luôn chọn Keep nên thời gian của script không đổi. Thợ săn hươu chưa được hỏi lại (kỹ năng săn hươu chưa có hàm rút một thợ săn).
+- Bước 2: thêm xây nhà, sửa nhà, làm ruộng, đi tới X, tấn công; gộp chung vòng lặp với lính.
+- Hỏi lại còn khi: rảnh, nguồn đang khai thác hết, bị tấn công, có việc mới (sắp hết chỗ dân).
+
+**Hai phe Shang trên cùng một bản đồ:**
+- Env một phe không dạy được việc tranh hươu, voi, bụi quả ở giữa bản đồ, hay bị quấy khi đang hái. Vào 1v1 thì cách chơi đã học có thể hỏng.
+- Lộ trình: (1) phe 2 cũng chạy LênĐời2 trên cùng bản đồ, chưa đánh nhau, chỉ tranh tài nguyên; mẫu của cả hai phe đều dùng để train (gấp đôi dữ liệu, và đối thủ mạnh dần theo AI); (2) phe 2 quấy rối nhẹ; (3) đánh nhau thật.
+
+**Đối thủ và cách học:**
+1. Viết 2–3 bot script Shang có lối chơi khác nhau, ví dụ đánh sớm ở đời 2, và lên thẳng đời 3. Chúng vừa là thầy để học theo (BC), vừa là đối thủ.
+2. BC theo các bot, để ngay từ đầu các ván có thắng thua thật chứ không phải may rủi.
+3. PPO đánh với các bot script, tới khi thắng ổn định.
+4. Self-play có league (§6): giữ kho phiên bản cũ, chọn đối thủ theo PFSP, luôn trộn các bot script làm mốc. Tránh chỉ đánh với bản mới nhất, vì dễ xoay vòng kiểu A thắng B, B thắng C, C thắng A.
+
+**Việc phải làm trước khi train:**
+- Đọc DAT để liệt kê quân của Shang ở đời 2 và đời 3: giá, chỉ số, công nghệ tiền đề. Chưa kiểm tra quân nào mạnh.
+- Kiểm tra giao tranh trong engine khớp decomp: sát thương, giáp, tầm bắn, cách lính tự chọn mục tiêu. Kiểm tra cả việc đánh nhà và TC bắn.
+- Đo tốc độ mô phỏng của một ván 1v1 đầy đủ, để ước lượng số ván train được mỗi giờ.
+
+**Thứ tự:**
+1. LênĐời2 đạt điều kiện ở trên.
+2. Khóa đời 4, có luật hết giờ.
+3. Bot Shang đánh sớm bằng script.
+4. Kiểm tra engine cho micro, rồi train micro từng con lính trên các bài 5v5 / 10v10.
+5. AI chọn chiến thuật, học theo bot; micro đã train điều khiển lính khi giao tranh.
+6. AI đánh với các bot.
+7. Self-play có league.
+
 ### 7.1 Kỹ năng bố trí căn cứ (bọc bằng nhà và nhà quân sự), cập nhật 2026-11-29
 
 Đề xuất trước dùng thuật toán min-cut viết tay. Người dùng phản biện là cách đó không đủ tổng quát vì ba lý do:

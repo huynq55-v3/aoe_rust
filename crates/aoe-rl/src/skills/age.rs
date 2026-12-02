@@ -39,9 +39,9 @@ pub const GRID_C: usize = 10;
 pub const GRID_OBS: usize = GRID_C * GRID_CELLS;
 
 /// Scalar observation count appended before the `GRID_C × GRID × GRID` spatial map.
-pub const SCALAR_OBS: usize = 39;
+pub const SCALAR_OBS: usize = 42;
 
-pub const N_VERBS: usize = 7;
+pub const N_VERBS: usize = 8;
 pub const MASK_LEN: usize = N_VERBS + 2 * GRID_CELLS;
 
 pub const MAX_PITS: usize = 3;
@@ -66,6 +66,8 @@ pub enum Verb {
     BuildBS = 5,
     /// Build a Granary in spatial grid cell `cell`.
     BuildBG = 6,
+    /// Re-ask after a drop-off: keep the current job.
+    Keep = 7,
 }
 
 impl Verb {
@@ -77,6 +79,7 @@ impl Verb {
         Verb::Scout,
         Verb::BuildBS,
         Verb::BuildBG,
+        Verb::Keep,
     ];
 
     pub const NAMES: [&'static str; N_VERBS] = [
@@ -87,6 +90,7 @@ impl Verb {
         "scout",
         "build_bs",
         "build_bg",
+        "keep",
     ];
 
     #[inline]
@@ -141,6 +145,8 @@ struct BerryCluster {
 }
 
 pub struct AgeUp {
+    /// Set while a busy villager is re-asked after a drop-off: its job (`"wood"` / `"berries"`).
+    pub ask_job: Option<&'static str>,
     pub target_vils: usize,
     pub hunt_way: HuntWay,
     tc: EntityId,
@@ -212,6 +218,7 @@ impl AgeUp {
             bg_build: None,
             bronze: None,
             tool_at: None,
+            ask_job: None,
             bronze_at: None,
             bronze_prep: false,
             wood: None,
@@ -310,6 +317,35 @@ impl AgeUp {
             b.push(s.unit);
         }
         b
+    }
+
+    /// Wood and berry gatherers (the villagers re-asked after a drop-off).
+    pub fn gatherers(&self) -> Vec<EntityId> {
+        let mut out: Vec<EntityId> = self.wood.iter().filter(|h| !h.is_cancelling()).flat_map(|h| h.vils.iter().copied()).collect();
+        for h in self.berries.iter().filter(|h| !h.is_cancelling()) {
+            out.extend(h.vils.iter().copied());
+        }
+        out
+    }
+
+    /// Takes `v` out of its wood/berry group (it just dropped off, so it carries nothing).
+    pub fn release_gatherer(&mut self, v: EntityId) {
+        self.remove_from_harvests(v);
+    }
+
+    /// Mask for re-asking gatherer `v` (job `job`): keep it, or move it to another gather job
+    /// or a build; its own job, Wait and Scout are off.
+    pub fn reask_mask(&self, w: &World, belief: &Belief, job: &str) -> [bool; MASK_LEN] {
+        let mut m = self.full_mask(w, belief, false);
+        m[Verb::Wait as usize] = false;
+        m[Verb::Scout as usize] = false;
+        match job {
+            "wood" => m[Verb::Wood as usize] = false,
+            "berries" => m[Verb::Berries as usize] = false,
+            _ => {}
+        }
+        m[Verb::Keep as usize] = true;
+        m
     }
 
     fn remove_from_harvests(&mut self, v: EntityId) {
@@ -1126,7 +1162,7 @@ impl AgeUp {
     pub fn apply_action(&mut self, w: &World, belief: &Belief, v: Option<EntityId>, act: SpatialAction, why: &str) {
         let verb = Verb::from_index(act.verb);
         match verb {
-            Verb::Wait => {}
+            Verb::Wait | Verb::Keep => {}
             Verb::Wood => {
                 let Some(v) = v else { return };
                 match self.wood.as_mut() {
@@ -1290,6 +1326,9 @@ impl AgeUp {
             .filter(|&k| belief.own_buildings().any(|e| e.kind == k && e.is_completed))
             .count();
         f.push(build_only as u8 as f32);
+        f.push(self.ask_job.is_some() as u8 as f32);
+        f.push((self.ask_job == Some("wood")) as u8 as f32);
+        f.push((self.ask_job == Some("berries")) as u8 as f32);
         f.push((belief.resources_stock.wood >= 120.0) as u8 as f32);
         f.push((qual_count >= 2) as u8 as f32);
 

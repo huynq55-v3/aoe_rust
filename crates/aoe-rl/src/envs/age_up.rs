@@ -74,6 +74,12 @@ pub struct Game {
     pub n: usize,
     /// Free villagers still to be given a job this frame.
     pending: Vec<EntityId>,
+    /// Gatherers that just dropped off, to be asked whether to keep their job.
+    reask: Vec<EntityId>,
+    /// True while the current question is about `reask[0]`.
+    asking_reask: bool,
+    /// Last seen carry per gatherer (drop-off = carry goes from > 0 to 0).
+    carry_last: HashMap<EntityId, f32>,
     /// True when the pending decision asks only whether/where to place BS/BG (no free villagers).
     build_only: bool,
     last_build_ask: u64,
@@ -127,6 +133,9 @@ impl Game {
             seed,
             n,
             pending: Vec::new(),
+            reask: Vec::new(),
+            asking_reask: false,
+            carry_last: HashMap::new(),
             build_only: false,
             last_build_ask: 0,
             prev_afford_120: false,
@@ -173,7 +182,7 @@ impl Game {
     }
 
     pub fn pending_script_pick(&self) -> Option<SpatialAction> {
-        (!self.done && (self.build_only || !self.pending.is_empty())).then(|| self.script_pick())
+        (!self.done && (self.asking_reask || self.build_only || !self.pending.is_empty())).then(|| self.script_pick())
     }
 
     pub fn set_decision(&mut self, d: DecisionInfo) {
@@ -191,11 +200,7 @@ impl Game {
             .is_spatial()
             .then(|| cell_center(self.w.map.width, self.w.map.height, a.cell))
             .map(|p| (p.x, p.y));
-        let mask = if self.mask_valid {
-            self.pending_mask[..N_VERBS].to_vec()
-        } else {
-            self.sk.full_mask(&self.w, &self.belief, self.build_only)[..N_VERBS].to_vec()
-        };
+        let mask = if self.mask_valid { self.pending_mask[..N_VERBS].to_vec() } else { self.cur_mask()[..N_VERBS].to_vec() };
         self.set_decision(DecisionInfo {
             t,
             act: a.verb,
@@ -240,10 +245,34 @@ impl Game {
         Some(SpatialAction { verb: j, cell })
     }
 
-    /// Runs the world until a decision is needed (free villager or build check) or the game ends.
+    /// The mask of the current question.
+    fn cur_mask(&self) -> [bool; MASK_LEN] {
+        match self.sk.ask_job.filter(|_| self.asking_reask) {
+            Some(job) => self.sk.reask_mask(&self.w, &self.belief, job),
+            None => self.sk.full_mask(&self.w, &self.belief, self.build_only),
+        }
+    }
+
+    /// Queues gatherers whose carry just went from > 0 to 0 (a drop-off).
+    fn note_dropoffs(&mut self) {
+        let gs = self.sk.gatherers();
+        self.carry_last.retain(|v, _| gs.contains(v));
+        for v in gs {
+            let now = self.w.entity(v).map_or(0.0, |e| e.carry_amount);
+            let last = self.carry_last.insert(v, now).unwrap_or(0.0);
+            if last > 0.0 && now <= 0.0 && !self.reask.contains(&v) {
+                self.reask.push(v);
+            }
+        }
+    }
+
+    /// Runs the world until a decision is needed (free villager, re-ask after a drop-off, or
+    /// build check) or the game ends.
     fn run(&mut self) {
         loop {
             self.mask_valid = false;
+            self.asking_reask = false;
+            self.sk.ask_job = None;
             self.pending.retain(|&v| self.sk.free.contains(&v) && self.w.entity(v).is_some());
             while !self.pending.is_empty() {
                 let m = self.sk.full_mask(&self.w, &self.belief, false);
@@ -269,6 +298,22 @@ impl Game {
                 }
                 self.build_only = false;
             }
+            while let Some(&v) = self.reask.first() {
+                let job = self.sk.job_of(v);
+                if !matches!(job, "wood" | "berries") || self.w.entity(v).is_none() {
+                    self.reask.remove(0);
+                    continue;
+                }
+                let m = self.sk.reask_mask(&self.w, &self.belief, job);
+                if Self::has_decision(&m) {
+                    self.asking_reask = true;
+                    self.sk.ask_job = Some(job);
+                    self.pending_mask = m;
+                    self.mask_valid = true;
+                    return;
+                }
+                self.reask.remove(0);
+            }
 
             let now = std::mem::take(&mut self.cmds);
             self.w.step(&now);
@@ -277,6 +322,9 @@ impl Game {
             let st = self.sk.step(&mut ctx, &self.belief);
             if self.bg_term.is_none() {
                 self.bg_term = self.first_granary_term();
+            }
+            if self.w.tick % 10 == 0 {
+                self.note_dropoffs();
             }
             // Free villagers (no job, or Wait) are idle.
             self.idle += self.sk.free.len() as u64;
@@ -386,6 +434,24 @@ impl Game {
         self.vil_last = alive;
     }
 
+    /// Answer to a re-ask of gatherer `v`: keep its job, or leave it for the chosen one.
+    fn give_reask(&mut self, v: EntityId, a: SpatialAction) {
+        self.mask_valid = false;
+        self.asked.insert(v, self.w.tick);
+        let verb = Verb::from_index(a.verb);
+        if verb == Verb::Keep {
+            return;
+        }
+        if !verb.is_spatial() {
+            self.sk.release_gatherer(v);
+        }
+        self.sk.apply_action(&self.w, &self.belief, Some(v), a, " (re-ask)");
+        // A job that could not start leaves the villager free, never orphaned.
+        if self.sk.job_of(v) == "free" && !self.sk.free.contains(&v) {
+            self.sk.free.push(v);
+        }
+    }
+
     fn give(&mut self, v: Option<EntityId>, a: SpatialAction) {
         self.mask_valid = false;
         if let Some(vid) = v {
@@ -419,12 +485,16 @@ impl Game {
         if self.mask_valid {
             m.copy_from_slice(&self.pending_mask);
         } else {
-            m.copy_from_slice(&self.sk.full_mask(&self.w, &self.belief, self.build_only));
+            m.copy_from_slice(&self.cur_mask());
         }
     }
 
     /// The script's action for the current question (`build_only` or pending villager).
+    /// The script never moves a gatherer on a re-ask: it keeps its job.
     pub fn script_pick(&self) -> SpatialAction {
+        if self.asking_reask {
+            return SpatialAction { verb: Verb::Keep as usize, cell: 0 };
+        }
         let v = (!self.build_only).then(|| self.pending[0]);
         if self.mask_valid {
             self.sk.script_action(&self.w, &self.belief, v, &self.pending_mask)
@@ -438,7 +508,12 @@ impl Game {
     pub fn act(&mut self, a: SpatialAction) {
         self.mask_valid = false;
         self.steps += 1;
-        if self.build_only {
+        if self.asking_reask {
+            self.asking_reask = false;
+            self.sk.ask_job = None;
+            let v = self.reask.remove(0);
+            self.give_reask(v, a);
+        } else if self.build_only {
             self.build_only = false;
             self.last_build_ask = self.w.tick;
             self.give(None, a);
@@ -1286,6 +1361,27 @@ impl Drop for AsyncAgeEnv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gatherers_are_reasked_after_dropoff() {
+        let mut g = Game::new(1, 12, None, None);
+        let (mut reasks, mut steps) = (0, 0);
+        while !g.done {
+            if g.asking_reask {
+                reasks += 1;
+                let m = g.cur_mask();
+                assert!(m[Verb::Keep as usize] && !m[Verb::Wait as usize] && !m[Verb::Scout as usize]);
+            } else {
+                let m = g.cur_mask();
+                assert!(!m[Verb::Keep as usize], "Keep only on a re-ask");
+            }
+            steps += 1;
+            let a = g.script_pick();
+            g.act(a);
+        }
+        eprintln!("re-asks {reasks} of {steps} questions, Tool Age {:?}", g.tool);
+        assert!(reasks > 10, "only {reasks} re-asks");
+    }
 
     #[test]
     fn reward_matches_script_run_returns() {
