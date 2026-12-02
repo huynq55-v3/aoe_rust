@@ -5,7 +5,7 @@
 
 use crate::skills::P1;
 use crate::skills::age::AgeUp;
-use aoe_core::{Age, EntityState, FogState, UnitKind, World};
+use aoe_core::{Age, Entity, EntityState, FogState, UnitKind, World};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -42,6 +42,18 @@ struct State {
     frames: Vec<String>,
     metrics_history: VecDeque<String>,
     events: VecDeque<(u64, String)>,
+    /// Latest finished game per env as a `Replay` JSON (for `aoe-client --watch`).
+    replays: Vec<String>,
+    /// Names of the two headline metrics (`score50`, `done50`) on the page, when not LênĐời2's.
+    labels: Option<(String, String)>,
+}
+
+/// What a frame shows besides the world: a label per own unit, log lines, age-up times.
+pub struct FrameInfo<'a> {
+    pub job: &'a dyn Fn(&Entity) -> &'static str,
+    pub log: &'a [String],
+    pub tool: Option<u64>,
+    pub clicked: Option<u64>,
 }
 
 pub struct StreamHub {
@@ -187,7 +199,19 @@ impl StreamHub {
         self.cond.notify_all();
     }
 
-    /// One game-second frame of env `env`; `with_fog` sends the fog map (the page keeps the last one).
+    /// Stores env `env`'s latest finished game for `GET /replay/<env>`.
+    pub fn push_replay(&self, env: usize, rep: &aoe_core::Replay) {
+        let Ok(json) = serde_json::to_string(rep) else { return };
+        let mut st = self.state.lock().unwrap();
+        Self::set_slot(&mut st.replays, env, json);
+    }
+
+    /// Names the page's two headline metrics (e.g. win / draw shares instead of LênĐời2's).
+    pub fn set_labels(&self, score: &str, done: &str) {
+        self.state.lock().unwrap().labels = Some((score.to_string(), done.to_string()));
+    }
+
+    /// One game-second frame of env `env` of LênĐời2 (`sk`'s jobs, log and age-up times).
     #[allow(clippy::too_many_arguments)]
     pub fn push_frame(
         &self,
@@ -199,6 +223,17 @@ impl StreamHub {
         decision: Option<&DecisionInfo>,
         with_fog: bool,
     ) {
+        if !self.has_clients() {
+            return;
+        }
+        let job = |e: &Entity| sk.job_of(e.id);
+        let info = FrameInfo { job: &job, log: sk.log.get(log_from..).unwrap_or(&[]), tool: sk.tool_at, clicked: sk.clicked_at };
+        self.push_frame_with(env, game_id, w, &info, decision, with_fog);
+    }
+
+    /// One game-second frame of env `env` (P1's view; other players drawn as the enemy);
+    /// `with_fog` sends the fog map (the page keeps the last one).
+    pub fn push_frame_with(&self, env: usize, game_id: u64, w: &World, info: &FrameInfo, decision: Option<&DecisionInfo>, with_fog: bool) {
         if !self.has_clients() {
             return;
         }
@@ -216,26 +251,33 @@ impl StreamHub {
         }
         let mut idle_vils = 0usize;
         let (mut vils1, mut vils2) = (0usize, 0usize);
-        // Side 0's villagers by job; the other side's villagers as "enemy".
+        // Side 0's units by job; the other side's villagers as "enemy", soldiers as "enemymil".
         let units: Vec<String> = w
             .entities
             .iter()
-            .filter(|e| !e.owner.is_gaia() && e.kind == UnitKind::Villager && !e.is_dying() && e.hp > 0.0)
+            .filter(|e| !e.owner.is_gaia() && e.kind.is_mobile() && !e.is_dying() && e.hp > 0.0)
             .map(|e| {
                 let mine = e.owner == P1;
-                if mine {
+                let vil = e.kind == UnitKind::Villager;
+                if mine && vil {
                     vils1 += 1;
                     if matches!(e.state, EntityState::Idle) {
                         idle_vils += 1;
                     }
-                } else {
+                } else if vil {
                     vils2 += 1;
                 }
                 format!(
                     "[{:.2},{:.2},\"{}\",{:.0},{:.2},{}]",
                     e.pos.x,
                     e.pos.y,
-                    if mine { sk.job_of(e.id) } else { "enemy" },
+                    if mine {
+                        (info.job)(e)
+                    } else if vil {
+                        "enemy"
+                    } else {
+                        "enemymil"
+                    },
                     e.carry_amount,
                     e.hp / e.max_hp.max(1.0),
                     e.id.0
@@ -267,10 +309,8 @@ impl StreamHub {
                 ))
             })
             .collect();
-        let logs: Vec<String> = sk
+        let logs: Vec<String> = info
             .log
-            .get(log_from..)
-            .unwrap_or(&[])
             .iter()
             .filter(|l| !l.contains('['))
             .map(|l| format!("\"{}\"", json_escape(l)))
@@ -297,8 +337,8 @@ impl StreamHub {
         let p2 = w.players.iter().find(|q| !q.id.is_gaia() && q.id != P1);
         let p2_json = p2.map_or("null".to_string(), |q| format!("[{:.0},{:.0},{vils2}]", q.resources.food, q.resources.wood));
         let age = if p.age == Age::Tool { 2 } else if p.researching_age.is_some() { 1 } else { 0 };
-        let tool = sk.tool_at.map_or("null".to_string(), |t| (t / 30).to_string());
-        let clicked = sk.clicked_at.map_or("null".to_string(), |t| (t / 30).to_string());
+        let tool = info.tool.map_or("null".to_string(), |t| (t / 30).to_string());
+        let clicked = info.clicked.map_or("null".to_string(), |t| (t / 30).to_string());
         let fog_json = if with_fog { format!("\"{fog}\"") } else { "null".to_string() };
         let payload = format!(
             "event: frame\ndata: {{\"env\":{env},\"game_id\":{game_id},\"t\":{},\"food\":{:.0},\"wood\":{:.0},\"pop\":{},\"cap\":{},\"age\":{age},\"tool\":{tool},\"clicked\":{clicked},\"vils_alive\":{vils1},\"p2\":{p2_json},\"idle\":{idle_vils},\"u\":[{}],\"o\":[{}],\"fog\":{fog_json},\"log\":[{}],\"act\":{act_json}}}\n\n",
@@ -336,8 +376,10 @@ impl StreamHub {
         ev: f32,
         value_only: bool,
     ) {
+        let mut st = self.state.lock().unwrap();
+        let labels = st.labels.as_ref().map_or("null".to_string(), |(a, b)| format!("[\"{}\",\"{}\"]", json_escape(a), json_escape(b)));
         let payload = format!(
-            "event: metrics\ndata: {{\"upd\":{upd},\"samples\":{samples},\"secs\":{:.1},\"episodes\":{episodes},\"score50\":{:.4},\"done50\":{:.4},\"ent\":{:.4},\"kl\":{:.5},\"clip\":{:.4},\"ev\":{:.4},\"value_only\":{value_only}}}\n\n",
+            "event: metrics\ndata: {{\"labels\":{labels},\"upd\":{upd},\"samples\":{samples},\"secs\":{:.1},\"episodes\":{episodes},\"score50\":{:.4},\"done50\":{:.4},\"ent\":{:.4},\"kl\":{:.5},\"clip\":{:.4},\"ev\":{:.4},\"value_only\":{value_only}}}\n\n",
             finite64(secs),
             finite(score50),
             finite(done50),
@@ -346,7 +388,6 @@ impl StreamHub {
             finite(clip),
             finite(ev)
         );
-        let mut st = self.state.lock().unwrap();
         st.metrics_history.push_back(payload.clone());
         while st.metrics_history.len() > MAX_METRICS {
             st.metrics_history.pop_front();
@@ -399,6 +440,22 @@ impl StreamHub {
                 let _ = stream.write_all(body.as_bytes());
             }
             "/events" => self.serve_sse(stream),
+            p if p.starts_with("/replay/") => {
+                let body = p["/replay/".len()..]
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|env| self.state.lock().unwrap().replays.get(env).filter(|r| !r.is_empty()).cloned());
+                match body {
+                    Some(b) => {
+                        let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len());
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(b.as_bytes());
+                    }
+                    None => {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                }
+            }
             _ => {
                 let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             }

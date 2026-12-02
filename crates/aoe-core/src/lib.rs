@@ -4,6 +4,7 @@ pub mod config;
 pub mod fog;
 pub mod map;
 pub mod pathfinding;
+pub mod replay;
 pub mod prof;
 pub mod rmm;
 pub mod sim;
@@ -12,6 +13,7 @@ pub mod types;
 pub mod world;
 
 pub use ai::ScriptedAi;
+pub use replay::Replay;
 pub use command::{Command, Observation, ObservedEntity};
 pub use config::{
     CivChoice, CivId, GameConfig, MapSize, MapType, PlayerSlot, RevealMode,

@@ -16,8 +16,9 @@ use crate::rng::Rng;
 use crate::skills::build::{has_spot_for_building, spot_for_building};
 use crate::skills::gazelle::{GazelleHunt, HuntWay, herd};
 use crate::skills::{Belief, Cmds, Ctx, EmitStats, Skill};
+use crate::stream::{FrameInfo, StreamHub};
 use crate::vecenv::Episode;
-use aoe_core::{Age, CivChoice, CivId, Command, EntityId, EntityState, FogState, MapSize, PlayerId, ScriptedAi, UnitKind, World};
+use aoe_core::{Age, CivChoice, CivId, Command, Entity, EntityId, EntityState, FogState, MapSize, PlayerId, ScriptedAi, UnitKind, World};
 use glam::Vec2;
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
@@ -76,7 +77,7 @@ pub fn heads() -> Heads {
 
 /// Frames between event checks, and the minimum gaps before asking a unit again.
 const EVENT_EVERY: u64 = 10;
-const IDLE_AGAIN: u64 = 30;
+const IDLE_AGAIN: u64 = 60;
 const HIT_AGAIN: u64 = 30;
 const MIL_AGAIN: u64 = 150;
 const VIL_AGAIN: u64 = 900;
@@ -102,19 +103,25 @@ fn side_player(s: usize) -> PlayerId {
     PlayerId(s as u8 + 1)
 }
 
-/// Networth: what the player's finished units and buildings cost, plus its stock.
+/// Networth: stock, what villagers carry, and what the player's units and buildings cost —
+/// foundations and queued units included, so spending on them is neutral (the resources
+/// only change form) and losing them is not.
 pub fn networth(w: &World, p: PlayerId) -> f32 {
     let r = w.player(p).resources;
-    let stock = r.food + r.wood + r.gold + r.stone;
-    stock
-        + w.entities
-            .iter()
-            .filter(|e| e.owner == p && !e.is_dying() && e.hp > 0.0 && e.is_completed())
-            .map(|e| {
-                let c = w.unit_cost(p, e.kind);
-                c.food + c.wood + c.gold + c.stone
-            })
-            .sum::<f32>()
+    let cost = |k: UnitKind| {
+        let c = w.unit_cost(p, k);
+        c.food + c.wood + c.gold + c.stone
+    };
+    let mut nw = r.food + r.wood + r.gold + r.stone;
+    for e in w.entities.iter().filter(|e| e.owner == p && !e.is_dying() && e.hp > 0.0) {
+        nw += cost(e.kind) + e.carry_amount;
+        for j in &e.train_queue {
+            if let aoe_core::TrainJobKind::Unit(k) = j.kind {
+                nw += cost(k);
+            }
+        }
+    }
+    nw
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -618,6 +625,34 @@ pub struct Game {
     pub done: bool,
     /// Seconds spent in: questions, world step, beliefs, gazelle hunts, events, obs, answers.
     pub prof: [f64; 7],
+    stream: Option<(Arc<StreamHub>, usize, u64)>,
+    log: Vec<String>,
+    /// The game so far, for `aoe-client --watch` (streamed games only).
+    rec: Option<aoe_core::Replay>,
+}
+
+/// What a unit of side 1 is doing, for the live page.
+fn job_label(w: &World, e: &Entity) -> &'static str {
+    let res = |k: Option<UnitKind>| match k {
+        Some(UnitKind::Tree) => "wood",
+        Some(UnitKind::BerryBush) => "berries",
+        Some(UnitKind::Gazelle) => "gazelle",
+        Some(UnitKind::Elephant) => "elephant",
+        Some(UnitKind::GoldMine | UnitKind::StoneMine) => "scout",
+        _ => "free",
+    };
+    match &e.state {
+        EntityState::AttackUnit(t) => match w.entity(*t) {
+            Some(x) if x.owner.is_gaia() && e.kind == UnitKind::Villager => res(Some(x.kind)),
+            _ => "attack",
+        },
+        _ if e.kind != UnitKind::Villager => "club",
+        EntityState::Gather { kind, .. } => res(Some(*kind)),
+        EntityState::ReturnResource { res_kind, .. } => res(*res_kind),
+        EntityState::Build(_) => "build",
+        EntityState::Move(_) | EntityState::AttackMove(_) => "move",
+        _ => "free",
+    }
 }
 
 impl Game {
@@ -625,9 +660,32 @@ impl Game {
         let n = if opp == Opponent::Policy { SIDES } else { 1 };
         let sides = (0..n).map(|s| as_player(side_player(s), || Side::new(&w, s))).collect();
         let bot = (opp == Opponent::Bot).then(|| ScriptedAi::new(side_player(1)));
-        let mut g = Game { w, seed, sides, bot, cur: 0, done: false, prof: [0.0; 7] };
+        let mut g = Game { w, seed, sides, bot, cur: 0, done: false, prof: [0.0; 7], stream: None, log: Vec::new(), rec: None };
+        g.rec = Some(aoe_core::Replay::new(0, g.w.config.clone()));
         g.run();
         g
+    }
+
+    /// Streams this game (P1's view) as env `env` of the live page.
+    pub fn attach_stream(&mut self, hub: Arc<StreamHub>, env: usize, game_id: u64) {
+        hub.push_meta(env, game_id, self.seed, 0, None, &self.w);
+        if let Some(r) = &mut self.rec {
+            r.game_id = game_id;
+        }
+        self.stream = Some((hub, env, game_id));
+        self.push_frame(true);
+    }
+
+    fn push_frame(&mut self, fog: bool) {
+        let Some((hub, env, id)) = &self.stream else { return };
+        if !hub.has_clients() {
+            return;
+        }
+        let w = &self.w;
+        let job = |e: &Entity| job_label(w, e);
+        let info = FrameInfo { job: &job, log: &self.log, tool: None, clicked: None };
+        hub.push_frame_with(*env, *id, w, &info, None, fog);
+        self.log.clear();
     }
 
     /// Runs until a side has a question or the game is over.
@@ -652,7 +710,13 @@ impl Game {
                 now.extend(b.decide(&self.w));
             }
             let t = Instant::now();
+            if let Some(r) = &mut self.rec {
+                r.record(&self.w, &now);
+            }
             self.w.step(&now);
+            if let Some(r) = &mut self.rec {
+                r.after_step(&self.w);
+            }
             self.prof[1] += t.elapsed().as_secs_f64();
             for side in &mut self.sides {
                 let w = &mut self.w;
@@ -680,6 +744,23 @@ impl Game {
                 });
             }
             let over = self.w.winner.is_some() || self.w.tick >= CAP;
+            if self.stream.is_some() && (self.w.tick % 30 == 0 || over) {
+                if over {
+                    let t = self.w.tick / 30;
+                    self.log.push(match self.w.winner {
+                        Some(p) => format!("{}:{:02} phe {} thắng", t / 60, t % 60, p.0),
+                        None => format!("{}:{:02} hòa (hết giờ)", t / 60, t % 60),
+                    });
+                }
+                self.push_frame(over || self.w.tick % 150 == 0);
+            }
+            if over && let (Some(mut r), Some((hub, env, _))) = (self.rec.take(), &self.stream) {
+                r.note = match self.w.winner {
+                    Some(p) => format!("phe {} thắng", p.0),
+                    None => "hòa (hết giờ)".to_string(),
+                };
+                hub.push_replay(*env, &r);
+            }
             if over {
                 for side in &mut self.sides {
                     side.result = Some(match self.w.winner {
@@ -794,7 +875,7 @@ pub struct AsyncFightEnv {
 
 impl AsyncFightEnv {
     /// Each game plays the bot as side 2 with probability `bot_frac`, else the policy plays both.
-    pub fn new(n_envs: usize, seeds: Vec<u64>, bot_frac: f32, seed: u64, dat: Option<aoe_assets::DatFile>) -> Self {
+    pub fn new(n_envs: usize, seeds: Vec<u64>, bot_frac: f32, seed: u64, dat: Option<aoe_assets::DatFile>, stream: Option<Arc<StreamHub>>) -> Self {
         let mut uniq = seeds.clone();
         uniq.sort_unstable();
         uniq.dedup();
@@ -810,12 +891,19 @@ impl AsyncFightEnv {
             let templates = Arc::clone(&templates);
             let seeds = Arc::clone(&seeds);
             let wseed = seed.wrapping_add((env as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let hub = (env < crate::stream::STREAM_ENVS).then(|| stream.clone()).flatten();
             workers.push(std::thread::spawn(move || {
                 let mut rng = Rng::new(wseed);
-                let new_game = |rng: &mut Rng| {
+                let mut game_id = 0u64;
+                let mut new_game = |rng: &mut Rng| {
                     let s = seeds[rng.below(seeds.len())];
                     let opp = if rng.f32() < bot_frac { Opponent::Bot } else { Opponent::Policy };
-                    Game::new(templates[&s].clone(), s, opp)
+                    let mut g = Game::new(templates[&s].clone(), s, opp);
+                    if let Some(h) = &hub {
+                        game_id += 1;
+                        g.attach_stream(Arc::clone(h), env, game_id);
+                    }
+                    g
                 };
                 let mut g = new_game(&mut rng);
                 loop {
@@ -1023,12 +1111,40 @@ mod tests {
     }
 
     #[test]
+    fn a_fight_replays_without_diverging() {
+        let mut g = Game::new(start(4, None), 4, Opponent::Bot);
+        let mut rng = Rng::new(3);
+        let (mut o, mut m) = (vec![0.0; OBS], vec![false; MASK]);
+        while !g.done && g.w.tick < 30 * 60 * 3 {
+            g.obs(&mut o, &mut m);
+            let verbs: Vec<usize> = (0..N_VERBS).filter(|&v| m[v]).collect();
+            let verb = verbs[rng.below(verbs.len())];
+            let h = heads();
+            let pick = |off: usize, n: usize, rng: &mut Rng| {
+                let ok: Vec<usize> = (0..n).filter(|&i| m[off + i]).collect();
+                ok[rng.below(ok.len())]
+            };
+            let slot = if h.pointer[verb] { pick(N_VERBS, K, &mut rng) } else { 0 };
+            let cell = h.cell[verb].map_or(0, |s| pick(N_VERBS + K + s * CELLS, CELLS, &mut rng));
+            g.act(UnitAction { verb, slot, cell });
+        }
+        let rep = g.rec.clone().unwrap();
+        assert!(rep.digests.len() >= 10 && !rep.cmds.is_empty());
+        let mut w = World::new(rep.config.clone(), None);
+        let mut p = aoe_core::replay::Player::new(&rep);
+        while !p.finished(&w) {
+            p.step(&mut w).unwrap_or_else(|t| panic!("replay diverged at tick {t}"));
+        }
+        assert_eq!(w.state_digest(), g.w.state_digest());
+    }
+
+    #[test]
     fn async_fight_env_collects_both_sides() {
         use crate::ppo::PpoConfig;
         use burn::tensor::Device;
         let cfg = PpoConfig { hidden: 16, epochs: 1, minibatch: 32, seed: 2, ..Default::default() };
         let mut ppo = EntityPpo::new(cfg, DIMS, heads(), Device::flex());
-        let mut env = AsyncFightEnv::new(2, vec![1, 2], 0.0, 5, None);
+        let mut env = AsyncFightEnv::new(2, vec![1, 2], 0.0, 5, None, None);
         let mut eps = Vec::new();
         for _ in 0..2 {
             let (r, _) = env.collect(&mut ppo, 60, 2, 1000, &mut eps);

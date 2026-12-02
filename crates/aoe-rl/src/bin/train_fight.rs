@@ -3,6 +3,7 @@
 //! `cargo run --release -p aoe-rl --bin train_fight -- --minutes 600 --envs 16 --bot 0.5`
 //! - `--bot F`: share of games against the engine's `ScriptedAi` (the rest is self-play).
 //! - `--load PATH`: start from a saved model (`.bpk`).
+//! - `--stream PORT`: live page on http://127.0.0.1:PORT/ (8 games, P1's view).
 //! Writes the model after every update (`--model-out`, default `target/fight_model`) and a
 //! CSV log (`--csv-out`, default `target/train_fight.csv`).
 
@@ -39,7 +40,7 @@ fn main() {
         minibatch: arg(&args, "--minibatch", 256),
         lr: arg(&args, "--lr", 3e-4),
         gamma: 1.0,
-        lam: arg(&args, "--lam", 0.95f32),
+        lam: arg(&args, "--lam", 0.98f32),
         ent_coef: arg(&args, "--ent", 0.01f32),
         hidden: 128,
         ..Default::default()
@@ -53,8 +54,15 @@ fn main() {
     }
     let min_batch: usize = arg(&args, "--min-batch", (n_envs / 2).clamp(1, 8));
     let wait_us: u64 = arg(&args, "--batch-wait-us", 1500);
+    let stream = args.iter().position(|a| a == "--stream").map(|i| {
+        let port = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(8765u16);
+        let hub = aoe_rl::stream::StreamHub::start(port).expect("stream port in use");
+        hub.set_labels("Thắng − thua (50 ván gần nhất)", "Tỉ lệ thắng (50 ván)");
+        println!("live page: http://127.0.0.1:{}/", hub.port());
+        hub
+    });
     let seeds: Vec<u64> = (1..=maps).collect();
-    let mut env = AsyncFightEnv::new(n_envs, seeds, bot, seed, dat);
+    let mut env = AsyncFightEnv::new(n_envs, seeds, bot, seed, dat, stream.clone());
     let target = n_envs * ppo.cfg.n_steps;
     let mut csv = std::fs::File::create(&csv_out).unwrap();
     writeln!(csv, "update,samples,secs,games,win50,loss50,draw50,len50,entropy,approx_kl,clip_frac,explained_var").unwrap();
@@ -85,6 +93,10 @@ fn main() {
         )
         .unwrap();
         csv.flush().ok();
+        if let Some(h) = &stream {
+            h.push_metrics(upd, samples, t0.elapsed().as_secs_f64(), eps.len(), win - loss, win, st.entropy, st.approx_kl, st.clip_frac, st.explained_var, false);
+            h.push_status("PPO", t0.elapsed().as_secs_f64(), &format!("upd {upd} | {samples} samples | {} games | win {win:.2} loss {loss:.2} draw {draw:.2}", eps.len()));
+        }
         if upd == 1 || upd % 5 == 0 {
             let v = env.take_verbs();
             let tot = v.iter().sum::<u64>().max(1) as f32;

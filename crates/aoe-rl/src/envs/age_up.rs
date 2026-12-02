@@ -424,6 +424,8 @@ pub struct Game {
     /// (seconds, job then, wild animal within 4 tiles then) per villager death of side 0.
     pub deaths: Vec<(f32, &'static str, Option<UnitKind>)>,
     vil_last: HashMap<EntityId, (glam::Vec2, &'static str)>,
+    /// The game from tick 0 (config + commands), sent to `aoe-client --watch` when streamed.
+    rec: Option<aoe_core::Replay>,
 }
 
 impl Game {
@@ -449,7 +451,9 @@ impl Game {
             track_deaths: false,
             deaths: Vec::new(),
             vil_last: HashMap::new(),
+            rec: None,
         };
+        g.rec = Some(aoe_core::Replay::new(0, g.w.config.clone()));
         g.run();
         g
     }
@@ -461,6 +465,9 @@ impl Game {
         self.log_sent = 0;
         self.last_decision = None;
         hub.push_meta(env, game_id, self.seed, self.n, self.sides[0].base, &self.w);
+        if let Some(r) = &mut self.rec {
+            r.game_id = game_id;
+        }
         if hub.has_clients() {
             hub.push_frame(env, game_id, &self.w, &self.sides[0].sk, 0, None, true);
             self.log_sent = self.sides[0].sk.log.len();
@@ -519,7 +526,13 @@ impl Game {
             for side in &mut self.sides {
                 now.append(&mut side.cmds);
             }
+            if let Some(r) = &mut self.rec {
+                r.record(&self.w, &now);
+            }
             self.w.step(&now);
+            if let Some(r) = &mut self.rec {
+                r.after_step(&self.w);
+            }
             for s in 0..SIDES {
                 let side = &mut self.sides[s];
                 if !side.running {
@@ -543,6 +556,11 @@ impl Game {
                 self.log_sent = sk.log.len();
             }
             if self.done {
+                if let (Some(mut r), Some(hub)) = (self.rec.take(), &self.stream) {
+                    let t = |s: &Side| s.tool.map_or("-".to_string(), |t| format!("{}:{:02}", t as u32 / 60, t as u32 % 60));
+                    r.note = format!("đời 2: phe 1 {}, phe 2 {}", t(&self.sides[0]), t(&self.sides[1]));
+                    hub.push_replay(self.stream_env, &r);
+                }
                 return;
             }
             for side in &mut self.sides {
@@ -1371,6 +1389,22 @@ mod tests {
             assert!(asks[s] > 10 && reasks[s] > 5, "side {s}: {} questions, {} re-asks", asks[s], reasks[s]);
             assert!(g.sides[s].tool.is_some(), "side {s} did not reach Tool Age");
         }
+    }
+
+    #[test]
+    fn an_age_game_replays_without_diverging() {
+        let mut g = Game::new(2, 12, [None; SIDES], None);
+        while !g.done && g.w.tick < 30 * 60 * 4 {
+            let a = g.script_pick();
+            g.act(a);
+        }
+        let rep = g.rec.clone().unwrap();
+        let mut w = World::new(rep.config.clone(), None);
+        let mut p = aoe_core::replay::Player::new(&rep);
+        while !p.finished(&w) {
+            p.step(&mut w).unwrap_or_else(|t| panic!("replay diverged at tick {t}"));
+        }
+        assert_eq!(w.state_digest(), g.w.state_digest());
     }
 
     #[test]

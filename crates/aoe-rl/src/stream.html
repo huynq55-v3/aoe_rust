@@ -86,6 +86,9 @@
   <span class="lg"><i class="sw" style="background:#ef4444;border-radius:2px"></i>Sư tử</span>
   <span class="lg"><i class="sw" style="background:#60a5fa;border-radius:2px"></i>Nhà phe 1</span>
   <span class="lg"><i class="sw" style="background:#f43f5e"></i>Dân / nhà phe 2</span>
+  <span class="lg"><i class="sw" style="background:#2563eb"></i>Lính phe 1</span>
+  <span class="lg"><i class="sw" style="background:#7f1d1d"></i>Lính phe 2</span>
+  <span class="lg"><i class="sw" style="background:#facc15"></i>Đang đánh</span>
 </div>
 <div id="grid"></div>
 <section class="card">
@@ -95,8 +98,8 @@
       <tr><th>Update</th><td id="stUpd">-</td></tr>
       <tr><th>Samples</th><td id="stSamp">-</td></tr>
       <tr><th>Số ván xong</th><td id="stEps">-</td></tr>
-      <tr><th>Score50 (phút so với script)</th><td id="stScore">-</td></tr>
-      <tr><th>Done50 (lên đời)</th><td id="stDone">-</td></tr>
+      <tr><th id="lbScore">Score50 (phút so với script)</th><td id="stScore">-</td></tr>
+      <tr><th id="lbDone">Done50 (lên đời)</th><td id="stDone">-</td></tr>
       <tr><th>EV (explained variance)</th><td id="stEv">-</td></tr>
       <tr><th>Entropy</th><td id="stEnt">-</td></tr>
       <tr><th>KL</th><td id="stKl">-</td></tr>
@@ -113,7 +116,8 @@
 const N_ENVS = 8;
 const JOB_COLORS = {
   berries: "#e85999", wood: "#51cf66", gazelle: "#fcc419",
-  elephant: "#20c997", build: "#ffa94d", scout: "#74c0fc", free: "#f8f9fa", enemy: "#f43f5e"
+  elephant: "#20c997", build: "#ffa94d", scout: "#74c0fc", free: "#f8f9fa", enemy: "#f43f5e",
+  club: "#2563eb", attack: "#facc15", move: "#a5b4fc", enemymil: "#7f1d1d"
 };
 const OBJ_STYLE = {
   tc: ["#3b82f6", 6.2, true], house: ["#60a5fa", 4.2, true], granary: ["#818cf8", 5.0, true],
@@ -182,7 +186,9 @@ function applyMeta(e, m) {
   e.terrain = buildTerrain(m);
   e.fog = null;
   e.play.t = null; e.play.shown = null;
-  e.sub.textContent = `map #${m.seed} · ${m.target_vils} dân · script ${fmtTime(m.base)} · ván ${m.game_id}`;
+  e.sub.textContent = m.target_vils
+    ? `map #${m.seed} · ${m.target_vils} dân · script ${fmtTime(m.base)} · ván ${m.game_id}`
+    : `map #${m.seed} · ván ${m.game_id}`;
   e.el.classList.remove("ended");
 }
 
@@ -344,6 +350,7 @@ es.addEventListener("metrics", ev => {
   $("stUpd").textContent = d.upd;
   $("stSamp").textContent = d.samples.toLocaleString("en-US");
   $("stEps").textContent = d.episodes;
+  if (d.labels) { $("lbScore").textContent = d.labels[0]; $("lbDone").textContent = d.labels[1]; }
   $("stScore").textContent = (d.score50 >= 0 ? "+" : "") + d.score50.toFixed(2);
   $("stScore").style.color = d.score50 >= 0 ? "var(--good)" : "var(--bad)";
   $("stDone").textContent = `${(d.done50 * 100).toFixed(0)}%`;

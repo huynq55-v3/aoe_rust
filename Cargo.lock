@@ -215,6 +215,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "glam",
+ "serde_json",
  "wgpu 24.0.5",
 ]
 
@@ -227,6 +228,7 @@ dependencies = [
  "rand 0.8.8",
  "rand_chacha 0.3.1",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -249,6 +251,7 @@ dependencies = [
  "burn",
  "glam",
  "rayon",
+ "serde_json",
 ]
 
 [[package]]
