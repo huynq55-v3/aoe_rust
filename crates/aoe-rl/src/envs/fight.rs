@@ -1,0 +1,1124 @@
+//! `ĐánhNhau1`: two Shang sides on a Tiny map, Stone Age locked, play until one side has
+//! nothing left (the engine's standard defeat: no finished building or unit) or the cap
+//! (a draw). Reward: +1 win, −1 loss, 0 draw, plus potential shaping on the networth
+//! difference (paid back at the end, so the total is the result).
+//!
+//! The policy commands each unit on its own (`docs/RL_DESIGN.md` §7.0g): `Hold`, `Move` to a
+//! cell, `Click` (right-click) an entity of the list, build (House, Storage Pit, Granary,
+//! Barracks) on a cell, hunt gazelles (the existing script), train at the TC / Barracks, or
+//! `Keep` the current job. A unit is asked when it goes idle, after a drop-off, when hit, on
+//! a timer, and a TC / Barracks when its queue is empty. The actor sees only its side's
+//! fog-honest belief; the critic also gets both sides' true networth.
+
+use crate::entity_ppo::{Dims, EntityPpo, EntityRollout, F_VALID, Heads, UnitAction};
+use crate::envs::hunt::as_player;
+use crate::rng::Rng;
+use crate::skills::build::{has_spot_for_building, spot_for_building};
+use crate::skills::gazelle::{GazelleHunt, HuntWay, herd};
+use crate::skills::{Belief, Cmds, Ctx, EmitStats, Skill};
+use crate::vecenv::Episode;
+use aoe_core::{Age, CivChoice, CivId, Command, EntityId, EntityState, FogState, MapSize, PlayerId, ScriptedAi, UnitKind, World};
+use glam::Vec2;
+use rayon::prelude::*;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+pub const SIDES: usize = 2;
+/// Game length cap (frames): 30 game minutes.
+pub const CAP: u64 = 30 * 60 * 30;
+/// Shaping weight: reward units per 1000 networth of difference.
+pub const NW_SHAPE: f32 = 0.5;
+
+pub const K: usize = 64;
+pub const F: usize = 32;
+pub const G: usize = 16;
+pub const CELLS: usize = G * G;
+pub const GC: usize = 8;
+pub const S: usize = 24;
+pub const P: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Verb {
+    Hold,
+    Move,
+    Click,
+    House,
+    Pit,
+    Granary,
+    Barracks,
+    Gazelle,
+    TrainVil,
+    TrainClub,
+    Keep,
+}
+
+pub const N_VERBS: usize = 11;
+pub const VERBS: [Verb; N_VERBS] =
+    [Verb::Hold, Verb::Move, Verb::Click, Verb::House, Verb::Pit, Verb::Granary, Verb::Barracks, Verb::Gazelle, Verb::TrainVil, Verb::TrainClub, Verb::Keep];
+pub const VERB_NAMES: [&str; N_VERBS] = ["hold", "move", "click", "house", "pit", "granary", "barracks", "gazelle", "vil", "club", "keep"];
+/// Spatial verbs in cell-head order.
+const SPATIAL: [Verb; 5] = [Verb::Move, Verb::House, Verb::Pit, Verb::Granary, Verb::Barracks];
+const BUILDS: [(Verb, UnitKind); 4] = [(Verb::House, UnitKind::House), (Verb::Pit, UnitKind::StoragePit), (Verb::Granary, UnitKind::Granary), (Verb::Barracks, UnitKind::Barracks)];
+
+pub const DIMS: Dims = Dims { s: S, p: P, k: K, f: F, c: GC, g: G, v: N_VERBS, nsp: SPATIAL.len() };
+pub const OBS: usize = S + P + K * F + GC * CELLS;
+pub const MASK: usize = N_VERBS + K + SPATIAL.len() * CELLS;
+
+pub fn heads() -> Heads {
+    Heads {
+        pointer: VERBS.iter().map(|&v| v == Verb::Click).collect(),
+        cell: VERBS.iter().map(|&v| SPATIAL.iter().position(|&s| s == v)).collect(),
+    }
+}
+
+/// Frames between event checks, and the minimum gaps before asking a unit again.
+const EVENT_EVERY: u64 = 10;
+const IDLE_AGAIN: u64 = 30;
+const HIT_AGAIN: u64 = 30;
+const MIL_AGAIN: u64 = 150;
+const VIL_AGAIN: u64 = 900;
+const PROD_AGAIN: u64 = 30;
+/// Build masks are recomputed at most this often (frames).
+const BUILD_MASK_EVERY: u64 = 60;
+const MAX_PITS: usize = 4;
+const MAX_GRANARIES: usize = 3;
+const MAX_BARRACKS: usize = 3;
+/// Gazelles hunted only within this many tiles of a meat drop.
+const GAZELLE_FAR: f32 = 32.0;
+
+pub fn start(seed: u64, dat: Option<&aoe_assets::DatFile>) -> World {
+    let mut cfg = aoe_env::scenario::two_side_config(MapSize::Tiny, 1, 1, seed);
+    cfg.max_age = Some(Age::Stone);
+    for s in &mut cfg.players {
+        s.civ = CivChoice::Fixed(CivId::Shang);
+    }
+    World::new(cfg, dat)
+}
+
+fn side_player(s: usize) -> PlayerId {
+    PlayerId(s as u8 + 1)
+}
+
+/// Networth: what the player's finished units and buildings cost, plus its stock.
+pub fn networth(w: &World, p: PlayerId) -> f32 {
+    let r = w.player(p).resources;
+    let stock = r.food + r.wood + r.gold + r.stone;
+    stock
+        + w.entities
+            .iter()
+            .filter(|e| e.owner == p && !e.is_dying() && e.hp > 0.0 && e.is_completed())
+            .map(|e| {
+                let c = w.unit_cost(p, e.kind);
+                c.food + c.wood + c.gold + c.stone
+            })
+            .sum::<f32>()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Why {
+    Idle,
+    Reask,
+    Prod,
+}
+
+/// An entity in a question's list.
+#[derive(Clone, Copy)]
+struct Slot {
+    id: EntityId,
+    owner: u8, // 0 own, 1 enemy, 2 gaia
+    kind: UnitKind,
+    carcass: bool,
+    live: bool,
+    completed: bool,
+    damaged: bool,
+}
+
+/// One policy side.
+pub struct Side {
+    pub player: PlayerId,
+    pub belief: Belief,
+    stats: EmitStats,
+    cmds: Cmds,
+    gz: Vec<GazelleHunt>,
+    hunted: Vec<EntityId>,
+    queue: VecDeque<(EntityId, Why)>,
+    asked: HashMap<EntityId, u64>,
+    last_hp: HashMap<EntityId, f32>,
+    last_carry: HashMap<EntityId, f32>,
+    /// The open question: unit, why, entity slots, mask.
+    q: Option<(EntityId, Why, Vec<Slot>, Vec<bool>)>,
+    build_masks: [Vec<bool>; 4],
+    build_masks_at: Option<u64>,
+    last: Option<f32>,
+    /// +1 win, −1 loss, 0 draw, once the game is over.
+    pub result: Option<f32>,
+    pub steps: u32,
+    pub verb_hist: [u32; N_VERBS],
+    /// Questions opened per reason (idle, re-ask, production) and dropped for lack of choice.
+    pub why_hist: [u32; 4],
+}
+
+impl Side {
+    fn new(w: &World, s: usize) -> Self {
+        let player = side_player(s);
+        Side {
+            player,
+            belief: Belief::new(w, player),
+            stats: EmitStats::default(),
+            cmds: Vec::new(),
+            gz: Vec::new(),
+            hunted: Vec::new(),
+            queue: VecDeque::new(),
+            asked: HashMap::new(),
+            last_hp: HashMap::new(),
+            last_carry: HashMap::new(),
+            q: None,
+            build_masks: std::array::from_fn(|_| vec![false; CELLS]),
+            build_masks_at: None,
+            last: None,
+            result: None,
+            steps: 0,
+            verb_hist: [0; N_VERBS],
+            why_hist: [0; 4],
+        }
+    }
+
+    fn hunting(&self, v: EntityId) -> bool {
+        self.gz.iter().any(|g| g.hunters().contains(&v))
+    }
+
+    fn push(&mut self, id: EntityId, why: Why) {
+        if !self.queue.iter().any(|q| q.0 == id) {
+            self.queue.push_back((id, why));
+        }
+    }
+
+    /// Queues units and buildings that should be asked now.
+    fn events(&mut self, w: &World) {
+        let t = w.tick;
+        let since = |asked: &HashMap<EntityId, u64>, id: EntityId, gap: u64| asked.get(&id).is_none_or(|&a| t >= a + gap);
+        let mut ask = Vec::new();
+        for e in self.belief.own_entities() {
+            if !e.is_alive() {
+                continue;
+            }
+            match e.kind {
+                UnitKind::Villager | UnitKind::Clubman => {
+                    if self.hunting(e.id) {
+                        continue;
+                    }
+                    let idle = matches!(e.state, EntityState::Idle);
+                    let carry = e.carry_amount;
+                    let dropped = self.last_carry.insert(e.id, carry).is_some_and(|c| c > 0.0 && carry <= 0.0);
+                    let hit = self.last_hp.insert(e.id, e.hp).is_some_and(|h| e.hp < h - 0.5);
+                    if idle && since(&self.asked, e.id, IDLE_AGAIN) {
+                        ask.push((e.id, Why::Idle));
+                    } else if !idle && (dropped || hit && since(&self.asked, e.id, HIT_AGAIN)) {
+                        ask.push((e.id, Why::Reask));
+                    } else if !idle && since(&self.asked, e.id, if e.kind == UnitKind::Clubman { MIL_AGAIN } else { VIL_AGAIN }) {
+                        ask.push((e.id, Why::Reask));
+                    }
+                }
+                UnitKind::TownCenter | UnitKind::Barracks => {
+                    if e.is_completed && e.train_queue_len == 0 && since(&self.asked, e.id, PROD_AGAIN) {
+                        ask.push((e.id, Why::Prod));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (id, why) in ask {
+            self.push(id, why);
+        }
+    }
+
+    fn own_drops(&self) -> Vec<Vec2> {
+        self.belief
+            .own_buildings()
+            .filter(|e| e.is_completed && matches!(e.kind, UnitKind::TownCenter | UnitKind::StoragePit))
+            .map(|e| e.pos)
+            .collect()
+    }
+
+    /// A gazelle hunt with room, or a known herd near a meat drop.
+    fn gazelle_option(&self) -> (Option<usize>, Option<EntityId>) {
+        let room = self.gz.iter().position(|g| g.hunters().len() < crate::envs::hunt_group::SLOTS && g.has_prey(&self.belief));
+        if room.is_some() {
+            return (room, None);
+        }
+        let drops = self.own_drops();
+        let first = self
+            .belief
+            .live_wildlife(UnitKind::Gazelle)
+            .filter(|e| !self.hunted.contains(&e.id))
+            .map(|e| (e.id, drops.iter().map(|d| d.distance(e.pos)).fold(f32::MAX, f32::min)))
+            .filter(|&(_, d)| d <= GAZELLE_FAR)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|e| e.0);
+        (None, first)
+    }
+
+    fn refresh_build_masks(&mut self, w: &World) {
+        if self.build_masks_at.is_some_and(|t| w.tick < t + BUILD_MASK_EVERY) {
+            return;
+        }
+        self.build_masks_at = Some(w.tick);
+        let count = |k: UnitKind| self.belief.own_buildings().filter(|e| e.kind == k).count();
+        let (mw, mh) = (self.belief.width, self.belief.height);
+        let reach = crate::skills::age::cell_reach(mw, mh);
+        for (i, &(_, kind)) in BUILDS.iter().enumerate() {
+            let cap = match kind {
+                UnitKind::StoragePit => MAX_PITS,
+                UnitKind::Granary => MAX_GRANARIES,
+                UnitKind::Barracks => MAX_BARRACKS,
+                _ => usize::MAX,
+            };
+            let afford = self.belief.resources_stock.can_afford(w.unit_cost(self.player, kind));
+            let m = &mut self.build_masks[i];
+            m.iter_mut().for_each(|x| *x = false);
+            if !afford || count(kind) >= cap {
+                continue;
+            }
+            for c in 0..CELLS {
+                let (gx, gy) = (c % G, c / G);
+                let (x0, x1, y0, y1) = (gx * mw / G, (gx + 1) * mw / G, gy * mh / G, (gy + 1) * mh / G);
+                let explored = (y0..y1).any(|y| (x0..x1).any(|x| self.belief.fog[y * mw + x] != FogState::Unexplored));
+                if explored && has_spot_for_building(w, &self.belief, kind, crate::skills::age::cell_center(mw, mh, c), reach) {
+                    m[c] = true;
+                }
+            }
+        }
+    }
+
+    /// Entity slots for a question about `me` (slot 0), nearest first per group.
+    fn slots(&self, me: EntityId, at: Vec2) -> Vec<Slot> {
+        let b = &self.belief;
+        let mut out = Vec::with_capacity(K);
+        let near = |p: Vec2| p.distance(at);
+        if let Some(e) = b.own_entity(me) {
+            out.push(Slot { id: me, owner: 0, kind: e.kind, carcass: false, live: true, completed: e.is_completed, damaged: e.hp < e.max_hp });
+        }
+        let mut own: Vec<_> = b.own_entities().iter().filter(|e| e.is_alive() && e.id != me).collect();
+        own.sort_by(|x, y| near(x.pos).total_cmp(&near(y.pos)));
+        for e in own.into_iter().take(23) {
+            out.push(Slot { id: e.id, owner: 0, kind: e.kind, carcass: false, live: true, completed: e.is_completed, damaged: e.hp < e.max_hp });
+        }
+        let mut enemy: Vec<_> = b.enemy_units().iter().chain(b.enemy_buildings()).filter(|e| !e.is_dying && e.hp > 0.0).collect();
+        enemy.sort_by(|x, y| near(x.pos).total_cmp(&near(y.pos)));
+        for e in enemy.into_iter().take(20) {
+            out.push(Slot { id: e.id, owner: 1, kind: e.kind, carcass: false, live: true, completed: e.is_completed, damaged: false });
+        }
+        let mut gaia: Vec<_> = b
+            .trees()
+            .iter()
+            .chain(b.resources())
+            .filter(|e| e.is_live_resource())
+            .chain(b.wildlife().iter().filter(|e| e.is_live_wildlife() || e.is_carcass && e.resource_left > 0.0))
+            .collect();
+        gaia.sort_by(|x, y| near(x.pos).total_cmp(&near(y.pos)));
+        gaia.dedup_by_key(|e| e.id);
+        for e in gaia.into_iter().take(K - out.len()) {
+            out.push(Slot { id: e.id, owner: 2, kind: e.kind, carcass: e.is_carcass, live: e.is_live_wildlife(), completed: true, damaged: false });
+        }
+        out.truncate(K);
+        out
+    }
+
+    /// The mask of a question about `me`, or `None` when it has no real choice.
+    fn mask(&mut self, w: &World, me: EntityId, why: Why, slots: &[Slot]) -> Option<Vec<bool>> {
+        let e = self.belief.own_entity(me)?.clone();
+        if !e.is_alive() {
+            return None;
+        }
+        let mut m = vec![false; MASK];
+        let p = w.player(self.player);
+        let room = p.pop < p.pop_cap;
+        m[Verb::Hold as usize] = true;
+        match e.kind {
+            UnitKind::TownCenter | UnitKind::Barracks => {
+                let (verb, kind) = if e.kind == UnitKind::TownCenter { (Verb::TrainVil, UnitKind::Villager) } else { (Verb::TrainClub, UnitKind::Clubman) };
+                m[verb as usize] = room && e.train_queue_len == 0 && self.belief.resources_stock.can_afford(w.unit_cost(self.player, kind));
+            }
+            UnitKind::Villager | UnitKind::Clubman => {
+                let vil = e.kind == UnitKind::Villager;
+                m[Verb::Keep as usize] = why == Why::Reask;
+                m[Verb::Move as usize] = true;
+                let mv = N_VERBS + K;
+                m[mv..mv + CELLS].iter_mut().for_each(|x| *x = true);
+                for (j, s) in slots.iter().enumerate().skip(1) {
+                    let ok = match s.owner {
+                        1 => true,
+                        2 => s.live || vil && !matches!(s.kind, UnitKind::Gazelle | UnitKind::Elephant | UnitKind::Lion) || vil && s.carcass,
+                        _ => vil && (!s.completed || s.damaged) && s.kind.is_building(),
+                    };
+                    m[N_VERBS + j] = ok;
+                }
+                m[Verb::Click as usize] = m[N_VERBS + 1..N_VERBS + K].iter().any(|&x| x);
+                if vil {
+                    self.refresh_build_masks(w);
+                    for (i, &(verb, _)) in BUILDS.iter().enumerate() {
+                        let off = N_VERBS + K + (i + 1) * CELLS;
+                        m[off..off + CELLS].copy_from_slice(&self.build_masks[i]);
+                        m[verb as usize] = self.build_masks[i].iter().any(|&x| x);
+                    }
+                    let (r, h) = self.gazelle_option();
+                    m[Verb::Gazelle as usize] = r.is_some() || h.is_some();
+                }
+            }
+            _ => return None,
+        }
+        let choices = m[..N_VERBS].iter().filter(|&&x| x).count();
+        (choices > 1).then_some(m)
+    }
+
+    /// Opens the next question, if any.
+    fn next_question(&mut self, w: &World) -> bool {
+        while let Some((id, why)) = self.queue.pop_front() {
+            self.asked.insert(id, w.tick);
+            let Some(e) = self.belief.own_entity(id) else { continue };
+            if self.hunting(id) {
+                continue;
+            }
+            let at = e.pos;
+            let slots = self.slots(id, at);
+            if let Some(m) = self.mask(w, id, why, &slots) {
+                self.why_hist[why as usize] += 1;
+                self.q = Some((id, why, slots, m));
+                return true;
+            }
+            self.why_hist[3] += 1;
+        }
+        false
+    }
+
+    fn obs(&self, w: &World, o: &mut [f32]) {
+        o.iter_mut().for_each(|x| *x = 0.0);
+        let Some((me, why, slots, _)) = &self.q else { return };
+        let b = &self.belief;
+        let r = b.resources_stock;
+        let mine = b.own_entity(*me);
+        let at = mine.map_or(Vec2::ZERO, |e| e.pos);
+        let count = |k: UnitKind| b.own_entities().iter().filter(|e| e.kind == k && e.is_alive()).count() as f32;
+        let p = w.player(self.player);
+        let kind = mine.map(|e| e.kind);
+        let sc = [
+            r.food / 500.0,
+            r.wood / 500.0,
+            r.gold / 500.0,
+            r.stone / 500.0,
+            p.pop as f32 / 50.0,
+            p.pop_cap as f32 / 50.0,
+            (p.pop >= p.pop_cap) as u8 as f32,
+            w.tick as f32 / CAP as f32,
+            count(UnitKind::Villager) / 30.0,
+            count(UnitKind::Clubman) / 30.0,
+            count(UnitKind::House) / 10.0,
+            count(UnitKind::Barracks) / 3.0,
+            count(UnitKind::StoragePit) / 3.0,
+            count(UnitKind::Granary) / 3.0,
+            b.enemy_units().iter().filter(|e| !e.is_dying && e.hp > 0.0).count() as f32 / 30.0,
+            b.enemy_buildings().iter().filter(|e| !e.is_dying && e.hp > 0.0).count() as f32 / 10.0,
+            (kind == Some(UnitKind::Villager)) as u8 as f32,
+            (kind == Some(UnitKind::Clubman)) as u8 as f32,
+            (kind == Some(UnitKind::TownCenter)) as u8 as f32,
+            (kind == Some(UnitKind::Barracks)) as u8 as f32,
+            mine.map_or(0.0, |e| e.hp / e.max_hp.max(1.0)),
+            mine.map_or(0.0, |e| e.carry_amount / 20.0),
+            (*why == Why::Reask) as u8 as f32,
+            b.unexplored_fraction(),
+        ];
+        o[..S].copy_from_slice(&sc);
+        let enemy = side_player(1 - (self.player.0 as usize - 1));
+        let (nw_me, nw_en) = (networth(w, self.player), networth(w, enemy));
+        let army = w.entities.iter().filter(|e| e.owner == enemy && e.kind == UnitKind::Clubman && !e.is_dying()).count();
+        o[S..S + P].copy_from_slice(&[nw_me / 2000.0, nw_en / 2000.0, (nw_me - nw_en) / 2000.0, army as f32 / 30.0]);
+        let (mw, mh) = (w.map.width as f32, w.map.height as f32);
+        for (j, s) in slots.iter().enumerate() {
+            let row = &mut o[S + P + j * F..S + P + (j + 1) * F];
+            let (pos, hp, res, carry, idle, seen, vis) = match s.owner {
+                0 => match b.own_entity(s.id) {
+                    Some(e) => (e.pos, e.hp / e.max_hp.max(1.0), 0.0, e.carry_amount / 20.0, matches!(e.state, EntityState::Idle) as u8 as f32, 0.0, 1.0),
+                    None => continue,
+                },
+                _ => match b.object(s.id) {
+                    Some(e) => (
+                        e.pos,
+                        if e.max_hp > 0.0 { e.hp / e.max_hp } else { 0.0 },
+                        e.resource_left / 400.0,
+                        0.0,
+                        0.0,
+                        ((b.tick.saturating_sub(e.last_seen_tick)) as f32 / 900.0).min(1.0),
+                        e.visible_now as u8 as f32,
+                    ),
+                    None => continue,
+                },
+            };
+            let d = pos - at;
+            row[F_VALID] = 1.0;
+            row[1] = d.x / 16.0;
+            row[2] = d.y / 16.0;
+            row[3] = d.length() / 32.0;
+            row[4] = pos.x / mw;
+            row[5] = pos.y / mh;
+            row[6 + s.owner as usize] = 1.0;
+            row[9] = hp;
+            row[10] = s.completed as u8 as f32;
+            row[11] = res;
+            row[12] = carry;
+            row[13] = (j == 0) as u8 as f32;
+            row[14] = idle;
+            row[15] = seen;
+            row[16] = vis;
+            let k = match s.kind {
+                UnitKind::Villager => 0,
+                UnitKind::Clubman => 1,
+                k if k.is_mobile() && !matches!(k, UnitKind::Gazelle | UnitKind::Elephant | UnitKind::Lion) => 2,
+                UnitKind::TownCenter => 3,
+                UnitKind::House => 4,
+                UnitKind::Barracks => 5,
+                UnitKind::Granary => 6,
+                UnitKind::StoragePit => 7,
+                UnitKind::Tree => 9,
+                UnitKind::BerryBush => 10,
+                UnitKind::GoldMine | UnitKind::StoneMine => 11,
+                _ if s.carcass => 14,
+                UnitKind::Gazelle => 12,
+                UnitKind::Elephant => 13,
+                UnitKind::Lion => 15,
+                _ => 8,
+            };
+            row[17 + k.min(14)] = 1.0;
+        }
+        // Grid: own units, own buildings, enemy units, enemy buildings, trees, food, explored, me.
+        let g0 = S + P + K * F;
+        let cell = |p: Vec2| crate::skills::age::world_to_cell(w.map.width, w.map.height, p);
+        let mut put = |ch: usize, p: Vec2, v: f32| {
+            let i = g0 + ch * CELLS + cell(p);
+            o[i] = (o[i] + v).min(1.0);
+        };
+        for e in b.own_entities().iter().filter(|e| e.is_alive()) {
+            put(if e.kind.is_building() { 1 } else { 0 }, e.pos, 0.25);
+        }
+        for e in b.enemy_units().iter().filter(|e| !e.is_dying && e.hp > 0.0) {
+            put(2, e.pos, 0.25);
+        }
+        for e in b.enemy_buildings().iter().filter(|e| !e.is_dying && e.hp > 0.0) {
+            put(3, e.pos, 0.5);
+        }
+        for e in b.trees().iter().filter(|e| e.is_live_resource()) {
+            put(4, e.pos, 0.05);
+        }
+        for e in b.resources().iter().filter(|e| e.is_live_resource() && e.kind == UnitKind::BerryBush) {
+            put(5, e.pos, 0.2);
+        }
+        for e in b.wildlife().iter().filter(|e| e.is_live_wildlife()) {
+            put(5, e.pos, 0.2);
+        }
+        put(7, at, 1.0);
+        let (wi, hi) = (b.width, b.height);
+        for c in 0..CELLS {
+            let (gx, gy) = (c % G, c / G);
+            let (x0, x1, y0, y1) = (gx * wi / G, (gx + 1) * wi / G, gy * hi / G, (gy + 1) * hi / G);
+            let n = ((x1 - x0) * (y1 - y0)).max(1);
+            let ex = (y0..y1).map(|y| (x0..x1).filter(|&x| b.fog[y * wi + x] != FogState::Unexplored).count()).sum::<usize>();
+            o[g0 + 6 * CELLS + c] = ex as f32 / n as f32;
+        }
+    }
+
+    /// The script-free answer used when the episode is over for this side but its units still
+    /// stand (never: the game ends for both at once) — kept for symmetry with tests.
+    fn answer(&mut self, w: &World, a: UnitAction) {
+        let Some((me, _, slots, _)) = self.q.take() else { return };
+        self.steps += 1;
+        self.verb_hist[a.verb] += 1;
+        let verb = VERBS[a.verb];
+        let pl = self.player;
+        let at = |c: usize| crate::skills::age::cell_center(w.map.width, w.map.height, c);
+        let cmd = match verb {
+            Verb::Hold => {
+                let is_bld = self.belief.own_entity(me).is_some_and(|e| e.kind.is_building());
+                (!is_bld).then(|| Command::Stop { units: vec![me] })
+            }
+            Verb::Keep => None,
+            Verb::Move => Some(Command::Move { units: vec![me], target: at(a.cell) }),
+            Verb::Click => slots.get(a.slot).map(|s| match s.owner {
+                0 => Command::RepairOrBuild { builders: vec![me], target: s.id },
+                1 => Command::AttackUnit { units: vec![me], target: s.id },
+                _ => {
+                    let vil = self.belief.own_entity(me).is_some_and(|e| e.kind == UnitKind::Villager);
+                    if vil { Command::Gather { units: vec![me], target: s.id } } else { Command::AttackUnit { units: vec![me], target: s.id } }
+                }
+            }),
+            Verb::House | Verb::Pit | Verb::Granary | Verb::Barracks => {
+                let kind = BUILDS.iter().find(|b| b.0 == verb).unwrap().1;
+                let from = self.belief.own_entity(me).map_or(Vec2::ZERO, |e| e.pos);
+                let reach = crate::skills::age::cell_reach(w.map.width, w.map.height);
+                // The cell's mask may be up to BUILD_MASK_EVERY frames old: re-check placement.
+                self.build_masks_at = None;
+                spot_for_building(w, &self.belief, kind, at(a.cell), reach, from, true).map(|tile| Command::Build { builders: vec![me], kind, tile })
+            }
+            Verb::Gazelle => {
+                match self.gazelle_option() {
+                    (Some(i), _) => self.gz[i].join(&self.belief, me),
+                    (None, Some(first)) => {
+                        let gap = 2.0 * w.stats_for(PlayerId::GAIA).get(UnitKind::Gazelle).los;
+                        let h = herd(&self.belief, first, gap);
+                        self.hunted.extend(h.iter().copied());
+                        self.gz.push(GazelleHunt::new(w, &self.belief, &[me], h, HuntWay::Push));
+                    }
+                    _ => {}
+                }
+                None
+            }
+            Verb::TrainVil => Some(Command::Train { building: me, kind: UnitKind::Villager }),
+            Verb::TrainClub => Some(Command::Train { building: me, kind: UnitKind::Clubman }),
+        };
+        if let Some(c) = cmd {
+            self.cmds.push((pl, c));
+        }
+    }
+
+    fn phi(&self, w: &World) -> f32 {
+        let enemy = side_player(1 - (self.player.0 as usize - 1));
+        NW_SHAPE * (networth(w, self.player) - networth(w, enemy)) / 1000.0
+    }
+
+    /// Reward since the last call; the end part once the game is over.
+    fn take_reward(&mut self, w: &World) -> Option<f32> {
+        let phi = self.phi(w);
+        let first = self.last.is_none();
+        let mut r = phi - self.last.unwrap_or(phi);
+        self.last = Some(phi);
+        if let Some(res) = self.result {
+            r += res - phi;
+            return Some(r);
+        }
+        (!first).then_some(r)
+    }
+}
+
+/// Who plays side 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opponent {
+    /// The policy (self-play): both sides are trajectories.
+    Policy,
+    /// The engine's `ScriptedAi`.
+    Bot,
+}
+
+pub struct Game {
+    pub w: World,
+    pub seed: u64,
+    pub sides: Vec<Side>,
+    bot: Option<ScriptedAi>,
+    pub cur: usize,
+    pub done: bool,
+    /// Seconds spent in: questions, world step, beliefs, gazelle hunts, events, obs, answers.
+    pub prof: [f64; 7],
+}
+
+impl Game {
+    pub fn new(w: World, seed: u64, opp: Opponent) -> Self {
+        let n = if opp == Opponent::Policy { SIDES } else { 1 };
+        let sides = (0..n).map(|s| as_player(side_player(s), || Side::new(&w, s))).collect();
+        let bot = (opp == Opponent::Bot).then(|| ScriptedAi::new(side_player(1)));
+        let mut g = Game { w, seed, sides, bot, cur: 0, done: false, prof: [0.0; 7] };
+        g.run();
+        g
+    }
+
+    /// Runs until a side has a question or the game is over.
+    fn run(&mut self) {
+        loop {
+            let t = Instant::now();
+            for s in 0..self.sides.len() {
+                let side = &mut self.sides[s];
+                let w = &self.w;
+                if as_player(side.player, || side.next_question(w)) {
+                    self.cur = s;
+                    self.prof[0] += t.elapsed().as_secs_f64();
+                    return;
+                }
+            }
+            self.prof[0] += t.elapsed().as_secs_f64();
+            let mut now: Cmds = Vec::new();
+            for side in &mut self.sides {
+                now.append(&mut side.cmds);
+            }
+            if let Some(b) = &mut self.bot {
+                now.extend(b.decide(&self.w));
+            }
+            let t = Instant::now();
+            self.w.step(&now);
+            self.prof[1] += t.elapsed().as_secs_f64();
+            for side in &mut self.sides {
+                let w = &mut self.w;
+                let prof = &mut self.prof;
+                as_player(side.player, || {
+                    let t = Instant::now();
+                    side.belief.update(w);
+                    let t1 = Instant::now();
+                    let mut gz = std::mem::take(&mut side.gz);
+                    {
+                        let mut ctx = Ctx::new(w, side.player, &mut side.cmds, &mut side.stats);
+                        for g in &mut gz {
+                            g.step(&mut ctx, &side.belief);
+                        }
+                    }
+                    gz.retain(|g| !g.hunters().is_empty());
+                    side.gz = gz;
+                    let t2 = Instant::now();
+                    if w.tick % EVENT_EVERY == 0 {
+                        side.events(w);
+                    }
+                    prof[2] += (t1 - t).as_secs_f64();
+                    prof[3] += (t2 - t1).as_secs_f64();
+                    prof[4] += t2.elapsed().as_secs_f64();
+                });
+            }
+            let over = self.w.winner.is_some() || self.w.tick >= CAP;
+            if over {
+                for side in &mut self.sides {
+                    side.result = Some(match self.w.winner {
+                        Some(p) if p == side.player => 1.0,
+                        Some(_) => -1.0,
+                        None => 0.0,
+                    });
+                    side.q = None;
+                }
+                self.done = true;
+                return;
+            }
+        }
+    }
+
+    pub fn obs(&mut self, o: &mut [f32], m: &mut [bool]) {
+        let t = Instant::now();
+        let side = &self.sides[self.cur];
+        side.obs(&self.w, o);
+        m.copy_from_slice(&side.q.as_ref().unwrap().3);
+        self.prof[5] += t.elapsed().as_secs_f64();
+    }
+
+    pub fn act(&mut self, a: UnitAction) {
+        let t = Instant::now();
+        let side = &mut self.sides[self.cur];
+        let w = &self.w;
+        as_player(side.player, || side.answer(w, a));
+        self.prof[6] += t.elapsed().as_secs_f64();
+        self.run();
+    }
+
+    pub fn ask_reward(&mut self) -> Option<f32> {
+        let s = self.cur;
+        self.sides[s].take_reward(&self.w)
+    }
+
+    pub fn end_reward(&mut self, s: usize) -> f32 {
+        self.sides[s].take_reward(&self.w).unwrap_or(0.0)
+    }
+
+    pub fn episode(&self, s: usize) -> Episode {
+        let r = self.sides[s].result.unwrap_or(0.0);
+        Episode { ret: r, len: (self.w.tick / 30) as u32, success: r > 0.0 }
+    }
+}
+
+/// Timing from [`AsyncFightEnv::collect`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CollectStats {
+    pub sim_wait_s: f64,
+    pub infer_s: f64,
+    pub infer_calls: usize,
+    pub infer_items: usize,
+}
+
+enum Msg {
+    Ask { env: usize, side: usize, obs: Vec<f32>, mask: Vec<bool>, rew: Option<f32> },
+    End { env: usize, side: usize, rew: f32, ep: Episode, verbs: [u32; N_VERBS] },
+}
+
+struct Open {
+    obs: Vec<f32>,
+    mask: Vec<bool>,
+    act: UnitAction,
+    logp: f32,
+    val: f32,
+}
+
+#[derive(Default)]
+struct Traj {
+    obs: Vec<f32>,
+    mask: Vec<bool>,
+    act: Vec<UnitAction>,
+    logp: Vec<f32>,
+    val: Vec<f32>,
+    rew: Vec<f32>,
+    done: Vec<bool>,
+}
+
+impl Traj {
+    fn push(&mut self, o: Open, rew: f32, done: bool) {
+        self.obs.extend(o.obs);
+        self.mask.extend(o.mask);
+        self.act.push(o.act);
+        self.logp.push(o.logp);
+        self.val.push(o.val);
+        self.rew.push(rew);
+        self.done.push(done);
+    }
+}
+
+struct Ask {
+    env: usize,
+    side: usize,
+    obs: Vec<f32>,
+    mask: Vec<bool>,
+}
+
+/// Envs on their own threads, questions micro-batched onto the policy; one trajectory per
+/// (env, side) ("slot" `env * SIDES + side`).
+pub struct AsyncFightEnv {
+    n_envs: usize,
+    tx: Vec<mpsc::Sender<Option<UnitAction>>>,
+    rx: mpsc::Receiver<Msg>,
+    held: Vec<Ask>,
+    open: Vec<Option<Open>>,
+    workers: Vec<JoinHandle<()>>,
+    /// Verb counts of the episodes finished since the last `take_verbs`.
+    verbs: [u64; N_VERBS],
+}
+
+impl AsyncFightEnv {
+    /// Each game plays the bot as side 2 with probability `bot_frac`, else the policy plays both.
+    pub fn new(n_envs: usize, seeds: Vec<u64>, bot_frac: f32, seed: u64, dat: Option<aoe_assets::DatFile>) -> Self {
+        let mut uniq = seeds.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        let templates: Arc<HashMap<u64, World>> = Arc::new(uniq.into_par_iter().map(|s| (s, start(s, dat.as_ref()))).collect());
+        let seeds = Arc::new(seeds);
+        let (req_tx, rx) = mpsc::channel::<Msg>();
+        let mut tx = Vec::new();
+        let mut workers = Vec::new();
+        for env in 0..n_envs {
+            let (ctx, crx) = mpsc::channel::<Option<UnitAction>>();
+            tx.push(ctx);
+            let req = req_tx.clone();
+            let templates = Arc::clone(&templates);
+            let seeds = Arc::clone(&seeds);
+            let wseed = seed.wrapping_add((env as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            workers.push(std::thread::spawn(move || {
+                let mut rng = Rng::new(wseed);
+                let new_game = |rng: &mut Rng| {
+                    let s = seeds[rng.below(seeds.len())];
+                    let opp = if rng.f32() < bot_frac { Opponent::Bot } else { Opponent::Policy };
+                    Game::new(templates[&s].clone(), s, opp)
+                };
+                let mut g = new_game(&mut rng);
+                loop {
+                    if g.done {
+                        for s in 0..g.sides.len() {
+                            let rew = g.end_reward(s);
+                            let msg = Msg::End { env, side: s, rew, ep: g.episode(s), verbs: g.sides[s].verb_hist };
+                            if req.send(msg).is_err() {
+                                return;
+                            }
+                        }
+                        g = new_game(&mut rng);
+                        continue;
+                    }
+                    let rew = g.ask_reward();
+                    let (mut obs, mut mask) = (vec![0.0; OBS], vec![false; MASK]);
+                    g.obs(&mut obs, &mut mask);
+                    if req.send(Msg::Ask { env, side: g.cur, obs, mask, rew }).is_err() {
+                        return;
+                    }
+                    match crx.recv() {
+                        Ok(Some(a)) => g.act(a),
+                        _ => return,
+                    }
+                }
+            }));
+        }
+        let mut me = Self { n_envs, tx, rx, held: Vec::new(), open: (0..n_envs * SIDES).map(|_| None).collect(), workers, verbs: [0; N_VERBS] };
+        while me.held.len() < n_envs {
+            if let Msg::Ask { env, side, obs, mask, .. } = me.rx.recv().expect("fight worker failed at startup") {
+                me.held.push(Ask { env, side, obs, mask });
+            }
+        }
+        me
+    }
+
+    pub fn take_verbs(&mut self) -> [u64; N_VERBS] {
+        std::mem::take(&mut self.verbs)
+    }
+
+    fn handle(&mut self, msg: Msg, buf: &mut [Traj], n: &mut usize, eps: &mut Vec<Episode>) -> Option<Ask> {
+        match msg {
+            Msg::Ask { env, side, obs, mask, rew } => {
+                if let Some(o) = self.open[env * SIDES + side].take() {
+                    buf[env * SIDES + side].push(o, rew.unwrap_or(0.0), false);
+                    *n += 1;
+                }
+                Some(Ask { env, side, obs, mask })
+            }
+            Msg::End { env, side, rew, ep, verbs } => {
+                if let Some(o) = self.open[env * SIDES + side].take() {
+                    buf[env * SIDES + side].push(o, rew, true);
+                    *n += 1;
+                }
+                for (a, b) in self.verbs.iter_mut().zip(verbs) {
+                    *a += b as u64;
+                }
+                eps.push(ep);
+                None
+            }
+        }
+    }
+
+    /// At least `target` finished steps; every env is left waiting on a held question.
+    pub fn collect(&mut self, ppo: &mut EntityPpo, target: usize, min_batch: usize, wait_us: u64, eps: &mut Vec<Episode>) -> (EntityRollout, CollectStats) {
+        let min_batch = min_batch.clamp(1, self.n_envs);
+        let wait = Duration::from_micros(wait_us);
+        let mut st = CollectStats::default();
+        let slots = self.n_envs * SIDES;
+        let mut buf: Vec<Traj> = (0..slots).map(|_| Traj::default()).collect();
+        let mut n = 0usize;
+        let mut in_flight = 0usize;
+        let mut ready = std::mem::take(&mut self.held);
+        while n < target {
+            if !ready.is_empty() {
+                let obs: Vec<f32> = ready.iter().flat_map(|q| q.obs.iter().copied()).collect();
+                let mask: Vec<bool> = ready.iter().flat_map(|q| q.mask.iter().copied()).collect();
+                let t = Instant::now();
+                let (acts, logp, val, _) = ppo.act_probs(&obs, &mask, false);
+                st.infer_s += t.elapsed().as_secs_f64();
+                st.infer_calls += 1;
+                st.infer_items += ready.len();
+                for (k, q) in ready.drain(..).enumerate() {
+                    self.tx[q.env].send(Some(acts[k])).expect("fight worker exited");
+                    self.open[q.env * SIDES + q.side] = Some(Open { obs: q.obs, mask: q.mask, act: acts[k], logp: logp[k], val: val[k] });
+                    in_flight += 1;
+                }
+            }
+            let t = Instant::now();
+            let mut first = true;
+            loop {
+                let msg = if first {
+                    first = false;
+                    self.rx.recv().expect("fight worker exited")
+                } else if n < target && ready.len() < min_batch && in_flight > 0 && t.elapsed() < wait {
+                    match self.rx.recv_timeout(wait - t.elapsed()) {
+                        Ok(m) => m,
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(e) => panic!("fight worker: {e}"),
+                    }
+                } else {
+                    match self.rx.try_recv() {
+                        Ok(m) => m,
+                        Err(_) => break,
+                    }
+                };
+                if let Some(q) = self.handle(msg, &mut buf, &mut n, eps) {
+                    in_flight -= 1;
+                    if n < target { ready.push(q) } else { self.held.push(q) }
+                }
+            }
+            st.sim_wait_s += t.elapsed().as_secs_f64();
+        }
+        self.held.append(&mut ready);
+        while in_flight > 0 {
+            let msg = self.rx.recv().expect("fight worker exited during drain");
+            if let Some(q) = self.handle(msg, &mut buf, &mut n, eps) {
+                in_flight -= 1;
+                self.held.push(q);
+            }
+        }
+        let mut last_val = vec![0.0f32; slots];
+        for (s, o) in self.open.iter().enumerate() {
+            if let Some(o) = o {
+                last_val[s] = o.val;
+            }
+        }
+        if !self.held.is_empty() {
+            let obs: Vec<f32> = self.held.iter().flat_map(|q| q.obs.iter().copied()).collect();
+            let mask: Vec<bool> = self.held.iter().flat_map(|q| q.mask.iter().copied()).collect();
+            let v = ppo.values(&obs, &mask);
+            for (q, v) in self.held.iter().zip(v) {
+                last_val[q.env * SIDES + q.side] = v;
+            }
+        }
+        let mut r = EntityRollout {
+            n_envs: slots,
+            env_lens: buf.iter().map(|b| b.rew.len()).collect(),
+            obs: Vec::new(),
+            mask: Vec::new(),
+            act: Vec::new(),
+            logp: Vec::new(),
+            val: Vec::new(),
+            rew: Vec::new(),
+            done: Vec::new(),
+            last_val,
+        };
+        for b in buf {
+            r.obs.extend(b.obs);
+            r.mask.extend(b.mask);
+            r.act.extend(b.act);
+            r.logp.extend(b.logp);
+            r.val.extend(b.val);
+            r.rew.extend(b.rew);
+            r.done.extend(b.done);
+        }
+        (r, st)
+    }
+}
+
+impl Drop for AsyncFightEnv {
+    fn drop(&mut self) {
+        for t in self.tx.drain(..) {
+            let _ = t.send(None);
+        }
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_policy_plays_a_game_with_valid_masks() {
+        let mut g = Game::new(start(3, None), 3, Opponent::Policy);
+        let mut rng = Rng::new(1);
+        let (mut o, mut m) = (vec![0.0; OBS], vec![false; MASK]);
+        let mut asks = [0u32; SIDES];
+        let mut sum = [0.0f32; SIDES];
+        while !g.done && g.w.tick < 30 * 60 * 4 {
+            if let Some(r) = g.ask_reward() {
+                sum[g.cur] += r;
+            }
+            g.obs(&mut o, &mut m);
+            assert!(o.iter().all(|x| x.is_finite()));
+            assert!(o[S + P + F_VALID] == 1.0, "slot 0 is the asked unit");
+            let verbs: Vec<usize> = (0..N_VERBS).filter(|&v| m[v]).collect();
+            assert!(verbs.len() > 1);
+            let verb = verbs[rng.below(verbs.len())];
+            let pick = |off: usize, n: usize, rng: &mut Rng| {
+                let ok: Vec<usize> = (0..n).filter(|&i| m[off + i]).collect();
+                ok[rng.below(ok.len())]
+            };
+            let h = heads();
+            let slot = if h.pointer[verb] { pick(N_VERBS, K, &mut rng) } else { 0 };
+            let cell = h.cell[verb].map_or(0, |s| pick(N_VERBS + K + s * CELLS, CELLS, &mut rng));
+            asks[g.cur] += 1;
+            g.act(UnitAction { verb, slot, cell });
+        }
+        eprintln!("4 min: questions {asks:?}, shaping {sum:?}");
+        assert!(asks.iter().all(|&a| a > 20), "{asks:?}");
+    }
+
+    #[test]
+    fn async_fight_env_collects_both_sides() {
+        use crate::ppo::PpoConfig;
+        use burn::tensor::Device;
+        let cfg = PpoConfig { hidden: 16, epochs: 1, minibatch: 32, seed: 2, ..Default::default() };
+        let mut ppo = EntityPpo::new(cfg, DIMS, heads(), Device::flex());
+        let mut env = AsyncFightEnv::new(2, vec![1, 2], 0.0, 5, None);
+        let mut eps = Vec::new();
+        for _ in 0..2 {
+            let (r, _) = env.collect(&mut ppo, 60, 2, 1000, &mut eps);
+            assert_eq!(r.env_lens.len(), 2 * SIDES);
+            assert!(r.env_lens.iter().all(|&l| l > 0), "{:?}", r.env_lens);
+            assert_eq!(r.obs.len(), r.rew.len() * OBS);
+            let st = ppo.update(&r);
+            assert!(st.policy_loss.is_finite() && st.value_loss.is_finite());
+        }
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    /// A fixed, symmetric policy: train villagers, gather the nearest resource, else keep/hold.
+    #[test]
+    #[ignore]
+    fn sides_are_symmetric() {
+        let path = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("AOE1/data2/empires.dat");
+        let dat = aoe_assets::DatFile::load_file(&path).unwrap();
+        for seed in 3..7 {
+            let mut g = Game::new(start(seed, Some(&dat)), seed, Opponent::Policy);
+            let (mut o, mut m) = (vec![0.0; OBS], vec![false; MASK]);
+            while !g.done && g.w.tick < 30 * 60 * 6 {
+                g.obs(&mut o, &mut m);
+                let gaia = |j: usize| o[S + P + j * F + 8] > 0.5;
+                let a = if m[Verb::TrainVil as usize] {
+                    UnitAction { verb: Verb::TrainVil as usize, ..Default::default() }
+                } else if m[Verb::Keep as usize] {
+                    UnitAction { verb: Verb::Keep as usize, ..Default::default() }
+                } else if let Some(j) = (1..K).find(|&j| m[N_VERBS + j] && gaia(j) && o[S + P + j * F + 17 + 9] > 0.5) {
+                    UnitAction { verb: Verb::Click as usize, slot: j, cell: 0 }
+                } else {
+                    UnitAction { verb: Verb::Hold as usize, ..Default::default() }
+                };
+                g.act(a);
+            }
+            let vil = |s: usize| g.sides[s].belief.own_villagers().count();
+            let got = |s: usize| g.sides[s].belief.gathered.wood;
+            eprintln!("seed {seed}: villagers {} / {}, wood gathered {:.0} / {:.0}, why {:?}", vil(0), vil(1), got(0), got(1), g.sides.iter().map(|s| s.why_hist).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn env_profile() {
+        let path = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("AOE1/data2/empires.dat");
+        let dat = aoe_assets::DatFile::load_file(&path).unwrap();
+        let mut g = Game::new(start(5, Some(&dat)), 5, Opponent::Policy);
+        let mut rng = Rng::new(1);
+        let (mut o, mut m) = (vec![0.0; OBS], vec![false; MASK]);
+        let mut n = 0;
+        let t0 = Instant::now();
+        while !g.done && g.w.tick < 30 * 60 * 8 {
+            g.obs(&mut o, &mut m);
+            let verbs: Vec<usize> = (0..N_VERBS).filter(|&v| m[v]).collect();
+            let verb = verbs[rng.below(verbs.len())];
+            let h = heads();
+            let pick = |off: usize, k: usize, rng: &mut Rng| {
+                let ok: Vec<usize> = (0..k).filter(|&i| m[off + i]).collect();
+                ok[rng.below(ok.len())]
+            };
+            let slot = if h.pointer[verb] { pick(N_VERBS, K, &mut rng) } else { 0 };
+            let cell = h.cell[verb].map_or(0, |s| pick(N_VERBS + K + s * CELLS, CELLS, &mut rng));
+            n += 1;
+            g.act(UnitAction { verb, slot, cell });
+        }
+        eprintln!("why per side {:?}", g.sides.iter().map(|s| s.why_hist).collect::<Vec<_>>());
+        eprintln!("questions per side {:?}, villagers {:?}", g.sides.iter().map(|s| s.steps).collect::<Vec<_>>(), g.sides.iter().map(|s| s.belief.own_villagers().count()).collect::<Vec<_>>());
+        eprintln!("8 game-min: {n} questions in {:.2}s; [question, step, belief, gazelle, events, obs, answer] = {:?}", t0.elapsed().as_secs_f64(), g.prof.map(|x| (x * 100.0).round() / 100.0));
+    }
+
+    #[test]
+    #[ignore]
+    fn infer_speed() {
+        use crate::ppo::PpoConfig;
+        use burn::tensor::Device;
+        for dev in [Device::flex()] {
+            let mut ppo = EntityPpo::new(PpoConfig { hidden: 128, ..Default::default() }, DIMS, heads(), dev);
+            for b in [1usize, 4, 16, 64, 256] {
+                let obs = vec![0.1f32; b * OBS];
+                let mask = vec![true; b * MASK];
+                ppo.act_probs(&obs, &mask, false);
+                let t = std::time::Instant::now();
+                for _ in 0..5 {
+                    ppo.act_probs(&obs, &mask, false);
+                }
+                eprintln!("b={b}: {:.1} ms/call", t.elapsed().as_secs_f64() * 200.0);
+            }
+        }
+    }
+}

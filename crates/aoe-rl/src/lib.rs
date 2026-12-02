@@ -6,6 +6,7 @@
 
 pub mod envs;
 pub mod skills;
+pub mod entity_ppo;
 pub mod gae;
 pub mod net;
 pub mod plan_net;

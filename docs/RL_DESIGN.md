@@ -1005,6 +1005,63 @@ Không có lệnh "đi theo": gộp quân là nhiều con cùng nhận lệnh đ
 6. AI đánh với các bot.
 7. Self-play có league.
 
+### 7.0h ĐánhNhau1: 2 phe Shang đánh nhau ở đời 1 (người dùng chốt 2026-12-02)
+
+**Vì sao đổi hướng:** tài nguyên trên bản đồ có hạn, nên phe chiếm được nhiều tài nguyên hơn và đánh tốt hơn sẽ thắng; lên đời sớm không quyết định thắng thua. Vì vậy bỏ mục tiêu lên đời nhanh, cho hai phe đánh nhau luôn.
+
+**Luật ván** (`envs/fight.rs`):
+- Map Tiny, hai phe Shang, khóa ở đời 1 bằng `GameConfig::max_age` (lệnh lên đời và research công nghệ lên đời đều bị chặn).
+- Thắng như AoE thật: phe kia không còn quân hay nhà hoàn chỉnh nào (`world.winner`, đúng theo decomp).
+- Hết 30 phút game thì hòa.
+- Reward: +1 thắng, −1 thua, 0 hòa. Cộng thêm shaping theo hiệu số networth (hệ số 0,5 cho mỗi 1000 networth chênh lệch), trả lại ở cuối ván nên tổng reward đúng bằng kết quả.
+
+**Lệnh cho từng con:**
+
+| Đơn vị | Lệnh |
+|---|---|
+| Dân | `Hold`, `Move` tới ô, `Click` (chuột phải) vào một vật thể trong danh sách, xây House / Storage Pit / Granary / Barracks lên ô, săn hươu (script cũ), `Keep` (giữ việc đang làm) |
+| Lính chùy | `Hold`, `Move`, `Click`, `Keep` |
+| TC | Ra dân hoặc chờ |
+| Barracks | Ra lính chùy hoặc chờ |
+
+- Chuột phải được đổi thành lệnh engine theo mục tiêu:
+  - tài nguyên (cây, bụi quả, mỏ, xác thú, thú sống): dân thu hoạch / săn;
+  - địch: tấn công;
+  - nhà mình chưa xong hoặc bị hỏng: xây tiếp hoặc sửa.
+
+**Khi nào một đơn vị được hỏi:**
+- Lúc rảnh (đứng yên).
+- Sau mỗi lần nộp đồ.
+- Khi bị đánh.
+- Theo hẹn giờ: lính mỗi 5 giây, dân mỗi 30 giây.
+- TC hoặc Barracks khi hàng đợi trống.
+- Câu hỏi chỉ có một lựa chọn thì bỏ qua.
+
+**Obs** (từ belief có sương mù của phe đó):
+- 24 số vô hướng.
+- 64 vật thể × 32 đặc trưng. Ô 0 là đơn vị đang được hỏi; sau đó tới quân/nhà của mình, của địch, rồi tài nguyên, mỗi nhóm xếp gần trước.
+- Lưới 8 kênh × 16×16.
+- Critic được xem thêm networth thật của hai phe; actor không thấy.
+
+**Mạng** (`entity_ppo.rs`):
+- Encoder DeepSets: mỗi vật thể qua một MLP rồi gộp bằng mean và max. Attention đắt hơn khoảng 4 lần trên CPU (lô 256: 106 ms so với 29 ms).
+- Ba head:
+  - verb;
+  - con trỏ: tích vô hướng giữa vật thể và query;
+  - ô: CNN cho từng lệnh không gian.
+- PPO dùng log-prob chung của các head mà verb đã chọn.
+
+**Đối thủ:** `--bot F` là tỉ lệ ván đấu với `ScriptedAi` của engine; phần còn lại là self-play (cả hai phe đều là quỹ đạo).
+
+**Đã đo** (2026-12-02):
+- Hai bot đấu nhau: chỉ 3/8 ván kết thúc trong 30 phút. Mô phỏng một ván mất khoảng 3,5 s.
+- Planner săn hươu chiếm phần lớn thời gian chạy env. Khi train phải đặt `PLAN_NET=target/plan_net.bpk PLAN_TOPK=5`, nếu không thì chậm khoảng 3 lần. `PLAN_FAST=spot` còn nhanh hơn khoảng 3 lần nữa, nhưng săn kém hơn.
+- 8 env với `net_k5`: khoảng 140 mẫu/s. 16 env chậm hơn vì suy luận tranh CPU với mô phỏng.
+
+**Việc tiếp theo:**
+- Xem ván đầu tiên: stream hoặc replay cho env này.
+- Nếu học quá chậm, cân nhắc BC từ script kinh tế (dịch lựa chọn của script sang lệnh chuột phải) hoặc từ `ScriptedAi`.
+
 ### 7.1 Kỹ năng bố trí căn cứ (bọc bằng nhà và nhà quân sự), cập nhật 2026-11-29
 
 Đề xuất trước dùng thuật toán min-cut viết tay. Người dùng phản biện là cách đó không đủ tổng quát vì ba lý do:

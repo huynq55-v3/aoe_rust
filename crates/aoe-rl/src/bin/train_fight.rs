@@ -1,0 +1,111 @@
+//! PPO for `ĐánhNhau1` (`envs::fight`): two Shang sides, Stone Age, kill everything to win.
+//!
+//! `cargo run --release -p aoe-rl --bin train_fight -- --minutes 600 --envs 16 --bot 0.5`
+//! - `--bot F`: share of games against the engine's `ScriptedAi` (the rest is self-play).
+//! - `--load PATH`: start from a saved model (`.bpk`).
+//! Writes the model after every update (`--model-out`, default `target/fight_model`) and a
+//! CSV log (`--csv-out`, default `target/train_fight.csv`).
+
+use aoe_rl::entity_ppo::EntityPpo;
+use aoe_rl::envs::fight::{AsyncFightEnv, DIMS, N_VERBS, VERB_NAMES, heads};
+use aoe_rl::ppo::PpoConfig;
+use aoe_rl::vecenv::Episode;
+use burn::module::Module;
+use burn::tensor::Device;
+use std::io::Write;
+use std::time::Instant;
+
+fn arg<T: std::str::FromStr>(args: &[String], name: &str, def: T) -> T {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)?.parse().ok()).unwrap_or(def)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let minutes: f64 = arg(&args, "--minutes", 60.0);
+    let n_envs: usize = arg(&args, "--envs", 16);
+    let maps: u64 = arg(&args, "--maps", 64);
+    let bot: f32 = arg(&args, "--bot", 0.5);
+    let seed: u64 = arg(&args, "--seed", 1);
+    let model_out: String = arg(&args, "--model-out", "target/fight_model".to_string());
+    let csv_out: String = arg(&args, "--csv-out", "target/train_fight.csv".to_string());
+    let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("AOE1/data2/empires.dat");
+    let dat = path.exists().then(|| aoe_assets::DatFile::load_file(&path).unwrap());
+    println!("dat: {}, envs {n_envs}, maps {maps}, bot share {bot}", dat.is_some());
+
+    let cfg = PpoConfig {
+        seed,
+        n_steps: arg(&args, "--steps", 128),
+        epochs: 3,
+        minibatch: arg(&args, "--minibatch", 256),
+        lr: arg(&args, "--lr", 3e-4),
+        gamma: 1.0,
+        lam: arg(&args, "--lam", 0.95f32),
+        ent_coef: arg(&args, "--ent", 0.01f32),
+        hidden: 128,
+        ..Default::default()
+    };
+    let mut ppo = EntityPpo::new(cfg, DIMS, heads(), Device::flex());
+    if let Some(i) = args.iter().position(|a| a == "--load") {
+        let p = args[i + 1].trim_end_matches(".bpk").to_string();
+        let m = ppo.model().clone().load_file(&p);
+        ppo.set_model(m);
+        println!("loaded {p}");
+    }
+    let min_batch: usize = arg(&args, "--min-batch", (n_envs / 2).clamp(1, 8));
+    let wait_us: u64 = arg(&args, "--batch-wait-us", 1500);
+    let seeds: Vec<u64> = (1..=maps).collect();
+    let mut env = AsyncFightEnv::new(n_envs, seeds, bot, seed, dat);
+    let target = n_envs * ppo.cfg.n_steps;
+    let mut csv = std::fs::File::create(&csv_out).unwrap();
+    writeln!(csv, "update,samples,secs,games,win50,loss50,draw50,len50,entropy,approx_kl,clip_frac,explained_var").unwrap();
+    let mut eps: Vec<Episode> = Vec::new();
+    let t0 = Instant::now();
+    let (mut samples, mut upd) = (0usize, 0usize);
+    while t0.elapsed().as_secs_f64() < minutes * 60.0 {
+        let (r, cs) = env.collect(&mut ppo, target, min_batch, wait_us, &mut eps);
+        samples += r.rew.len();
+        let t = Instant::now();
+        let st = ppo.update(&r);
+        let ppo_s = t.elapsed().as_secs_f64();
+        upd += 1;
+        let k = eps.len().min(50);
+        let last = || eps.iter().rev().take(k);
+        let frac = |f: &dyn Fn(&Episode) -> bool| last().filter(|e| f(e)).count() as f32 / k.max(1) as f32;
+        let (win, loss, draw) = (frac(&|e| e.ret > 0.5), frac(&|e| e.ret < -0.5), frac(&|e| e.ret.abs() <= 0.5));
+        let len = last().map(|e| e.len as f32).sum::<f32>() / k.max(1) as f32 / 60.0;
+        writeln!(
+            csv,
+            "{upd},{samples},{:.0},{},{win:.3},{loss:.3},{draw:.3},{len:.2},{:.4},{:.5},{:.4},{:.4}",
+            t0.elapsed().as_secs_f64(),
+            eps.len(),
+            st.entropy,
+            st.approx_kl,
+            st.clip_frac,
+            st.explained_var
+        )
+        .unwrap();
+        csv.flush().ok();
+        if upd == 1 || upd % 5 == 0 {
+            let v = env.take_verbs();
+            let tot = v.iter().sum::<u64>().max(1) as f32;
+            let mix: Vec<String> = (0..N_VERBS).filter(|&i| v[i] > 0).map(|i| format!("{} {:.0}%", VERB_NAMES[i], v[i] as f32 / tot * 100.0)).collect();
+            println!(
+                "{:>6.1} min upd {upd:>4} {samples:>8} samples {:>5} games | last50 win {win:.2} loss {loss:.2} draw {draw:.2} len {len:.1} min | ent {:.3} kl {:.4} clip {:.3} ev {:.2} | wait {:.1}s infer {:.1}s (b={:.1}) ppo {ppo_s:.1}s | {}",
+                t0.elapsed().as_secs_f64() / 60.0,
+                eps.len(),
+                st.entropy,
+                st.approx_kl,
+                st.clip_frac,
+                st.explained_var,
+                cs.sim_wait_s,
+                cs.infer_s,
+                cs.infer_items as f64 / cs.infer_calls.max(1) as f64,
+                mix.join(", ")
+            );
+        }
+        if let Err(e) = Module::save_file(ppo.model().clone(), &model_out) {
+            eprintln!("model not saved: {e:?}");
+        }
+    }
+    println!("trained {samples} samples ({} games) in {:.1} min", eps.len(), t0.elapsed().as_secs_f64() / 60.0);
+}

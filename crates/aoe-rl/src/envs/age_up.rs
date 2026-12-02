@@ -1432,19 +1432,22 @@ mod tests {
         let mut ppo = SpatialPpo::new(cfg, SCALAR_OBS, GRID_C, GRID, N_VERBS, Verb::BuildBS as usize, Verb::BuildBG as usize, Device::flex());
         let mut env = AsyncAgeEnv::new(3, vec![1, 2], vec![12], HashMap::new(), 7, None, None);
         let mut eps = Vec::new();
+        // Steps per slot over all rollouts: one rollout of 40 steps may miss a side by timing.
+        let mut per_slot = vec![0usize; 3 * SIDES];
         for _ in 0..3 {
             let (r, _) = env.collect(&mut ppo, 40, 2, 1000, &mut eps);
+            per_slot.iter_mut().zip(&r.env_lens).for_each(|(a, b)| *a += b);
             let n = r.rew.len();
             assert_eq!(r.n_envs, 3 * SIDES);
             assert_eq!(r.env_lens.len(), 3 * SIDES);
             assert_eq!(r.env_lens.iter().sum::<usize>(), n);
             assert!(n >= 40, "collected {n} < 40");
-            assert!((0..3).all(|e| (0..SIDES).all(|s| r.env_lens[e * SIDES + s] > 0)), "every side of every env has steps: {:?}", r.env_lens);
             assert_eq!(r.obs.len(), n * OBS);
             assert_eq!(r.mask.len(), n * MASK_LEN);
             assert_eq!(r.last_val.len(), 3 * SIDES);
             let upd = ppo.update(&r);
             assert!(upd.policy_loss.is_finite() && upd.value_loss.is_finite());
         }
+        assert!(per_slot.iter().all(|&n| n > 0), "every side of every env has steps: {per_slot:?}");
     }
 }
