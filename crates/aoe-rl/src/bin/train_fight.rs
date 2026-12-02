@@ -3,6 +3,8 @@
 //! `cargo run --release -p aoe-rl --bin train_fight -- --minutes 600 --envs 16 --bot 0.5`
 //! - `--bot F`: share of games against the engine's `ScriptedAi` (the rest is self-play).
 //! - `--load PATH`: start from a saved model (`.bpk`).
+//! - `--fast-bonus B --fast-min M`: a win pays `1 + B·max(0, 1 − minutes/M)` (default 0.5, 60);
+//!   a loss stays −1.
 //! - `--eps E`: epsilon exploration on the verb head (default 0.05): a share E of the choice is
 //!   uniform over the legal verbs.
 //! - `--stream PORT`: live page on http://127.0.0.1:PORT/ (8 games, P1's view).
@@ -31,6 +33,11 @@ fn main() {
     let seed: u64 = arg(&args, "--seed", 1);
     let cap_min: f32 = arg(&args, "--cap-min", 0.0);
     aoe_rl::envs::fight::CAP.store((cap_min * 60.0 * 30.0) as u64, std::sync::atomic::Ordering::Relaxed);
+    let fast_bonus: f32 = arg(&args, "--fast-bonus", 0.5);
+    let fast_min: f32 = arg(&args, "--fast-min", 60.0);
+    aoe_rl::envs::fight::FAST_BONUS.store(fast_bonus.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    aoe_rl::envs::fight::FAST_REF_TICKS.store((fast_min * 60.0 * 30.0) as u64, std::sync::atomic::Ordering::Relaxed);
+    println!("win reward 1 + {fast_bonus} × max(0, 1 − minutes / {fast_min}); loss −1");
     let model_out: String = arg(&args, "--model-out", "target/fight_model".to_string());
     let csv_out: String = arg(&args, "--csv-out", "target/train_fight.csv".to_string());
     let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("AOE1/data2/empires.dat");

@@ -1,6 +1,7 @@
 //! `ĐánhNhau1`: two Shang sides on a Tiny map, every age open, play until one side has
 //! nothing left (the engine's standard defeat: no finished building or unit) or the cap
-//! (a draw, only with `--cap-min`). Reward: +1 win, −1 loss, 0 draw, plus potential shaping on the
+//! (a draw, only with `--cap-min`). Reward: a win pays +1 plus a fast-win bonus
+//! ([`win_reward`]), −1 loss, 0 draw, plus potential shaping on the
 //! networth, villager-count and game-score differences (paid back at the end, so the total is
 //! the result).
 //!
@@ -38,6 +39,19 @@ pub static CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 fn capped(tick: u64) -> bool {
     let c = CAP.load(std::sync::atomic::Ordering::Relaxed);
     c > 0 && tick >= c
+}
+
+/// Fast-win bonus: a win at tick `t` pays `1 + bonus × max(0, 1 − t / ref)`; a loss stays −1
+/// (so the losing side gains nothing by stalling). `train_fight --fast-bonus B --fast-min M`;
+/// stored as `f32` bits.
+pub static FAST_BONUS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f00_0000); // 0.5
+pub static FAST_REF_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(60 * 60 * 30);
+
+/// The win reward at tick `t`.
+pub fn win_reward(t: u64) -> f32 {
+    let bonus = f32::from_bits(FAST_BONUS.load(std::sync::atomic::Ordering::Relaxed));
+    let r = FAST_REF_TICKS.load(std::sync::atomic::Ordering::Relaxed).max(1);
+    1.0 + bonus * (1.0 - t as f32 / r as f32).max(0.0)
 }
 /// Shaping weight: reward units per 1000 networth of difference.
 pub const NW_SHAPE: f32 = 0.5;
@@ -186,6 +200,26 @@ fn build_cap(k: UnitKind) -> usize {
 }
 
 /// Buildings that are asked what to train or research.
+/// A side that cannot come back: no unit left, nothing in training and no unit it could
+/// pay for anywhere. The engine only defeats a side with no finished building or unit, so
+/// such a side would sit behind its houses for ever while the other side never razes them;
+/// the env counts it as beaten.
+pub fn hopeless(w: &World, p: PlayerId) -> bool {
+    let res = w.player(p).resources;
+    !w.entities.iter().any(|e| {
+        e.owner == p
+            && !e.is_dying()
+            && !e.is_carcass
+            && if e.kind.is_building() {
+                e.is_completed()
+                    && (!e.train_queue.is_empty()
+                        || (producer(e.kind) && w.trainable_at(p, e.kind).iter().any(|&u| res.can_afford(w.unit_cost(p, u)))))
+            } else {
+                !e.kind.is_artifact()
+            }
+    })
+}
+
 fn producer(k: UnitKind) -> bool {
     k.is_building() && !matches!(k, UnitKind::House | UnitKind::Farm | UnitKind::WatchTower | UnitKind::Wall)
 }
@@ -881,11 +915,21 @@ impl Game {
                     prof[4] += t2.elapsed().as_secs_f64();
                 });
             }
+            if self.w.winner.is_none() && self.w.tick % 30 == 0 {
+                let (a, b) = (side_player(0), side_player(1));
+                match (hopeless(&self.w, a), hopeless(&self.w, b)) {
+                    (true, false) => self.w.winner = Some(b),
+                    (false, true) => self.w.winner = Some(a),
+                    (true, true) => self.w.winner = Some(PlayerId(0)),
+                    _ => {}
+                }
+            }
             let over = self.w.winner.is_some() || capped(self.w.tick);
             if self.stream.is_some() && (self.w.tick % 30 == 0 || over) {
                 if over {
                     let t = self.w.tick / 30;
                     self.log.push(match self.w.winner {
+                        Some(p) if p.0 == 0 => format!("{}:{:02} hòa (cả hai hết đường)", t / 60, t % 60),
                         Some(p) => format!("{}:{:02} phe {} thắng", t / 60, t % 60, p.0),
                         None => format!("{}:{:02} hòa (hết giờ)", t / 60, t % 60),
                     });
@@ -894,6 +938,7 @@ impl Game {
             }
             if over && let (Some(mut r), Some((hub, env, _))) = (self.rec.take(), &self.stream) {
                 r.note = match self.w.winner {
+                    Some(p) if p.0 == 0 => "hòa (cả hai hết đường)".to_string(),
                     Some(p) => format!("phe {} thắng", p.0),
                     None => "hòa (hết giờ)".to_string(),
                 };
@@ -902,7 +947,8 @@ impl Game {
             if over {
                 for side in &mut self.sides {
                     side.result = Some(match self.w.winner {
-                        Some(p) if p == side.player => 1.0,
+                        Some(p) if p == side.player => win_reward(self.w.tick),
+                        Some(p) if p.0 == 0 => 0.0,
                         Some(_) => -1.0,
                         None => 0.0,
                     });
@@ -1304,6 +1350,28 @@ mod tests {
         assert!(sc.group(aoe_core::score::TECHNOLOGY) >= 54, "technology score {}", sc.group(aoe_core::score::TECHNOLOGY));
         assert_eq!(st(101), aoe_core::tech::tech_state::DONE, "no Tool Age");
         assert!(researched >= 2, "researched {researched} Tool Age techs");
+    }
+
+    #[test]
+    fn a_side_with_only_buildings_and_no_food_is_hopeless() {
+        let mut w = start(4, None);
+        let p = side_player(0);
+        assert!(!hopeless(&w, p));
+        for e in w.entities.iter_mut().filter(|e| e.owner == p && !e.kind.is_building()) {
+            e.state = aoe_core::world::EntityState::Dying;
+        }
+        assert!(!hopeless(&w, p), "food for a villager is still there");
+        w.players[p.0 as usize].resources.food = 20.0;
+        assert!(hopeless(&w, p));
+    }
+
+    #[test]
+    fn a_fast_win_pays_more() {
+        let min = |m: u64| m * 60 * 30;
+        assert!((win_reward(0) - 1.5).abs() < 1e-6);
+        assert!((win_reward(min(30)) - 1.25).abs() < 1e-6);
+        assert!((win_reward(min(60)) - 1.0).abs() < 1e-6);
+        assert!((win_reward(min(90)) - 1.0).abs() < 1e-6);
     }
 
     #[test]
