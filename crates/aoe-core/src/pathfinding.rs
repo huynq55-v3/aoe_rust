@@ -52,6 +52,31 @@ impl SpatialGrid {
             c.query_candidates += out.len() as u64;
         });
     }
+
+    #[inline]
+    pub fn query_tile_box(
+        &self,
+        min_tx: i32,
+        min_ty: i32,
+        max_tx: i32,
+        max_ty: i32,
+        mut f: impl FnMut(usize) -> bool,
+    ) -> bool {
+        let min_cx = (min_tx.max(0) as usize / CELL_SIZE).min(self.cell_w - 1);
+        let max_cx = (max_tx.max(0) as usize / CELL_SIZE).min(self.cell_w - 1);
+        let min_cy = (min_ty.max(0) as usize / CELL_SIZE).min(self.cell_h - 1);
+        let max_cy = (max_ty.max(0) as usize / CELL_SIZE).min(self.cell_h - 1);
+        for cy in min_cy..=max_cy {
+            for cx in min_cx..=max_cx {
+                for &idx in &self.cells[cy * self.cell_w + cx] {
+                    if f(idx) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 // ============================================================================

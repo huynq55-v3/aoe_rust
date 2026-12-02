@@ -481,6 +481,8 @@ pub struct World {
     next_proj_id: u32,
     id_to_index: HashMap<EntityId, usize>,
     spatial: SpatialGrid,
+    static_gaia_spatial: Arc<SpatialGrid>,
+    dynamic_entities: Vec<usize>,
     pub path_sys: PathingSystem,
     pub zone_map: ZoneMap,
     #[allow(dead_code)]
@@ -629,6 +631,7 @@ impl World {
         };
         let fog = FogOfWar::new(map.width, map.height, num_players, config.reveal_mode);
         let spatial = SpatialGrid::new(map.width, map.height);
+        let static_gaia_spatial = Arc::new(SpatialGrid::new(map.width, map.height));
         let path_sys = PathingSystem::new(map.width, map.height);
         let zone_map = ZoneMap::build(&map);
 
@@ -709,6 +712,8 @@ impl World {
             next_proj_id: 1,
             id_to_index: HashMap::new(),
             spatial,
+            static_gaia_spatial,
+            dynamic_entities: Vec::with_capacity(64),
             path_sys,
             zone_map,
             rng,
@@ -1387,6 +1392,11 @@ impl World {
             fight_t: None,
         });
         self.id_to_index.insert(id, idx);
+        if Self::is_static_gaia(owner, kind) {
+            Arc::make_mut(&mut self.static_gaia_spatial).insert(idx, pos);
+        } else {
+            self.dynamic_entities.push(idx);
+        }
         self.add_entity_to_obstruction(idx);
         self.register_static_tiles(kind, pos, building_tile, true);
         if kind.is_building() {
@@ -2928,10 +2938,28 @@ impl World {
         }
     }
 
+    #[inline]
+    fn is_static_gaia(owner: PlayerId, kind: UnitKind) -> bool {
+        owner.is_gaia() && !kind.is_mobile()
+    }
+
+    fn rebuild_placement_indices(&mut self) {
+        let grid = Arc::make_mut(&mut self.static_gaia_spatial);
+        grid.clear();
+        self.dynamic_entities.clear();
+        for (idx, e) in self.entities.iter().enumerate() {
+            if Self::is_static_gaia(e.owner, e.kind) {
+                grid.insert(idx, e.pos);
+            } else {
+                self.dynamic_entities.push(idx);
+            }
+        }
+    }
+
     fn rebuild_spatial(&mut self) {
         self.spatial.clear();
         for (idx, e) in self.entities.iter().enumerate() {
-            if !e.is_dying() && !(e.owner.is_gaia() && !e.kind.is_mobile()) {
+            if !e.is_dying() && !Self::is_static_gaia(e.owner, e.kind) {
                 self.spatial.insert(idx, e.pos);
             }
         }
@@ -6024,6 +6052,42 @@ impl World {
         self.check_placement_at(player, kind, col, row, true)
     }
 
+    /// `RGE_Static_Object` / `placement` check helper for one blocker candidate.
+    #[inline]
+    fn placement_entity_blocks(
+        &self,
+        e: &Entity,
+        me_can_be_built_on: u8,
+        me_radius_z: f32,
+        col: f32,
+        row: f32,
+        rx: f32,
+        ry: f32,
+        ox1: i32,
+        ox2: i32,
+        oy1: i32,
+        oy2: i32,
+    ) -> bool {
+        // Dead units (carcasses), felled trees: separate radius-0 objects in the original.
+        if e.is_carcass || e.is_skeleton_corpse || e.is_felled {
+            return false;
+        }
+        let (tx, ty) = (e.pos.x as i32, e.pos.y as i32);
+        if tx < ox1 || tx > ox2 || ty < oy1 || ty > oy2 {
+            return false;
+        }
+        let other = self.stats_for(e.owner).placement(e.kind, e.variant);
+        if other.can_be_built_on == 1 && me_can_be_built_on == 0 {
+            return false;
+        }
+        let (orx, ory) = other.radius;
+        if !(orx > 0.0 && ory > 0.0) || ((other.radius_z > 0.0) != (me_radius_z > 0.0)) {
+            return false;
+        }
+        let (dx, dy) = ((e.pos.x - col).abs(), (e.pos.y - row).abs());
+        !(dx >= orx + rx) && !(dy >= ory + ry)
+    }
+
     /// `check_placement(player, col, row, 0, 1, flat, 0, construction_radius, 1, 1)` at a
     /// centre point; units use their own radius (`construction_radius_flag = 0`).
     fn check_placement_at(&self, player: PlayerId, kind: UnitKind, col: f32, row: f32, construction: bool) -> u8 {
@@ -6072,25 +6136,37 @@ impl World {
         }
         let (ox1, oy1) = (((col - 3.0) as i32).max(0), ((row - 3.0) as i32).max(0));
         let (ox2, oy2) = (((col + 3.0) as i32).min(w - 1), ((row + 3.0) as i32).min(h - 1));
-        for e in &self.entities {
-            // Dead units (carcasses), felled trees: separate radius-0 objects in the original.
-            if e.is_carcass || e.is_skeleton_corpse || e.is_felled {
-                continue;
-            }
-            let (tx, ty) = (e.pos.x as i32, e.pos.y as i32);
-            if tx < ox1 || tx > ox2 || ty < oy1 || ty > oy2 {
-                continue;
-            }
-            let other = self.stats_for(e.owner).placement(e.kind, e.variant);
-            if other.can_be_built_on == 1 && me.can_be_built_on == 0 {
-                continue;
-            }
-            let (orx, ory) = other.radius;
-            if !(orx > 0.0 && ory > 0.0) || ((other.radius_z > 0.0) != (me.radius_z > 0.0)) {
-                continue;
-            }
-            let (dx, dy) = ((e.pos.x - col).abs(), (e.pos.y - row).abs());
-            if !(dx >= orx + rx) && !(dy >= ory + ry) {
+        if self.static_gaia_spatial.query_tile_box(ox1, oy1, ox2, oy2, |idx| {
+            self.placement_entity_blocks(
+                &self.entities[idx],
+                me.can_be_built_on,
+                me.radius_z,
+                col,
+                row,
+                rx,
+                ry,
+                ox1,
+                ox2,
+                oy1,
+                oy2,
+            )
+        }) {
+            return 6;
+        }
+        for &idx in &self.dynamic_entities {
+            if self.placement_entity_blocks(
+                &self.entities[idx],
+                me.can_be_built_on,
+                me.radius_z,
+                col,
+                row,
+                rx,
+                ry,
+                ox1,
+                ox2,
+                oy1,
+                oy2,
+            ) {
                 return 6;
             }
         }
@@ -6271,6 +6347,7 @@ impl World {
         for (i, e) in self.entities.iter().enumerate() {
             self.id_to_index.insert(e.id, i);
         }
+        self.rebuild_placement_indices();
     }
 
     /// Removes entities for which `keep` is false and rebuilds the id index and ObstructionMap (scenario setup).
@@ -6301,6 +6378,7 @@ impl World {
             self.entities[idx].in_obstruction_map = false;
             self.id_to_index.insert(self.entities[idx].id, idx);
         }
+        self.rebuild_placement_indices();
         for idx in 0..self.entities.len() {
             self.add_entity_to_obstruction(idx);
             let kind = self.entities[idx].kind;
@@ -6661,4 +6739,113 @@ fn facet_from_angle(angle: f32, num_facets: i32) -> u8 {
         temp += num_facets as f32;
     }
     (temp as i32).rem_euclid(num_facets) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::MapSize;
+
+    fn brute_check_build_placement(w: &World, player: PlayerId, kind: UnitKind, top_left: (i32, i32)) -> u8 {
+        let fp = kind.footprint();
+        let col = top_left.0 as f32 + fp.0 as f32 * 0.5;
+        let row = top_left.1 as f32 + fp.1 as f32 * 0.5;
+        let me = w.stats_for(player).placement(kind, 0);
+        let (rx, ry) = me.construction_radius;
+        let flat = me.elevation_flag;
+        let (mw, mh) = (w.map.width as i32, w.map.height as i32);
+        let (min_x, max_x) = (col - rx, col + rx - 0.001);
+        let (min_y, max_y) = (row - ry, row + ry - 0.001);
+        if !(min_x >= 0.0) || !(max_x < mw as f32) || !(min_y >= 0.0) || !(max_y < mh as f32) {
+            return 7;
+        }
+        let (x1, x2, y1, y2) = (min_x as i32, max_x as i32, min_y as i32, max_y as i32);
+        let table = usize::try_from(me.terrain_table).ok().and_then(|t| w.terrain_tables.get(t));
+        let mut part_vis = false;
+        for x in x1..=x2 {
+            for y in y1..=y2 {
+                let passable = match table {
+                    Some(t) => t.get(w.map.dat_terrain_at(x, y) as usize).copied().unwrap_or(0.0) > 0.0,
+                    None => w.map.idx(x, y).is_some_and(|i| !w.map.terrain[i].is_water()),
+                };
+                if !passable {
+                    return 2;
+                }
+                if w.config.reveal_mode == RevealMode::AllVisible || w.fog.state_at(player, x, y) != FogState::Unexplored {
+                    part_vis = true;
+                }
+                let slope = w.map.idx(x, y).and_then(|i| w.map.tile_type.get(i).copied()).unwrap_or(0);
+                match flat {
+                    1 if !matches!(slope, 0 | 5 | 6 | 7 | 8) => return 3,
+                    2 if slope != 0 => return 3,
+                    _ => {}
+                }
+            }
+        }
+        if !part_vis {
+            return 5;
+        }
+        if !(rx > 0.0) && !(ry > 0.0) {
+            return 0;
+        }
+        let (ox1, oy1) = (((col - 3.0) as i32).max(0), ((row - 3.0) as i32).max(0));
+        let (ox2, oy2) = (((col + 3.0) as i32).min(mw - 1), ((row + 3.0) as i32).min(mh - 1));
+        for e in &w.entities {
+            if w.placement_entity_blocks(e, me.can_be_built_on, me.radius_z, col, row, rx, ry, ox1, ox2, oy1, oy2) {
+                return 6;
+            }
+        }
+        0
+    }
+
+    fn verify_all_tiles(w: &World, stage: &str) {
+        let kinds = [UnitKind::Granary, UnitKind::StoragePit, UnitKind::House];
+        for kind in kinds {
+            for y in 0..w.map.height as i32 {
+                for x in 0..w.map.width as i32 {
+                    let got = w.check_build_placement(PlayerId::PLAYER1, kind, (x, y));
+                    let exp = brute_check_build_placement(w, PlayerId::PLAYER1, kind, (x, y));
+                    assert_eq!(got, exp, "mismatch at {stage} kind={kind:?} tile=({x},{y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn check_placement_spatial_matches_brute_force() {
+        let dat_path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("AOE1/data2/empires.dat");
+        let dat = dat_path.exists().then(|| DatFile::load_file(&dat_path).unwrap());
+        let mut cfg = GameConfig::default();
+        cfg.seed = 7;
+        cfg.map_size = MapSize::Tiny;
+        cfg.reveal_mode = RevealMode::AllVisible;
+        let mut w = World::new(cfg, dat.as_ref());
+        verify_all_tiles(&w, "tick0");
+
+        // Place a building, fell a tree, spawn a unit, and advance world (including cleanup/prune).
+        let vil = w.entities.iter().find(|e| e.owner == PlayerId::PLAYER1 && e.kind == UnitKind::Villager).unwrap().id;
+        if let Some(tile) = w.find_build_spot_near(PlayerId::PLAYER1, UnitKind::House, w.p1_spawn, 4, 10) {
+            w.step(&[(PlayerId::PLAYER1, Command::Build { builders: vec![vil], kind: UnitKind::House, tile })]);
+        }
+        if let Some(tree) = w.entities.iter_mut().find(|e| e.kind == UnitKind::Tree) {
+            tree.is_felled = true;
+            tree.death_timer = 0.0;
+        }
+        for _ in 0..30 {
+            w.step(&[]);
+        }
+        verify_all_tiles(&w, "after_step_and_prune");
+
+        // Trigger retain_entities and verify indices stay exact.
+        let mut drop_trees = 0usize;
+        w.retain_entities(|e| {
+            if e.kind == UnitKind::Tree && drop_trees < 10 {
+                drop_trees += 1;
+                false
+            } else {
+                true
+            }
+        });
+        verify_all_tiles(&w, "after_retain_entities");
+    }
 }

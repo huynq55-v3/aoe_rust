@@ -127,6 +127,7 @@ pub struct Harvest {
     anchor: Vec2,
     /// Villagers being withdrawn gracefully (dropping off cargo before full release).
     releasing: Vec<(EntityId, u32)>,
+    seen_resources_len: usize,
     cancelling: bool,
     drain_ticks: u32,
 }
@@ -159,6 +160,7 @@ impl Harvest {
             visited: Vec::new(),
             anchor,
             releasing: Vec::new(),
+            seen_resources_len: 0,
             cancelling: false,
             drain_ticks: 0,
         }
@@ -419,7 +421,10 @@ impl Harvest {
 
 impl Skill for Harvest {
     fn step(&mut self, ctx: &mut Ctx, belief: &Belief) -> Status {
-        self.expand_cluster(belief);
+        if self.kind != UnitKind::Tree && belief.resources().len() != self.seen_resources_len {
+            self.expand_cluster(belief);
+            self.seen_resources_len = belief.resources().len();
+        }
 
         // Deliveries: a villager's load goes down only when it drops it.
         for (i, &v) in self.vils.iter().enumerate() {

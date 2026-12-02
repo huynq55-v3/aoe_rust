@@ -16,9 +16,10 @@ use std::thread;
 use std::time::Duration;
 
 const INDEX_HTML: &str = include_str!("stream.html");
-const MAX_FRAMES: usize = 120;
 const MAX_METRICS: usize = 500;
-const MAX_EVENTS: usize = 256;
+const MAX_EVENTS: usize = 4096;
+/// How many envs the live page shows (env ids `0..STREAM_ENVS`).
+pub const STREAM_ENVS: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct DecisionInfo {
@@ -36,8 +37,9 @@ struct State {
     seq: u64,
     phase: String,
     latest_status: String,
-    latest_meta: String,
-    frame_ring: VecDeque<String>,
+    /// Latest `meta` / `frame` event per env (catch-up for a new viewer).
+    metas: Vec<String>,
+    frames: Vec<String>,
     metrics_history: VecDeque<String>,
     events: VecDeque<(u64, String)>,
 }
@@ -150,7 +152,14 @@ impl StreamHub {
         self.cond.notify_all();
     }
 
-    pub fn push_meta(&self, game_id: u64, seed: u64, target_vils: usize, base_s: Option<f32>, w: &World) {
+    fn set_slot(v: &mut Vec<String>, env: usize, payload: String) {
+        if v.len() <= env {
+            v.resize(env + 1, String::new());
+        }
+        v[env] = payload;
+    }
+
+    pub fn push_meta(&self, env: usize, game_id: u64, seed: u64, target_vils: usize, base_s: Option<f32>, w: &World) {
         let (mw, mh) = (w.map.width, w.map.height);
         let mut grid = String::with_capacity(mw * mh);
         for y in 0..mh as i32 {
@@ -168,23 +177,34 @@ impl StreamHub {
             .collect();
         let base_json = base_s.filter(|b| b.is_finite()).map_or("null".to_string(), |b| format!("{b:.1}"));
         let payload = format!(
-            "event: meta\ndata: {{\"game_id\":{game_id},\"seed\":{seed},\"target_vils\":{target_vils},\"base\":{base_json},\"w\":{mw},\"h\":{mh},\"grid\":\"{grid}\",\"enemy\":[{}]}}\n\n",
+            "event: meta\ndata: {{\"env\":{env},\"game_id\":{game_id},\"seed\":{seed},\"target_vils\":{target_vils},\"base\":{base_json},\"w\":{mw},\"h\":{mh},\"grid\":\"{grid}\",\"enemy\":[{}]}}\n\n",
             enemy.join(",")
         );
         let mut st = self.state.lock().unwrap();
-        st.frame_ring.clear();
-        st.latest_meta = payload.clone();
+        Self::set_slot(&mut st.metas, env, payload.clone());
+        Self::set_slot(&mut st.frames, env, String::new());
         Self::emit_event(&mut st, payload);
         self.cond.notify_all();
     }
 
-    pub fn push_frame(&self, game_id: u64, w: &World, sk: &AgeUp, log_from: usize, decision: Option<&DecisionInfo>) {
+    /// One game-second frame of env `env`; `with_fog` sends the fog map (the page keeps the last one).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_frame(
+        &self,
+        env: usize,
+        game_id: u64,
+        w: &World,
+        sk: &AgeUp,
+        log_from: usize,
+        decision: Option<&DecisionInfo>,
+        with_fog: bool,
+    ) {
         if !self.has_clients() {
             return;
         }
         let (mw, mh) = (w.map.width as i32, w.map.height as i32);
-        let mut fog = String::with_capacity((mw * mh) as usize);
-        for y in 0..mh {
+        let mut fog = String::with_capacity(if with_fog { (mw * mh) as usize } else { 0 });
+        for y in (0..mh).filter(|_| with_fog) {
             for x in 0..mw {
                 let b = match w.view_state(P1, x, y) {
                     FogState::Unexplored => b'0',
@@ -262,8 +282,10 @@ impl StreamHub {
         let r = p.resources;
         let age = if p.age == Age::Tool { 2 } else if p.researching_age.is_some() { 1 } else { 0 };
         let tool = sk.tool_at.map_or("null".to_string(), |t| (t / 30).to_string());
+        let clicked = sk.clicked_at.map_or("null".to_string(), |t| (t / 30).to_string());
+        let fog_json = if with_fog { format!("\"{fog}\"") } else { "null".to_string() };
         let payload = format!(
-            "event: frame\ndata: {{\"game_id\":{game_id},\"t\":{},\"food\":{:.0},\"wood\":{:.0},\"pop\":{},\"cap\":{},\"age\":{age},\"tool\":{tool},\"vils_alive\":{},\"idle\":{idle_vils},\"u\":[{}],\"o\":[{}],\"fog\":\"{fog}\",\"log\":[{}],\"act\":{act_json}}}\n\n",
+            "event: frame\ndata: {{\"env\":{env},\"game_id\":{game_id},\"t\":{},\"food\":{:.0},\"wood\":{:.0},\"pop\":{},\"cap\":{},\"age\":{age},\"tool\":{tool},\"clicked\":{clicked},\"vils_alive\":{},\"idle\":{idle_vils},\"u\":[{}],\"o\":[{}],\"fog\":{fog_json},\"log\":[{}],\"act\":{act_json}}}\n\n",
             w.tick / 30,
             r.food,
             r.wood,
@@ -275,9 +297,10 @@ impl StreamHub {
             logs.join(",")
         );
         let mut st = self.state.lock().unwrap();
-        st.frame_ring.push_back(payload.clone());
-        while st.frame_ring.len() > MAX_FRAMES {
-            st.frame_ring.pop_front();
+        // Keep a fog map for the catch-up frame: a frame without one keeps the slot's old fog.
+        let keep = !with_fog && st.frames.get(env).is_some_and(|f| !f.is_empty());
+        if !keep {
+            Self::set_slot(&mut st.frames, env, payload.clone());
         }
         Self::emit_event(&mut st, payload);
         self.cond.notify_all();
@@ -381,15 +404,11 @@ impl StreamHub {
             if !st.latest_status.is_empty() {
                 init.push(st.latest_status.clone());
             }
-            if !st.latest_meta.is_empty() {
-                init.push(st.latest_meta.clone());
-            }
+            init.extend(st.metas.iter().filter(|m| !m.is_empty()).cloned());
             for m in &st.metrics_history {
                 init.push(m.clone());
             }
-            if let Some(f) = st.frame_ring.back() {
-                init.push(f.clone());
-            }
+            init.extend(st.frames.iter().filter(|f| !f.is_empty()).cloned());
             (st.seq, init)
         };
 

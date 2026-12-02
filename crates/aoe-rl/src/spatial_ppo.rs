@@ -1,6 +1,6 @@
 //! Hierarchical spatial PPO (factored `verb` + coarse-map `cell` heads) on burn.
 
-use crate::gae::{explained_variance, gae};
+use crate::gae::{explained_variance, gae, gae_varlen};
 use crate::net::{SpatialPolicy, masked_log_softmax};
 use crate::ppo::{PpoConfig, UpdateStats, clipped_policy_loss};
 use crate::rng::Rng;
@@ -9,10 +9,12 @@ use burn::module::Module;
 use burn::optim::{AdamConfig, GradientsParams, ModuleOptimizer};
 use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
 
-/// Time-major rollout buffer for [`SpatialPpo`].
+/// Rollout buffer for [`SpatialPpo`]: time-major when `env_lens` is empty, or env-major
+/// with `env_lens[e]` chronological steps per env when populated.
 #[derive(Debug, Clone, Default)]
 pub struct SpatialRollout {
     pub n_envs: usize,
+    pub env_lens: Vec<usize>,
     pub obs: Vec<f32>,
     pub mask: Vec<bool>,
     pub verb: Vec<usize>,
@@ -251,7 +253,11 @@ impl SpatialPpo {
 
     /// One PPO update over a [`SpatialRollout`].
     pub fn update(&mut self, r: &SpatialRollout) -> UpdateStats {
-        let (adv, ret) = gae(&r.rew, &r.val, &r.done, &r.last_val, r.n_envs, self.cfg.gamma, self.cfg.lam);
+        let (adv, ret) = if r.env_lens.is_empty() {
+            gae(&r.rew, &r.val, &r.done, &r.last_val, r.n_envs, self.cfg.gamma, self.cfg.lam)
+        } else {
+            gae_varlen(&r.rew, &r.val, &r.done, &r.env_lens, &r.last_val, self.cfg.gamma, self.cfg.lam)
+        };
         let md = self.mask_dim();
         let od = self.obs_dim();
         let cells = self.cells();
@@ -531,11 +537,52 @@ mod tests {
             rew: vec![0.1, 0.2, 0.3, -0.1],
             done: vec![false, true, false, true],
             last_val: vec![0.0, 0.0],
+            ..Default::default()
         };
         let st = ppo.update(&r);
         assert!(st.policy_loss.is_finite());
         assert!(st.value_loss.is_finite());
         assert!(st.entropy.is_finite());
         assert!(st.approx_kl.is_finite());
+    }
+
+    #[test]
+    fn spatial_ppo_varlen_update_finite() {
+        let cfg = PpoConfig {
+            hidden: 32,
+            epochs: 2,
+            minibatch: 4,
+            n_steps: 4,
+            seed: 11,
+            ..Default::default()
+        };
+        let mut ppo = SpatialPpo::new(cfg, 8, 4, 4, 7, 5, 6, Device::flex());
+        let od = ppo.obs_dim();
+        let md = ppo.mask_dim();
+        let n = 7;
+        let obs = vec![0.3f32; n * od];
+        let mut mask = vec![false; n * md];
+        for i in 0..n {
+            mask[i * md + 1] = true;
+            mask[i * md + 2] = true;
+        }
+        let (acts, lp, vals, _) = ppo.act_probs(&obs, &mask, false);
+        let r = SpatialRollout {
+            n_envs: 3,
+            env_lens: vec![0, 2, 5],
+            obs,
+            mask,
+            verb: acts.iter().map(|a| a.verb).collect(),
+            cell: acts.iter().map(|a| a.cell).collect(),
+            logp: lp,
+            val: vals,
+            rew: vec![0.1, 0.2, -0.1, 0.0, 0.3, 0.4, -0.2],
+            done: vec![false, true, false, false, true, false, false],
+            last_val: vec![0.0, 0.1, -0.05],
+        };
+        let st = ppo.update(&r);
+        assert!(st.policy_loss.is_finite());
+        assert!(st.value_loss.is_finite());
+        assert!(st.entropy.is_finite());
     }
 }

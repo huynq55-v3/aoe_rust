@@ -16,7 +16,7 @@ fn start(seed: u64, dat: Option<&aoe_assets::DatFile>) -> World {
     let mut cfg = two_side_config(size, 1, 1, seed);
     cfg.map_type = MapType::HillCountry;
     for s in &mut cfg.players {
-        s.civ = CivChoice::Fixed(CivId::Greek);
+        s.civ = CivChoice::Fixed(CivId::Shang);
     }
     World::new(cfg, dat)
 }
