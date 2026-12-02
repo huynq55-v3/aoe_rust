@@ -8,7 +8,7 @@
 use aoe_core::UnitKind;
 use aoe_rl::envs::hunt::template;
 use aoe_rl::skills::build::Build;
-use aoe_rl::skills::{P1, Status};
+use aoe_rl::skills::{Belief, Ctx, EmitStats, P1, Skill, Status};
 
 fn main() {
     let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("AOE1/data2/empires.dat");
@@ -26,6 +26,8 @@ fn main() {
                 let cap0 = w.player(P1).pop_cap as i32;
                 let houses0 = w.entities.iter().filter(|e| e.owner == P1 && e.kind == UnitKind::House).count();
                 let mut b = Build::new(&vils, UnitKind::House, tc, 12);
+                let mut belief = Belief::new(&w, P1);
+                let mut stats = EmitStats::default();
                 let mut cmds = Vec::new();
                 let mut st = Status::Running;
                 let mut f = 0;
@@ -33,7 +35,9 @@ fn main() {
                 while f < 30 * 300 {
                     let now = std::mem::take(&mut cmds);
                     w.step(&now);
-                    st = b.tick(&w, &mut cmds);
+                    belief.update(&w);
+                    let mut ctx = Ctx::new(&mut w, P1, &mut cmds, &mut stats);
+                    st = b.step(&mut ctx, &belief);
                     if !seen && w.entities.iter().filter(|e| e.owner == P1 && e.kind == UnitKind::House).count() > houses0 {
                         seen = true;
                         appear.push(f);

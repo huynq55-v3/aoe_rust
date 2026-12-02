@@ -16,7 +16,7 @@
 //!   The episode ends when every slot has ended, or after 8 game minutes.
 
 use crate::envs::hunt::{DIRS, STEP_TILES, template, walk_mask, walk_obs};
-use crate::envs::hunt_one::{Push, busy_with, drop_route, drop_site, free_spot, angle_to, push_home_hl, push_side, push_target_avoiding, toward};
+use crate::envs::hunt_one::{PUSH_MAX, PUSH_STALL, Push, angle_to, busy_with, drop_route, drop_site, free_spot, push_home_hl, push_side, push_target_avoiding, toward};
 use crate::rng::Rng;
 use crate::vecenv::{Episode, VecEnv};
 use aoe_assets::DatFile;
@@ -66,6 +66,45 @@ fn plan_net() -> Option<&'static (crate::plan_net::PlanMlp, usize)> {
         })
         .as_ref()
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlanFast {
+    Off,
+    FastSim,
+    Spot,
+}
+
+static PLAN_FAST: std::sync::OnceLock<PlanFast> = std::sync::OnceLock::new();
+
+fn plan_fast() -> PlanFast {
+    *PLAN_FAST.get_or_init(|| match std::env::var("PLAN_FAST").ok().as_deref() {
+        None | Some("") | Some("0") => PlanFast::Off,
+        Some("spot") => PlanFast::Spot,
+        Some(_) => PlanFast::FastSim,
+    })
+}
+
+/// Label for the active gazelle planner mode (`PLAN_NET`, `PLAN_TOPK`, `PLAN_FAST`),
+/// used in logs and cache filenames.
+pub fn planner_tag() -> String {
+    if plan_fast() == PlanFast::Spot {
+        return "spot".to_string();
+    }
+    let base = match std::env::var("PLAN_NET").ok().filter(|v| !v.is_empty()) {
+        None => "full".to_string(),
+        Some(_) => {
+            let k = std::env::var("PLAN_TOPK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(5);
+            format!("net_k{k}")
+        }
+    };
+    if plan_fast() == PlanFast::FastSim && base != "net_k0" {
+        format!("{base}_fast")
+    } else {
+        base
+    }
+}
+
+const SPOT_HOME: f32 = 4.0;
 
 /// Starts (or stops) recording planner picks.
 pub fn record_plans(on: bool) {
@@ -324,8 +363,15 @@ impl One {
             let tp = self.world.entities[i].pos;
             if self.slots[s].push.on {
                 // Found again every second: a mate's villager can scare the gazelle off it.
+                // In `spot` mode, reuse the path unless empty, >= 3 s old, or >= 3 tiles off it.
+                if plan_fast() != PlanFast::Spot
+                    || self.slots[s].path.is_empty()
+                    || self.t >= self.slots[s].way_t + 3
+                    || along(&self.slots[s].path, tp).0 >= 3.0
                 {
                     self.slots[s].path = drop_route(&self.world, tp).map_or(Vec::new(), |(_, p, _)| std::iter::once(tp).chain(p).collect());
+                    self.slots[s].way_t = self.t;
+                    self.slots[s].way_from = tp;
                     if std::env::var("ROUTE_CMP").is_ok() {
                         let g = gazelle_route(&self.world, tp).unwrap_or_default();
                         let p = &self.slots[s].path;
@@ -470,16 +516,31 @@ impl One {
         let mut ways: Vec<(f32, u32)> = radii.iter().flat_map(|&r| (0..PLAN_ANGLES).map(move |k| (r, k))).collect();
         let n_ways = ways.len();
         let all_ways = ways.clone();
+        let fast = plan_fast() != PlanFast::Off;
         // A gazelle not yet hit can also be pushed by one spear from each side (`Plan::spear`;
         // radius 0 marks these ways). Always all tried: the learnt planner does not rank them.
         let unhit = |w: &World| w.entity(gid).is_some_and(|g| !g.is_carcass && g.hp >= g.max_hp);
-        let spears: Vec<(f32, u32)> = if !shoot && unhit(&self.world) { (0..PLAN_ANGLES).map(|k| (0.0, k)).collect() } else { Vec::new() };
+        let spears: Vec<(f32, u32)> = if !fast && !shoot && unhit(&self.world) { (0..PLAN_ANGLES).map(|k| (0.0, k)).collect() } else { Vec::new() };
         // The learnt planner picks which ways are worth trying (not while recording: the
         // data needs every way).
         let mut slot_of: Vec<usize> = (0..n_ways).collect();
         if let Some((net, k)) = plan_net().filter(|_| !RECORDING.load(Relaxed)) {
             let (g, l) = net.forward(&self.plan_features(s, shoot, now));
             slot_of.sort_by(|&a, &b| (l[a] <= 0.0).cmp(&(l[b] <= 0.0)).then(g[a].total_cmp(&g[b])));
+            if *k == 0 {
+                let w = slot_of[0];
+                if l[w] <= 0.0 {
+                    return Some((None, now, false, false));
+                }
+                let (r, k_angle) = all_ways[w];
+                let v0 = self.world.entity(vid)?.pos;
+                let dir = Vec2::from_angle(k_angle as f32 * std::f32::consts::TAU / PLAN_ANGLES as f32);
+                let deadline = ((v0.distance(t) + 8.0) / 0.7).ceil() as u32 + 4;
+                let plan = Plan { dir, r, staged: false, after: 0, age: 0, deadline, still: 0, last: v0, spear: false, hit: false };
+                let pred_end = (now + g[w]).max(0.0);
+                let nearer = g[w] < 0.0;
+                return Some((Some((plan, pred_end, Vec::new(), pred_end)), now, nearer, false));
+            }
             slot_of.truncate(*k);
             ways = slot_of.iter().map(|&w| all_ways[w]).collect();
         }
@@ -564,15 +625,23 @@ impl One {
                 Some(Try { plan, score: end, end, len, lost, traj, secs: sec, world: w })
         };
         let left = MAX_DECISIONS.saturating_sub(self.t);
-        // Each way on its own clone, in parallel; the results are taken in order, so the pick
-        // is as when run one after another.
-        let mut tried: Vec<Option<Try>> = ways.par_iter().map(|wy| run(&self.world, left, wy)).collect();
-        let spear_tried: Vec<Option<Try>> = spears.par_iter().map(|wy| run(&self.world, left, wy)).collect();
+        // Each way on its own clone, in parallel (sequentially in fast mode to avoid
+        // nested rayon overhead); results are taken in order, so the pick is deterministic.
+        let mut tried: Vec<Option<Try>> = if fast {
+            ways.iter().map(|wy| run(&self.world, left, wy)).collect()
+        } else {
+            ways.par_iter().map(|wy| run(&self.world, left, wy)).collect()
+        };
+        let spear_tried: Vec<Option<Try>> = if spears.is_empty() {
+            Vec::new()
+        } else {
+            spears.par_iter().map(|wy| run(&self.world, left, wy)).collect()
+        };
         let gets_nearer = |x: &Try| x.lost == 0.0 && x.len < now;
         // Only the learnt planner's best were tried and none gets the gazelle nearer home:
         // try the rest too before that counts (it may make the gazelle cornered; a shooting
         // pick makes nothing cornered).
-        if !shoot && slot_of.len() < n_ways && !tried.iter().flatten().any(gets_nearer) {
+        if !fast && !shoot && slot_of.len() < n_ways && !tried.iter().flatten().any(gets_nearer) {
             let rest: Vec<(f32, u32)> = (0..n_ways).filter(|w| !slot_of.contains(w)).map(|w| all_ways[w]).collect();
             tried.extend(rest.par_iter().map(|wy| run(&self.world, left, wy)).collect::<Vec<_>>());
         }
@@ -596,7 +665,7 @@ impl One {
         // (in sight), try the ways again (the learnt planner's best, when set); take the first
         // way of the pair that ends it nearest home, if that is nearer than now (a step back
         // for two forward). Its score is the pair's.
-        if !shoot && !nearer {
+        if !fast && !shoot && !nearer {
             let firsts: Vec<&Try> = tried.iter().flatten().filter(|x| x.lost == 0.0).collect();
             let seconds = |x: &Try| -> Vec<(f32, u32)> {
                 match plan_net() {
@@ -686,8 +755,41 @@ impl One {
         f
     }
 
+    /// Diagnostic (`shot_stats`): why a live gazelle starts being shot.
+    fn count_shot(&self, s: usize) {
+        let Some(i) = self.target_idx(s) else { return };
+        let t = &self.world.entities[i];
+        if t.is_carcass || t.is_dying() || t.hp <= 0.0 {
+            return;
+        }
+        let sl = &self.slots[s];
+        // Home: at a drop, or within `SPOT_HOME` of one (by the walk, or straight when no
+        // walk is kept: the full planner keeps none once the gazelle is home).
+        let k = if is_home(&self.world, t.pos)
+            || sl.way.is_some_and(|w| w.1 <= SPOT_HOME)
+            || (sl.way.is_none() && home_gap(&self.world, t.pos) <= SPOT_HOME)
+        {
+            0
+        } else if sl.push.gave_up {
+            if sl.cornered { 2 } else { 1 }
+        } else if sl.way.is_none() {
+            3
+        } else {
+            4
+        };
+        SHOTS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn spot_home(&self, s: usize) -> bool {
+        plan_fast() == PlanFast::Spot
+            && (self.slots[s].push.gave_up || self.slots[s].way.is_some_and(|w| w.1 <= SPOT_HOME))
+    }
+
     /// Slot `s`'s gazelle is alive and in sight, farther than `HOME_AT` from home.
     fn not_home(&self, s: usize) -> bool {
+        if self.spot_home(s) {
+            return false;
+        }
         self.target_idx(s).is_some_and(|i| {
             let t = &self.world.entities[i];
             !t.is_carcass && !t.is_dying() && t.hp > 0.0 && self.slots[s].way.is_some() && !is_home(&self.world, t.pos)
@@ -809,6 +911,9 @@ impl One {
 
     /// Worth starting a push: as `push_live`, and farther than `HOME_AT` from home.
     fn push_wanted(&self, s: usize) -> bool {
+        if plan_fast() == PlanFast::Spot {
+            return self.push_live(s) && !self.spot_home(s);
+        }
         self.push_live(s) && self.target_idx(s).is_some_and(|i| !is_home(&self.world, self.world.entities[i].pos))
     }
 
@@ -891,7 +996,12 @@ impl One {
             0 => None,
             1..=8 => {
                 let (dx, dy) = DIRS[a - 1];
-                Some(self.sneak_move(s, id, e.pos, e.pos + Vec2::new(dx, dy).normalize() * STEP_TILES))
+                let dest = e.pos + Vec2::new(dx, dy).normalize() * STEP_TILES;
+                if plan_fast() == PlanFast::Spot {
+                    Some(Command::Move { units: vec![id], target: dest })
+                } else {
+                    Some(self.sneak_move(s, id, e.pos, dest))
+                }
             }
             9 => {
                 if self.exhausted(s) {
@@ -900,6 +1010,9 @@ impl One {
                 // A live gazelle is shot only once it is home.
                 if self.not_home(s) {
                     return None;
+                }
+                if plan_fast() == PlanFast::Spot {
+                    return Some(Command::Gather { units: vec![id], target: sl.target.unwrap() });
                 }
                 // Far from a live gazelle: sneak up to 3.5 tiles behind it (out of its and
                 // the others' sight; a hit gazelle runs away from the hunter, so homewards),
@@ -922,7 +1035,13 @@ impl One {
                 }
                 Some(Command::Gather { units: vec![id], target: sl.target.unwrap() })
             }
-            11 => (e.pos.distance(sl.last_seen) > 2.0).then(|| self.sneak_move(s, id, e.pos, sl.last_seen)),
+            11 => (e.pos.distance(sl.last_seen) > 2.0).then(|| {
+                if plan_fast() == PlanFast::Spot {
+                    Command::Move { units: vec![id], target: sl.last_seen }
+                } else {
+                    self.sneak_move(s, id, e.pos, sl.last_seen)
+                }
+            }),
             12 => {
                 let i = self.target_idx(s)?;
                 let t = &self.world.entities[i];
@@ -930,6 +1049,10 @@ impl One {
                     return None;
                 }
                 let d = sl.way?.0;
+                if plan_fast() == PlanFast::Spot {
+                    let spot = push_target_avoiding(&self.world, e.pos, t.pos, d, sl.push.side, &self.mates_targets(s)).map(|x| x.0).unwrap_or(t.pos);
+                    return Some(Command::Move { units: vec![id], target: spot });
+                }
                 // Carrying out a way of pushing; farther: sneak round behind it, or (nowhere
                 // behind it to get to) nearer it, for the planner to take over.
                 if sl.hold && sl.push.on {
@@ -1121,13 +1244,18 @@ impl One {
             // and has it look for other food: send it back to its carcass each second until
             // a mate's trip home frees a spot, or the carcass is eaten up.
             if self.no_room(s) {
-                cmds.push((P1, Command::Gather { units: vec![self.slots[s].vil.unwrap()], target: self.slots[s].target.unwrap() }));
+                if self.target_idx(s).is_some_and(|i| self.world.shown_to(P1, i)) {
+                    cmds.push((P1, Command::Gather { units: vec![self.slots[s].vil.unwrap()], target: self.slots[s].target.unwrap() }));
+                } else {
+                    cmds.push((P1, Command::Move { units: vec![self.slots[s].vil.unwrap()], target: self.slots[s].last_seen }));
+                }
                 continue;
             }
+            let spot_mode = plan_fast() == PlanFast::Spot;
             let mut a = acts[s];
             // Home and about to be shot: the planner picks where from (and the shooting way
             // being carried out goes on), whatever the policy says.
-            if self.slots[s].shoot.is_some() || (a == 9 && !self.shooting(s) && self.home_live(s)) {
+            if !spot_mode && (self.slots[s].shoot.is_some() || (a == 9 && !self.shooting(s) && self.home_live(s))) {
                 if let Some(c) = self.continue_shooting(s) {
                     cmds.push((P1, c));
                 }
@@ -1145,7 +1273,11 @@ impl One {
             }
             let geo = self.push_geo(s);
             let was_on = self.slots[s].push.on;
-            let on = self.slots[s].push.step_with(a, geo, u32::MAX, 0.0, u32::MAX);
+            let on = if spot_mode {
+                self.slots[s].push.step_with(a, geo, PUSH_STALL, f32::MAX, PUSH_MAX)
+            } else {
+                self.slots[s].push.step_with(a, geo, u32::MAX, 0.0, u32::MAX)
+            };
             if !on {
                 self.slots[s].plan = None;
                 self.slots[s].no_gain = 0;
@@ -1158,13 +1290,24 @@ impl One {
                 let (v, t, d, len) = geo.unwrap();
                 let _ = (v, t, d);
                 // Home: shoot it.
-                let _ = len;
-                if is_home(&self.world, t) {
+                if spot_mode {
+                    if len <= SPOT_HOME || is_home(&self.world, t) {
+                        self.slots[s].push.on = false;
+                        self.slots[s].plan = None;
+                        self.slots[s].no_gain = 0;
+                        self.slots[s].step_back = false;
+                        self.slots[s].back_from = None;
+                        self.slots[s].picked_at = None;
+                        self.slots[s].hold = false;
+                        cmds.push((P1, Command::Gather { units: vec![self.slots[s].vil.unwrap()], target: self.slots[s].target.unwrap() }));
+                        continue;
+                    }
+                } else if is_home(&self.world, t) {
                     self.slots[s].push.on = false;
                     self.slots[s].plan = None;
                     self.slots[s].no_gain = 0;
-                self.slots[s].step_back = false;
-                self.slots[s].back_from = None;
+                    self.slots[s].step_back = false;
+                    self.slots[s].back_from = None;
                     self.slots[s].picked_at = None;
                     self.slots[s].hold = false;
                     debug_log(|| format!("t{} slot{s} push ends: home, shooting", self.t));
@@ -1173,112 +1316,113 @@ impl One {
                     }
                     continue;
                 }
-                // Near enough for a way of pushing to play out within the look-ahead: carry
-                // one out, picking a new one when it is done. Farther: sneak round behind.
-                // (A way once picked is carried out even if getting round takes it farther.)
-                if self.slots[s].plan.is_none() && v.distance(t) > PLAN_NEAR {
-                    self.slots[s].hold = false;
-                } else if self.slots[s].plan.is_none() && !(self.slots[s].hold && t != self.slots[s].gz_last) {
-                    // The last way is carried out (or the wait is over: the gazelle stopped
-                    // running). Did it really get the gazelle nearer home?
-                    // A step back taken on purpose (two ways ahead, `plan_ways`) is not judged by
-                    // itself: the way after it must get the gazelle nearer than before it.
-                    let now = home_dist(&self.world, t);
-                    let sl = &mut self.slots[s];
-                    match (now, sl.picked_at) {
-                        (Some(now), Some(was)) => {
-                            if sl.step_back {
+                if !spot_mode {
+                    // Near enough for a way of pushing to play out within the look-ahead: carry
+                    // one out, picking a new one when it is done. Farther: sneak round behind.
+                    // (A way once picked is carried out even if getting round takes it farther.)
+                    if self.slots[s].plan.is_none() && v.distance(t) > PLAN_NEAR {
+                        self.slots[s].hold = false;
+                    } else if self.slots[s].plan.is_none() && !(self.slots[s].hold && t != self.slots[s].gz_last) {
+                        // The last way is carried out (or the wait is over: the gazelle stopped
+                        // running). Did it really get the gazelle nearer home?
+                        // A step back taken on purpose (two ways ahead, `plan_ways`) is not judged by
+                        // itself: the way after it must get the gazelle nearer than before it.
+                        let now = home_dist(&self.world, t);
+                        let sl = &mut self.slots[s];
+                        match (now, sl.picked_at) {
+                            (Some(now), Some(was)) => {
+                                if sl.step_back {
+                                    sl.step_back = false;
+                                } else {
+                                    let base = sl.back_from.take().unwrap_or(was);
+                                    sl.no_gain = if now < base { 0 } else { sl.no_gain + 1 };
+                                }
+                            }
+                            _ => {
                                 sl.step_back = false;
-                            } else {
-                                let base = sl.back_from.take().unwrap_or(was);
-                                sl.no_gain = if now < base { 0 } else { sl.no_gain + 1 };
+                                sl.back_from = None;
                             }
                         }
-                        _ => {
-                            sl.step_back = false;
-                            sl.back_from = None;
-                        }
-                    }
-                    sl.hold = false;
-                    if sl.no_gain >= 2 {
-                        if let Some(c) = self.cornered(s, "twice no nearer home after a way or a wait") {
-                            cmds.push((P1, c));
-                        }
-                        continue;
-                    }
-                    if let Some((best, now, nearer, back)) = self.plan_ways(s, false) {
-                        let sl = &mut self.slots[s];
-                        // The gazelle stands and no way of pushing tried gets it any nearer
-                        // home: cornered now.
-                        if !nearer && t == sl.gz_last {
-                            if let Some(c) = self.cornered(s, "the gazelle stands and no way of pushing gets it nearer home") {
+                        sl.hold = false;
+                        if sl.no_gain >= 2 {
+                            if let Some(c) = self.cornered(s, "twice no nearer home after a way or a wait") {
                                 cmds.push((P1, c));
                             }
                             continue;
                         }
-                        sl.picked_at = Some(now);
-                        // Carry out the best way unless it ends worse than now; then stand
-                        // still and look again once the gazelle stops running.
-                        let best = best.filter(|b| b.3 <= now);
-                        sl.hold = best.is_none();
-                        // A way gets it nearer home but would push a mate's gazelle away
-                        // (or lose it): waiting for the mate is no sign of a dead end, which
-                        // is judged by the walk home alone.
-                        if best.is_none() && nearer {
-                            sl.picked_at = None;
+                        if let Some((best, now, nearer, back)) = self.plan_ways(s, false) {
+                            let sl = &mut self.slots[s];
+                            // The gazelle stands and no way of pushing tried gets it any nearer
+                            // home: cornered now.
+                            if !nearer && t == sl.gz_last {
+                                if let Some(c) = self.cornered(s, "the gazelle stands and no way of pushing gets it nearer home") {
+                                    cmds.push((P1, c));
+                                }
+                                continue;
+                            }
+                            sl.picked_at = Some(now);
+                            // Carry out the best way unless it ends worse than now; then stand
+                            // still and look again once the gazelle stops running.
+                            let best = best.filter(|b| b.3 <= now);
+                            sl.hold = best.is_none();
+                            // A way gets it nearer home but would push a mate's gazelle away
+                            // (or lose it): waiting for the mate is no sign of a dead end, which
+                            // is judged by the walk home alone.
+                            if best.is_none() && nearer {
+                                sl.picked_at = None;
+                            }
+                            sl.plan = best.as_ref().map(|b| b.0);
+                            if back && sl.plan.is_some() {
+                                sl.step_back = true;
+                                sl.back_from = Some(now);
+                            }
+                            sl.plan_traj = best.map_or(Vec::new(), |b| b.2);
                         }
-                        sl.plan = best.as_ref().map(|b| b.0);
-                        if back && sl.plan.is_some() {
-                            sl.step_back = true;
-                            sl.back_from = Some(now);
+                    }
+                    let gz_prev = self.slots[s].gz_last;
+                    self.slots[s].gz_last = t;
+                    let (vid, gid) = (self.slots[s].vil.unwrap(), self.world.entities[self.target_idx(s).unwrap()].id);
+                    let mut plan = self.slots[s].plan;
+                    self.slots[s].plan_to = plan.as_mut().and_then(|p| push_move(&self.world, vid, gid, p));
+                    let mut done = false;
+                    if let Some(p) = plan.as_mut() {
+                        p.age += 1;
+                        if p.staged {
+                            p.after += 1;
+                            done = p.after > PLAN_AFTER;
+                        } else {
+                            p.still = if v.distance(p.last) < 0.1 { p.still + 1 } else { 0 };
                         }
-                        sl.plan_traj = best.map_or(Vec::new(), |b| b.2);
+                        p.last = v;
                     }
-                }
-                let gz_prev = self.slots[s].gz_last;
-                self.slots[s].gz_last = t;
-                let (vid, gid) = (self.slots[s].vil.unwrap(), self.world.entities[self.target_idx(s).unwrap()].id);
-                let mut plan = self.slots[s].plan;
-                self.slots[s].plan_to = plan.as_mut().and_then(|p| push_move(&self.world, vid, gid, p));
-                let mut done = false;
-                if let Some(p) = plan.as_mut() {
-                    p.age += 1;
-                    if p.staged {
-                        p.after += 1;
-                        done = p.after > PLAN_AFTER;
-                    } else {
-                        p.still = if v.distance(p.last) < 0.1 { p.still + 1 } else { 0 };
-                    }
-                    p.last = v;
-                }
-                if done {
-                    plan = None;
-                }
-                // The gazelle ran while the villager was still getting round, where in the try
-                // it stood (a mate scared it, say): this is no longer the case that was tried.
-                // Pick again; the way does not count as one that got it no nearer.
-                if let Some(p) = plan
-                    && !p.staged
-                {
-                    let traj = &self.slots[s].plan_traj;
-                    let a = p.age as usize;
-                    let sim_ran = a < traj.len() && traj[a].distance(traj[a - 1]) >= 0.1;
-                    if t.distance(gz_prev) >= 0.1 && !sim_ran {
-                        debug_log(|| format!("t{} slot{s} way dropped: the gazelle ran while getting round, unlike in the try", self.t));
+                    if done {
                         plan = None;
-                        self.slots[s].picked_at = None;
                     }
+                    // The gazelle ran while the villager was still getting round, where in the try
+                    // it stood (a mate scared it, say): this is no longer the case that was tried.
+                    // Pick again; the way does not count as one that got it no nearer.
+                    if let Some(p) = plan
+                        && !p.staged
+                    {
+                        let traj = &self.slots[s].plan_traj;
+                        let a = p.age as usize;
+                        let sim_ran = a < traj.len() && traj[a].distance(traj[a - 1]) >= 0.1;
+                        if t.distance(gz_prev) >= 0.1 && !sim_ran {
+                            debug_log(|| format!("t{} slot{s} way dropped: the gazelle ran while getting round, unlike in the try", self.t));
+                            plan = None;
+                            self.slots[s].picked_at = None;
+                        }
+                    }
+                    if let Some(p) = plan
+                        && std::env::var("PLAN_DEBUG").is_ok()
+                    {
+                        eprintln!("t{} slot{s} plan age {} deadline {} still {} staged {} after {} to {:?} v {v:?}", self.t, p.age, p.deadline, p.still, p.staged, p.after, self.slots[s].plan_to);
+                    }
+                    // (A spear's way ends when the gazelle it hit stops running.)
+                    self.slots[s].plan = plan.filter(|p| self.slots[s].plan_to.is_some() && (p.staged || (p.age <= p.deadline && p.still < 2)) && !(p.hit && t.distance(gz_prev) < 0.1));
                 }
-                if let Some(p) = plan
-                    && std::env::var("PLAN_DEBUG").is_ok()
-                {
-                    eprintln!("t{} slot{s} plan age {} deadline {} still {} staged {} after {} to {:?} v {v:?}", self.t, p.age, p.deadline, p.still, p.staged, p.after, self.slots[s].plan_to);
-                }
-                // (A spear's way ends when the gazelle it hit stops running.)
-                self.slots[s].plan = plan.filter(|p| self.slots[s].plan_to.is_some() && (p.staged || (p.age <= p.deadline && p.still < 2)) && !(p.hit && t.distance(gz_prev) < 0.1));
-
             } else if was_on {
-                if self.slots[s].push.gave_up {
+                if !spot_mode && self.slots[s].push.gave_up {
                     self.slots[s].cornered = true;
                 }
                 let p = &self.slots[s].push;
@@ -1297,6 +1441,9 @@ impl One {
             }
             let a = if self.slots[s].push.on { 12 } else { a };
             if let Some(c) = self.command(s, a) {
+                if a == 9 && !self.shooting(s) {
+                    self.count_shot(s);
+                }
                 cmds.push((P1, c));
             }
             if let Some(i) = self.target_idx(s) {
@@ -1455,12 +1602,34 @@ impl HuntCtl {
         (0..SLOTS).find(|&s| self.one.slots[s].vil.is_none() || self.one.slots[s].ended)
     }
 
+    /// Slot `s` hunts gazelle `g` with villager `v` starting from `last_seen` (`Belief` pos).
+    pub fn assign_at(&mut self, s: usize, v: EntityId, g: EntityId, last_seen: Vec2) {
+        self.one.slots[s] = Slot { vil: Some(v), target: Some(g), join: self.one.t, last_seen, last_pos: last_seen, ..Default::default() };
+        self.one.slots[s].active = true;
+        self.fresh = true;
+    }
+
     /// Slot `s` hunts gazelle `g` with villager `v` from the next decision on.
     pub fn assign(&mut self, w: &World, s: usize, v: EntityId, g: EntityId) {
         let gp = w.entity(g).map_or(Vec2::ZERO, |e| e.pos);
-        self.one.slots[s] = Slot { vil: Some(v), target: Some(g), join: self.one.t, last_seen: gp, last_pos: gp, ..Default::default() };
-        self.one.slots[s].active = true;
-        self.fresh = true;
+        self.assign_at(s, v, g, gp);
+    }
+
+    /// Releases all active slot villagers (for graceful skill cancellation).
+    pub fn take_hunters(&mut self) -> Vec<EntityId> {
+        let mut out = Vec::new();
+        for sl in &mut self.one.slots {
+            if !sl.ended
+                && let Some(v) = sl.vil
+            {
+                out.push(v);
+            }
+            sl.active = false;
+            sl.ended = true;
+        }
+        self.pending = None;
+        self.one.stops.clear();
+        out
     }
 
     /// (villager, gazelle) of the slots hunting.
@@ -1985,6 +2154,16 @@ fn point_at(path: &[Vec2], mut at: f32) -> Vec2 {
 }
 
 /// Prints when `HUNT_DEBUG` is set (for the replay tool).
+static SHOTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Live gazelles started being shot, by why: [home (within `SPOT_HOME`), push gave up
+/// (stalled / too long), cornered, no walk home known and farther than `SPOT_HOME`, other].
+/// Counts only shots ordered through the policy's action 9 (the full planner's own shooting
+/// ways, `continue_shooting`, are not counted).
+pub fn shot_stats() -> [u64; 5] {
+    std::array::from_fn(|k| SHOTS[k].load(std::sync::atomic::Ordering::Relaxed))
+}
+
 fn debug_log(msg: impl FnOnce() -> String) {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("HUNT_DEBUG").is_ok());
     if *ON {

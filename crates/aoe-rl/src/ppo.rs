@@ -77,6 +77,13 @@ pub struct Ppo {
     pub rng: Rng,
     obs_dim: usize,
     n_act: usize,
+    /// A fixed reference policy (e.g. the one after behaviour cloning) and the weight of
+    /// KL(policy || reference) in the loss: exploration stays near it instead of an
+    /// entropy bonus pushing everywhere (0 or None: off).
+    pub reference: Option<MlpPolicy>,
+    pub kl_coef: f32,
+    /// Only the value head learns (a warm-up before the policy moves).
+    pub value_only: bool,
 }
 
 impl Ppo {
@@ -88,7 +95,7 @@ impl Ppo {
             .with_grad_clipping(Some(burn::optim::grad_clipping::GradientClippingConfig::Norm(cfg.max_grad_norm)))
             .init();
         let rng = Rng::new(cfg.seed);
-        Ppo { cfg, model, optim, dev: ad, plain: dev, rng, obs_dim, n_act }
+        Ppo { cfg, model, optim, dev: ad, plain: dev, rng, obs_dim, n_act, reference: None, kl_coef: 0.0, value_only: false }
     }
 
     fn with_prior(&self, lg: Tensor<2>, d: &Device) -> Tensor<2> {
@@ -104,8 +111,8 @@ impl Ppo {
         Tensor::<2, Bool>::from_data(TensorData::new(mask.iter().map(|m| !m).collect::<Vec<_>>(), [b, self.n_act]), d)
     }
 
-    /// Samples (or, `greedy`, takes the argmax of) actions. Returns (actions, logp, values).
-    pub fn act(&mut self, obs: &[f32], mask: &[bool], greedy: bool) -> (Vec<usize>, Vec<f32>, Vec<f32>) {
+    /// Samples (or, `greedy`, takes the argmax of) actions. Returns `(actions, logp, values, probs)`.
+    pub fn act_probs(&mut self, obs: &[f32], mask: &[bool], greedy: bool) -> (Vec<usize>, Vec<f32>, Vec<f32>, Vec<f32>) {
         let b = obs.len() / self.obs_dim;
         let m = self.model.valid();
         let x = Tensor::<2>::from_data(TensorData::new(obs.to_vec(), [b, self.obs_dim]), &self.plain);
@@ -116,8 +123,14 @@ impl Ppo {
         let v = v.into_data().try_to_vec::<f32>().unwrap();
         let mut acts = Vec::with_capacity(b);
         let mut logp = Vec::with_capacity(b);
+        let mut probs = vec![0.0f32; b * self.n_act];
         for i in 0..b {
             let row = &lp[i * self.n_act..(i + 1) * self.n_act];
+            for k in 0..self.n_act {
+                if mask[i * self.n_act + k] {
+                    probs[i * self.n_act + k] = row[k].exp();
+                }
+            }
             let a = if greedy {
                 (0..self.n_act).max_by(|&x, &y| row[x].total_cmp(&row[y])).unwrap()
             } else {
@@ -127,7 +140,13 @@ impl Ppo {
             acts.push(a);
             logp.push(row[a]);
         }
-        (acts, logp, v)
+        (acts, logp, v, probs)
+    }
+
+    /// Samples (or, `greedy`, takes the argmax of) actions. Returns (actions, logp, values).
+    pub fn act(&mut self, obs: &[f32], mask: &[bool], greedy: bool) -> (Vec<usize>, Vec<f32>, Vec<f32>) {
+        let (a, lp, v, _) = self.act_probs(obs, mask, greedy);
+        (a, lp, v)
     }
 
     /// One PPO update over a rollout.
@@ -146,7 +165,16 @@ impl Ppo {
             let v = order.iter().map(|&i| (adv[i] - m).powi(2)).sum::<f32>() / n as f32;
             (m, v.sqrt().max(1e-8))
         };
-        let mut st = UpdateStats { explained_var: explained_variance(&r.val, &ret), ..Default::default() };
+        // The reference policy's log-probabilities, once per rollout (it does not change).
+        let ref_lp: Option<Vec<f32>> = self.reference.as_ref().filter(|_| self.kl_coef > 0.0).map(|m| {
+            let b = adv.len();
+            let x = Tensor::<2>::from_data(TensorData::new(r.obs.clone(), [b, self.obs_dim]), &self.plain);
+            let lg = self.with_prior(m.forward(x).0, &self.plain);
+            masked_log_softmax(lg, self.invalid(&r.mask, b, &self.plain)).into_data().try_to_vec::<f32>().unwrap()
+        });
+        let ord_val: Vec<f32> = order.iter().map(|&i| r.val[i]).collect();
+        let ord_ret: Vec<f32> = order.iter().map(|&i| ret[i]).collect();
+        let mut st = UpdateStats { explained_var: explained_variance(&ord_val, &ord_ret), ..Default::default() };
         let mut k = 0.0;
         let (od, na) = (self.obs_dim, self.n_act);
         for _ in 0..self.cfg.epochs {
@@ -170,9 +198,19 @@ impl Ppo {
                 let vl = (v - rt).powi_scalar(2).mean();
                 // Entropy over allowed actions (masked entries: p = 0, their logp is
                 // replaced by 0 so 0 * -1e9 does not appear).
-                let lp_safe = lp.clone().mask_fill(inv, 0.0);
-                let ent = (lp.exp() * lp_safe).sum_dim(1).neg().mean();
-                let loss = pl.clone() + vl.clone() * self.cfg.vf_coef - ent.clone() * self.cfg.ent_coef;
+                let lp_safe = lp.clone().mask_fill(inv.clone(), 0.0);
+                let ent = (lp.clone().exp() * lp_safe.clone()).sum_dim(1).neg().mean();
+                let mut loss = pl.clone() + vl.clone() * self.cfg.vf_coef - ent.clone() * self.cfg.ent_coef;
+                if let Some(rl) = &ref_lp {
+                    let rv: Vec<f32> = chunk.iter().flat_map(|&i| rl[i * na..(i + 1) * na].iter().copied()).collect();
+                    let rt2 = Tensor::<2>::from_data(TensorData::new(rv, [b, na]), &self.dev).mask_fill(inv.clone(), 0.0);
+                    // KL(pi || ref) over the allowed actions.
+                    let kl = (lp.clone().exp() * (lp_safe.clone() - rt2)).sum_dim(1).mean();
+                    loss = loss + kl * self.kl_coef;
+                }
+                if self.value_only {
+                    loss = vl.clone() * self.cfg.vf_coef;
+                }
                 let ratio = (new_lp.clone() - old_lp.clone()).exp();
                 st.clip_frac += (ratio.clone() - 1.0).abs().greater_elem(self.cfg.clip).float().mean().into_scalar::<f32>();
                 // KL estimator k3: E[(r - 1) - log r].
@@ -252,14 +290,25 @@ pub struct Rollout {
     pub last_val: Vec<f32>,
 }
 
-/// Collects `cfg.n_steps` steps from `env`, continuing from `obs`/`mask`.
-pub fn collect(ppo: &mut Ppo, env: &mut dyn VecEnv, obs: &mut Vec<f32>, mask: &mut Vec<bool>, episodes: &mut Vec<Episode>) -> Rollout {
+/// Collects `cfg.n_steps` steps from `env`, calling `on_act` before each `env.step`.
+pub fn collect_watched<F>(
+    ppo: &mut Ppo,
+    env: &mut dyn VecEnv,
+    obs: &mut Vec<f32>,
+    mask: &mut Vec<bool>,
+    episodes: &mut Vec<Episode>,
+    mut on_act: F,
+) -> Rollout
+where
+    F: FnMut(&[usize], &[f32], &[f32], &[bool]),
+{
     let n = env.n_envs();
     let mut r = Rollout { n_envs: n, ..Default::default() };
     let mut rew = vec![0.0; n];
     let mut done = vec![false; n];
     for _ in 0..ppo.cfg.n_steps {
-        let (a, lp, v) = ppo.act(obs, mask, false);
+        let (a, lp, v, probs) = ppo.act_probs(obs, mask, false);
+        on_act(&a, &v, &probs, mask);
         r.obs.extend_from_slice(obs);
         r.mask.extend_from_slice(mask);
         episodes.extend(env.step(&a, obs, mask, &mut rew, &mut done));
@@ -271,6 +320,11 @@ pub fn collect(ppo: &mut Ppo, env: &mut dyn VecEnv, obs: &mut Vec<f32>, mask: &m
     }
     r.last_val = ppo.act(obs, mask, true).2;
     r
+}
+
+/// Collects `cfg.n_steps` steps from `env`, continuing from `obs`/`mask`.
+pub fn collect(ppo: &mut Ppo, env: &mut dyn VecEnv, obs: &mut Vec<f32>, mask: &mut Vec<bool>, episodes: &mut Vec<Episode>) -> Rollout {
+    collect_watched(ppo, env, obs, mask, episodes, |_, _, _, _| {})
 }
 
 #[cfg(test)]

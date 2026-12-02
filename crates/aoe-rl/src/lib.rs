@@ -11,4 +11,6 @@ pub mod net;
 pub mod plan_net;
 pub mod ppo;
 pub mod rng;
+pub mod spatial_ppo;
+pub mod stream;
 pub mod vecenv;

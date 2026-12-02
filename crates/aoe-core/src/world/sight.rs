@@ -345,11 +345,28 @@ impl World {
         }
     }
 
+    /// Syncs `player`'s tile visibility and last-seen tick buffers without allocating.
+    pub fn sync_belief_fog(&self, player: PlayerId, fog: &mut [FogState], last_seen: &mut [u32]) {
+        self.fog.write_fog_and_seen(
+            player,
+            self.config.reveal_mode == RevealMode::AllVisible,
+            self.tick as u32,
+            fog,
+            last_seen,
+        );
+    }
+
     /// `RGE_Object_List::draw` for another player's object: drawn on a seen tile; on an
     /// explored one by its master's `fog_flag` — 1 always, 2 while not dying (standing
     /// trees), 4 (stumps) always, 0 and 3 never.
     pub fn shown_to(&self, player: PlayerId, idx: usize) -> bool {
         self.entity_shown_to(player, &self.entities[idx])
+    }
+
+    /// Master `fog_flag` for `e` (cached by `Belief` so explored entities need no repeated table lookup).
+    #[inline]
+    pub fn entity_fog_flag(&self, e: &Entity) -> u8 {
+        self.master_flags_of(e).0
     }
 
     /// `shown_to` for an entity reference.

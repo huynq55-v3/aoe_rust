@@ -88,8 +88,8 @@ pub fn walk_mask(w: &World, q: Vec2) -> bool {
 pub fn template(seed: u64, dat: Option<&DatFile>) -> World {
     let size = if seed % 2 == 0 { MapSize::Tiny } else { MapSize::Small };
     let mut cfg = two_side_config(size, 1, 1, seed);
-    // The two maps without water in turn (the bot is not trained for water maps).
-    cfg.map_type = [MapType::HillCountry, MapType::Highland][(seed / 2 % 2) as usize];
+    // Hill Country only (no water).
+    cfg.map_type = MapType::HillCountry;
     for s in &mut cfg.players {
         s.civ = CivChoice::Fixed(CivId::Greek);
     }

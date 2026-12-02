@@ -10,4 +10,4 @@ aoe-env = { path = "../aoe-env" }
 rayon = "1.12"
 glam.workspace = true
 # Pinned: burn's API changes between releases (see docs/RL_DESIGN.md §8).
-burn = { version = "=0.22.1", default-features = false, features = ["std", "optim", "flex", "ndarray", "vulkan"] }
+burn = { version = "=0.22.1", default-features = false, features = ["std", "optim", "flex", "ndarray", "vulkan", "rayon", "simd"] }

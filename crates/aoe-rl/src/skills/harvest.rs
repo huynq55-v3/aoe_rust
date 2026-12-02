@@ -3,23 +3,12 @@
 //! there first (`build`: a Granary for bushes, a Storage Pit for the rest) or carrying to
 //! the nearest one already there.
 //!
-//! * The sources: bushes / mines chained to the first one with gaps of at most 3 tiles;
-//!   trees, the ones nearest the first until they hold `amount`.
-//! * The drop site goes where the walks from the sources to it are shortest in sum (from
-//!   each source to the nearest point of the building), among the spots the engine accepts
-//!   (`check_build_placement`, which needs part of it explored: picked once the villagers
-//!   have seen the place). All the villagers build it, then gather. Until the site can be
-//!   paid for, they gather to the nearest site there is.
-//! * Trees: the ones a villager can walk up to (a walkable tile next to them), nearest the
-//!   first tree, enough for what is still wanted.
-//! * An idle villager carrying something drops it at the nearest site that takes it; an
-//!   idle empty one goes to the source with the fewest gatherers, nearest the drop site.
-//! * Done when `amount` has been delivered, or the sources are empty and nothing is carried.
-//!
-//! Measured by `bin/bench_harvest.rs`.
+//! Reads only [`Belief`], emits commands exclusively via [`Ctx::emit`], and supports
+//! graceful cancellation/release (dropping off cargo before releasing units).
 
-use super::{Cmds, P1, Status};
-use aoe_core::{Command, EntityId, EntityState, UnitKind, World};
+use super::belief::SeenObject;
+use super::{Belief, Ctx, Skill, Status, drain_cargo};
+use aoe_core::{Command, EntityId, EntityState, ResourceType, UnitKind, World};
 use glam::Vec2;
 
 /// The drop site a villager builds for `kind`.
@@ -27,14 +16,19 @@ pub fn site_for(kind: UnitKind) -> UnitKind {
     if kind == UnitKind::BerryBush { UnitKind::Granary } else { UnitKind::StoragePit }
 }
 
-/// Sources chained to `first` with gaps of at most `gap` tiles.
-pub fn cluster(w: &World, first: EntityId, gap: f32) -> Vec<EntityId> {
-    let Some(k) = w.entity(first).map(|e| e.kind) else { return Vec::new() };
-    let all: Vec<(EntityId, Vec2)> = w.entities.iter().filter(|e| e.kind == k && e.resource_left > 0.0).map(|e| (e.id, e.pos)).collect();
+/// Sources known in `belief` chained to `first` with gaps of at most `gap` tiles.
+pub fn cluster(belief: &Belief, first: EntityId, gap: f32) -> Vec<EntityId> {
+    let Some(obj) = belief.object(first) else { return Vec::new() };
+    let k = obj.kind;
+    let all: Vec<(EntityId, Vec2)> = if k == UnitKind::Tree {
+        belief.live_trees().map(|e| (e.id, e.pos)).collect()
+    } else {
+        belief.live_resources(k).map(|e| (e.id, e.pos)).collect()
+    };
     let mut out = vec![first];
     let mut i = 0;
     while i < out.len() {
-        let p = w.entity(out[i]).map_or(Vec2::ZERO, |e| e.pos);
+        let p = belief.object(out[i]).map_or(Vec2::ZERO, |e| e.pos);
         for &(id, q) in &all {
             if !out.contains(&id) && p.distance(q) <= gap {
                 out.push(id);
@@ -45,10 +39,13 @@ pub fn cluster(w: &World, first: EntityId, gap: f32) -> Vec<EntityId> {
     out
 }
 
-/// The trees nearest `first` (it included) until they hold `amount`.
-pub fn trees(w: &World, first: EntityId, amount: f32) -> Vec<EntityId> {
-    let Some(p) = w.entity(first).map(|e| e.pos) else { return Vec::new() };
-    let mut all: Vec<(EntityId, f32, f32)> = w.entities.iter().filter(|e| e.kind == UnitKind::Tree && e.resource_left > 0.0).map(|e| (e.id, e.pos.distance(p), e.resource_left)).collect();
+/// Known trees in `belief` nearest `first` (it included) until they hold `amount`.
+pub fn trees(belief: &Belief, first: EntityId, amount: f32) -> Vec<EntityId> {
+    let Some(p) = belief.tree(first).map(|e| e.pos) else { return Vec::new() };
+    let mut all: Vec<(EntityId, f32, f32)> = belief
+        .live_trees()
+        .map(|e| (e.id, e.pos.distance(p), e.resource_left))
+        .collect();
     all.sort_by(|a, b| a.1.total_cmp(&b.1));
     let mut out = Vec::new();
     let mut sum = 0.0;
@@ -74,8 +71,8 @@ fn fp_reach(site: UnitKind) -> i32 {
     fp.0.max(fp.1) + 1
 }
 
-/// The `site` spot with the shortest walks from `sources`, or None (nothing accepted).
-pub fn site_spot(w: &World, site: UnitKind, sources: &[Vec2]) -> Option<(i32, i32)> {
+/// The `site` spot (explored & valid placement) with the shortest walks from `sources`.
+pub fn site_spot(w: &World, belief: &Belief, site: UnitKind, sources: &[Vec2]) -> Option<(i32, i32)> {
     let fp = site.footprint();
     let c = sources.iter().copied().sum::<Vec2>() / sources.len().max(1) as f32;
     let spread = sources.iter().map(|b| b.distance(c)).fold(0.0f32, f32::max);
@@ -84,7 +81,8 @@ pub fn site_spot(w: &World, site: UnitKind, sources: &[Vec2]) -> Option<(i32, i3
     for dy in -r..=r {
         for dx in -r..=r {
             let tl = (c.x as i32 + dx - fp.0 / 2, c.y as i32 + dy - fp.1 / 2);
-            if w.check_build_placement(P1, site, tl) != 0 {
+            let explored = (0..fp.1).all(|oy| (0..fp.0).all(|ox| belief.is_explored(tl.0 + ox, tl.1 + oy)));
+            if !explored || w.check_build_placement(belief.player, site, tl) != 0 {
                 continue;
             }
             let s: f32 = sources.iter().map(|&b| rect_dist(b, tl, fp)).sum();
@@ -125,18 +123,24 @@ pub struct Harvest {
     /// Sources a villager of the group has stood by (within half its sight).
     visited: Vec<EntityId>,
     /// Where the first source stood (trees are cut from round it; kept, since a tree cut
-    /// down leaves the world: looked up, it fell back to (0, 0), the map's corner).
+    /// down leaves the world).
     anchor: Vec2,
+    /// Villagers being withdrawn gracefully (dropping off cargo before full release).
+    releasing: Vec<(EntityId, u32)>,
+    cancelling: bool,
+    drain_ticks: u32,
 }
 
 impl Harvest {
     /// `first`: a source of the kind to gather. `amount`: needed for trees.
-    pub fn new(w: &World, vils: &[EntityId], first: EntityId, build: bool, amount: Option<f32>) -> Self {
-        let kind = w.entity(first).map_or(UnitKind::BerryBush, |e| e.kind);
+    pub fn new(belief: &Belief, vils: &[EntityId], first: EntityId, build: bool, amount: Option<f32>) -> Self {
+        let obj = belief.object(first);
+        let kind = obj.map_or(UnitKind::BerryBush, |e| e.kind);
+        let anchor = obj.map_or(Vec2::ZERO, |e| e.pos);
         let sources = match (kind, amount) {
-            (UnitKind::Tree, Some(a)) => trees(w, first, a),
+            (UnitKind::Tree, Some(a)) => trees(belief, first, a),
             (UnitKind::Tree, None) => vec![first],
-            _ => cluster(w, first, 3.0),
+            _ => cluster(belief, first, 3.0),
         };
         Self {
             vils: vils.to_vec(),
@@ -153,23 +157,73 @@ impl Harvest {
             carry: vec![0.0; vils.len()],
             since_build: 0,
             visited: Vec::new(),
-            anchor: w.entity(first).map_or(Vec2::ZERO, |e| e.pos),
+            anchor,
+            releasing: Vec::new(),
+            cancelling: false,
+            drain_ticks: 0,
+        }
+    }
+
+    pub fn is_cancelling(&self) -> bool {
+        self.cancelling
+    }
+
+    /// Incorporates any newly discovered sources chained within 3 tiles of this cluster.
+    pub fn expand_cluster(&mut self, belief: &Belief) {
+        if self.kind == UnitKind::Tree {
+            return;
+        }
+        let all: Vec<(EntityId, Vec2)> = belief
+            .live_resources(self.kind)
+            .map(|e| (e.id, e.pos))
+            .collect();
+        let mut added = true;
+        while added {
+            added = false;
+            for &(id, q) in &all {
+                if self.sources.contains(&id) {
+                    continue;
+                }
+                let near = self
+                    .sources
+                    .iter()
+                    .filter_map(|&s| belief.resource(s))
+                    .any(|s| s.pos.distance(q) <= 3.0);
+                if near {
+                    self.sources.push(id);
+                    added = true;
+                }
+            }
         }
     }
 
     /// Another villager joins (it is given a source when idle).
     pub fn add(&mut self, v: EntityId) {
+        self.releasing.retain(|&(u, _)| u != v);
         if !self.vils.contains(&v) {
             self.vils.push(v);
             self.carry.push(0.0);
         }
     }
 
-    /// A villager leaves (the caller gives it its next order).
+    /// Immediately removes a villager from ownership (caller takes over directly).
     pub fn remove(&mut self, v: EntityId) {
         if let Some(i) = self.vils.iter().position(|&u| u == v) {
             self.vils.remove(i);
             self.carry.remove(i);
+        }
+        self.releasing.retain(|&(u, _)| u != v);
+    }
+
+    /// Gracefully withdraws `v` from the group: drops off any carried load before
+    /// stopping and releasing ownership back to the caller.
+    pub fn release(&mut self, v: EntityId) {
+        if let Some(i) = self.vils.iter().position(|&u| u == v) {
+            self.vils.remove(i);
+            self.carry.remove(i);
+            if !self.releasing.iter().any(|&(u, _)| u == v) {
+                self.releasing.push((v, 0));
+            }
         }
     }
 
@@ -190,71 +244,164 @@ impl Harvest {
 
     /// Idle villagers (or ones the engine left gathering nothing) get a source; a loaded
     /// one drops its load first.
-    fn assign(&self, w: &World, vils: &[EntityId], pos: &[Vec2], out: &mut Cmds) {
-        let res = self.kind.resource_yield();
-        let c = pos.iter().copied().sum::<Vec2>() / pos.len().max(1) as f32;
-        let drop = res.and_then(|r| drop_site(w, r, c)).and_then(|d| w.entity(d)).map_or(c, |d| d.pos);
-        // Sources picked this frame count as taken.
-        let mut picked: Vec<EntityId> = Vec::new();
+    fn assign(&self, ctx: &mut Ctx, belief: &Belief, vils: &[EntityId]) {
+        let mut lost_empty = Vec::new();
         for &v in vils {
-            let e = w.entity(v).unwrap();
-            // Idle, or left by the engine gathering nothing (its own search for the
-            // next source found none it could reach: target 0 for good).
+            let Some(e) = belief.own_entity(v) else { continue };
             let lost = match &e.state {
                 EntityState::Idle => true,
-                EntityState::Gather { target, .. } => w.entity(*target).is_none_or(|t| t.resource_left <= 0.0 || t.is_dying()),
+                EntityState::Gather { target, .. } => belief
+                    .object(*target)
+                    .is_none_or(|t| t.resource_left <= 0.0 || t.is_dying),
                 _ => false,
             };
             if !lost {
                 continue;
             }
             if e.carry_amount > 0.0 {
-                if let Some(d) = e.carry_type.and_then(|r| drop_site(w, r, e.pos)) {
-                    out.push((P1, Command::DropOff { units: vec![v], dropoff: d }));
+                if let Some(d) = e
+                    .carry_type
+                    .and_then(|r| belief.own_drop_site(r, e.carry_from_hunt, e.pos))
+                {
+                    ctx.emit(Command::DropOff { units: vec![v], dropoff: d });
                 }
-                continue;
+            } else {
+                lost_empty.push(v);
             }
+        }
+        if lost_empty.is_empty() {
+            return;
+        }
+        let open = self.open_sources(ctx.world, belief, vils.len());
+        if open.is_empty() {
+            return;
+        }
+        let shown_open: Vec<&SeenObject> = open
+            .iter()
+            .copied()
+            .filter(|b| b.shown_now && !b.is_ghost)
+            .collect();
+        if shown_open.is_empty() {
+            // Target known only via unseen memory: walk closer so sight reveals it before Gather.
+            let target = open[0].pos;
+            ctx.emit(Command::Move { units: lost_empty, target });
+            return;
+        }
+        let res = self.kind.resource_yield();
+        let c = shown_open.iter().map(|b| b.pos).sum::<Vec2>() / shown_open.len() as f32;
+        let free_wood = self.kind == UnitKind::Tree && !self.build && self.amount.is_none();
+        let drops: Vec<Vec2> = if free_wood {
+            belief
+                .own_buildings()
+                .filter(|e| e.is_completed && e.kind.accepts_dropoff(ResourceType::Wood, false))
+                .map(|e| e.pos)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let min_drop = |pos: Vec2| -> f32 {
+            if drops.is_empty() {
+                pos.distance(self.anchor)
+            } else {
+                drops.iter().map(|&d| d.distance(pos)).fold(f32::INFINITY, f32::min)
+            }
+        };
+        let drop = res
+            .and_then(|r| belief.own_drop_site(r, false, c))
+            .and_then(|d| belief.own_entity(d))
+            .map_or(c, |d| d.pos);
+        // Sources picked this frame count as taken.
+        let mut picked: Vec<EntityId> = Vec::new();
+        for v in lost_empty {
+            let v_pos = belief.own_entity(v).map_or(self.anchor, |u| u.pos);
             let on = |b: EntityId| {
                 picked.iter().filter(|&&p| p == b).count()
-                    + vils.iter().filter(|&&u| matches!(w.entity(u).map(|u| &u.state), Some(EntityState::Gather { target, .. }) if *target == b)).count()
+                    + vils
+                        .iter()
+                        .filter(|&&u| {
+                            matches!(
+                                belief.own_entity(u).map(|u| &u.state),
+                                Some(EntityState::Gather { target, .. }) if *target == b
+                            )
+                        })
+                        .count()
             };
-            let pick = self.open_sources(w, vils.len()).into_iter().min_by(|a, b| (on(a.id), a.pos.distance(drop)).partial_cmp(&(on(b.id), b.pos.distance(drop))).unwrap());
+            let score = |b: &SeenObject| -> f32 {
+                if free_wood {
+                    min_drop(b.pos) + 0.25 * b.pos.distance(v_pos)
+                } else {
+                    b.pos.distance(drop)
+                }
+            };
+            let pick = shown_open.iter().copied().min_by(|a, b| {
+                on(a.id)
+                    .cmp(&on(b.id))
+                    .then_with(|| score(a).total_cmp(&score(b)))
+            });
             if let Some(b) = pick.map(|b| b.id) {
                 picked.push(b);
-                out.push((P1, Command::Gather { units: vec![v], target: b }));
+                ctx.emit(Command::Gather { units: vec![v], target: b });
             }
         }
     }
 
-    fn live<'a>(&'a self, w: &'a World) -> impl Iterator<Item = &'a aoe_core::Entity> + 'a {
-        self.sources.iter().filter_map(|&b| w.entity(b)).filter(|b| b.resource_left > 0.0 && !b.is_dying())
+    fn live<'a>(&'a self, belief: &'a Belief) -> impl Iterator<Item = &'a SeenObject> + 'a {
+        self.sources
+            .iter()
+            .filter_map(|&b| belief.object(b))
+            .filter(|b| b.is_live_resource())
+    }
+
+    /// Cheap check whether any reachable source remains in `belief`.
+    fn has_open_source(&self, w: &World, belief: &Belief) -> bool {
+        if self.kind != UnitKind::Tree {
+            return self.live(belief).next().is_some();
+        }
+        belief.live_trees().any(|e| {
+            let (x, y) = (e.pos.x.floor() as i32, e.pos.y.floor() as i32);
+            (-1..=1).any(|dy| (-1..=1).any(|dx| (dx, dy) != (0, 0) && w.map.is_walkable(x + dx, y + dy)))
+        })
     }
 
     /// Where a villager can go next: for bushes and mines the live sources; for trees the
-    /// live trees with a walkable tile next to them (a tree inside the forest cannot be
-    /// reached until the ones round it are cut), nearest the first tree first, as many as
-    /// hold what is still wanted (at least one per villager).
-    fn open_sources<'a>(&'a self, w: &'a World, n: usize) -> Vec<&'a aoe_core::Entity> {
+    /// known live trees with a walkable tile next to them, nearest any wood drop site (when
+    /// decoupled from a dedicated site) or the anchor tree.
+    fn open_sources<'a>(&'a self, w: &World, belief: &'a Belief, n: usize) -> Vec<&'a SeenObject> {
         if self.kind != UnitKind::Tree {
-            return self.live(w).collect();
+            return self.live(belief).collect();
         }
         let anchor = self.anchor;
-        let mut all: Vec<&aoe_core::Entity> = w
-            .entities
-            .iter()
-            .filter(|e| e.kind == UnitKind::Tree && e.resource_left > 0.0 && !e.is_dying())
+        let free_wood = !self.build && self.amount.is_none();
+        let drops: Vec<Vec2> = if free_wood {
+            belief
+                .own_buildings()
+                .filter(|e| e.is_completed && e.kind.accepts_dropoff(ResourceType::Wood, false))
+                .map(|e| e.pos)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let tree_dist = |p: Vec2| -> f32 {
+            if !drops.is_empty() {
+                drops.iter().map(|&d| d.distance(p)).fold(f32::INFINITY, f32::min)
+            } else {
+                p.distance(anchor)
+            }
+        };
+        let mut all: Vec<&SeenObject> = belief
+            .live_trees()
             .filter(|e| {
                 let (x, y) = (e.pos.x.floor() as i32, e.pos.y.floor() as i32);
                 (-1..=1).any(|dy| (-1..=1).any(|dx| (dx, dy) != (0, 0) && w.map.is_walkable(x + dx, y + dy)))
             })
             .collect();
-        all.sort_by(|a, b| a.pos.distance(anchor).total_cmp(&b.pos.distance(anchor)));
-        // No amount: one tree per villager at a time.
+        all.sort_by(|a, b| tree_dist(a.pos).total_cmp(&tree_dist(b.pos)));
         let want = self.amount.map_or(0.0, |a| a - self.delivered);
+        let need_n = if free_wood { n.max(8) } else { n };
         let mut sum = 0.0;
         let mut out = Vec::new();
         for e in all {
-            if sum >= want && out.len() >= n {
+            if sum >= want && out.len() >= need_n {
                 break;
             }
             sum += e.resource_left;
@@ -263,99 +410,179 @@ impl Harvest {
         out
     }
 
-    /// Once a frame.
-    pub fn tick(&mut self, w: &World, out: &mut Cmds) -> Status {
+    fn tick_releasing(&mut self, ctx: &mut Ctx, belief: &Belief) {
+        let mut rel = std::mem::take(&mut self.releasing);
+        rel.retain_mut(|(v, ticks)| !drain_cargo(ctx, belief, &[*v], ticks));
+        self.releasing = rel;
+    }
+}
+
+impl Skill for Harvest {
+    fn step(&mut self, ctx: &mut Ctx, belief: &Belief) -> Status {
+        self.expand_cluster(belief);
+
         // Deliveries: a villager's load goes down only when it drops it.
         for (i, &v) in self.vils.iter().enumerate() {
-            let c = w.entity(v).filter(|e| !e.is_dying()).map_or(0.0, |e| e.carry_amount);
-            if c < self.carry[i] && w.entity(v).is_some_and(|e| !e.is_dying()) {
-                self.delivered += self.carry[i] - c;
+            if let Some(e) = belief.own_entity(v).filter(|e| !e.is_dying) {
+                let c = e.carry_amount;
+                if c < self.carry[i] {
+                    self.delivered += self.carry[i] - c;
+                }
+                self.carry[i] = c;
+            } else {
+                self.carry[i] = 0.0;
             }
-            self.carry[i] = c;
         }
-        let vils: Vec<EntityId> = self.vils.iter().copied().filter(|&v| w.entity(v).is_some_and(|e| !e.is_dying() && e.hp > 0.0)).collect();
+
+        self.tick_releasing(ctx, belief);
+
+        if self.cancelling {
+            let mut all = self.vils.clone();
+            all.extend(self.releasing.iter().map(|&(v, _)| v));
+            return if drain_cargo(ctx, belief, &all, &mut self.drain_ticks) {
+                self.vils.clear();
+                self.carry.clear();
+                self.releasing.clear();
+                Status::Cancelled
+            } else {
+                Status::Running
+            };
+        }
+
+        if self.vils.is_empty() {
+            return if self.releasing.is_empty() {
+                Status::Cancelled
+            } else {
+                Status::Running
+            };
+        }
+
+        let vils: Vec<EntityId> = self
+            .vils
+            .iter()
+            .copied()
+            .filter(|&v| belief.own_entity(v).is_some_and(|e| e.is_alive()))
+            .collect();
         if vils.is_empty() {
-            return Status::Failed;
+            return if self.releasing.is_empty() {
+                Status::Failed
+            } else {
+                Status::Running
+            };
         }
-        let pos: Vec<Vec2> = self.open_sources(w, vils.len()).iter().map(|b| b.pos).collect();
-        let carrying = vils.iter().any(|&v| w.entity(v).is_some_and(|e| e.carry_amount > 0.0));
+
+        let carrying = vils
+            .iter()
+            .any(|&v| belief.own_entity(v).is_some_and(|e| e.carry_amount > 0.0));
         let enough = self.amount.is_some_and(|a| self.delivered >= a);
-        if (self.phase == Phase::Gather && enough) || (pos.is_empty() && !carrying && self.phase != Phase::Build) {
-            out.push((P1, Command::Stop { units: vils }));
-            return Status::Done;
+        if self.phase == Phase::Gather && enough {
+            ctx.emit(Command::Stop { units: vils });
+            return if self.releasing.is_empty() {
+                Status::Done
+            } else {
+                Status::Running
+            };
         }
+
         let site = site_for(self.kind);
         match self.phase {
             Phase::Go => {
-                // No wood for the site yet: gather to the nearest site there is meanwhile.
-                if !w.player(P1).resources.can_afford(w.unit_cost(P1, site)) {
-                    self.assign(w, &vils, &pos, out);
+                if !carrying && !self.has_open_source(ctx.world, belief) {
+                    ctx.emit(Command::Stop { units: vils });
+                    return if self.releasing.is_empty() {
+                        Status::Done
+                    } else {
+                        Status::Running
+                    };
+                }
+                if !belief.resources_stock.can_afford(ctx.world.unit_cost(belief.player, site)) {
+                    self.assign(ctx, belief, &vils);
                     return Status::Running;
                 }
-                // Placed once the ground round every source (as far as a site next to it
-                // could reach) is explored, so the spot can be next to them (map 8: bushes
-                // on a slope, the only flat ground on their far side).
-                // Or once every source has had a villager by it (ground behind obstacles
-                // or at the map's edge may never be seen).
-                let sight = w.stats_for(P1).get(UnitKind::Villager).los;
-                let srcs: Vec<(EntityId, Vec2)> = self.open_sources(w, vils.len()).iter().map(|b| (b.id, b.pos)).collect();
-                for (id, p) in srcs {
-                    if !self.visited.contains(&id) && vils.iter().filter_map(|&v| w.entity(v)).any(|v| v.pos.distance(p) <= sight * 0.5) {
+                let sight = ctx.world.stats_for(belief.player).get(UnitKind::Villager).los;
+                let (pos, srcs): (Vec<Vec2>, Vec<(EntityId, Vec2)>) = {
+                    let open = self.open_sources(ctx.world, belief, vils.len());
+                    (
+                        open.iter().map(|b| b.pos).collect(),
+                        open.iter().map(|b| (b.id, b.pos)).collect(),
+                    )
+                };
+                for &(id, p) in &srcs {
+                    if !self.visited.contains(&id)
+                        && vils
+                            .iter()
+                            .filter_map(|&v| belief.own_entity(v))
+                            .any(|v| v.pos.distance(p) <= sight * 0.5)
+                    {
                         self.visited.push(id);
                     }
                 }
-                let all_visited = self.open_sources(w, vils.len()).iter().all(|b| self.visited.contains(&b.id));
+                let all_visited = srcs.iter().all(|(id, _)| self.visited.contains(id));
                 let reach = fp_reach(site);
-                let there = all_visited || pos.iter().all(|b| {
-                    let (bx, by) = (b.x.floor() as i32, b.y.floor() as i32);
-                    (-reach..=reach).all(|dy| (-reach..=reach).all(|dx| !w.map.is_in_bounds(bx + dx, by + dy) || w.view_state(P1, bx + dx, by + dy) != aoe_core::FogState::Unexplored))
-                });
-                // Or a spot already seen right by a source (a tile from it).
-                let spot = site_spot(w, site, &pos);
+                let there = all_visited
+                    || pos.iter().all(|b| {
+                        let (bx, by) = (b.x.floor() as i32, b.y.floor() as i32);
+                        (-reach..=reach).all(|dy| {
+                            (-reach..=reach).all(|dx| {
+                                !belief.in_bounds(bx + dx, by + dy) || belief.is_explored(bx + dx, by + dy)
+                            })
+                        })
+                    });
+                let spot = site_spot(ctx.world, belief, site, &pos);
                 let by = spot.is_some_and(|tl| pos.iter().any(|&b| rect_dist(b, tl, site.footprint()) <= 1.0));
-                // (Bushes only: by trees the spot is placed at once, as before; the trees
-                // cut change all the time, so "all visited" never holds there.)
                 if self.kind == UnitKind::BerryBush && !there && !by {
-                    // Meanwhile they gather (so they walk to the sources).
-                    self.assign(w, &vils, &pos, out);
+                    self.assign(ctx, belief, &vils);
                     return Status::Running;
                 }
                 if let Some(tl) = spot {
-                    self.tile = Some(tl);
-                    self.phase = Phase::Build;
-                    self.since_build = 0;
-                    out.push((P1, Command::Build { builders: vils, kind: site, tile: tl }));
-                    return Status::Running;
+                    if ctx.emit(Command::Build {
+                        builders: vils.clone(),
+                        kind: site,
+                        tile: tl,
+                    }) {
+                        self.tile = Some(tl);
+                        self.phase = Phase::Build;
+                        self.since_build = 0;
+                        return Status::Running;
+                    }
                 }
                 let c = pos.iter().copied().sum::<Vec2>() / pos.len().max(1) as f32;
                 if !self.sent {
                     self.sent = true;
-                    out.push((P1, Command::Move { units: vils.clone(), target: c }));
+                    ctx.emit(Command::Move { units: vils.clone(), target: c });
                 }
-                // There and still no spot: carry to the nearest site there is.
-                if vils.iter().filter_map(|&v| w.entity(v)).any(|v| v.pos.distance(c) < 4.0) {
+                if vils
+                    .iter()
+                    .filter_map(|&v| belief.own_entity(v))
+                    .any(|v| v.pos.distance(c) < 4.0)
+                {
                     self.no_spot = true;
                     self.phase = Phase::Gather;
                 }
             }
             Phase::Build => {
                 let tl = self.tile.unwrap();
-                let b = w.entities.iter().find(|e| e.owner == P1 && e.kind == site && e.building_tile == tl && !e.is_dying());
+                let b = belief
+                    .own_buildings()
+                    .find(|e| e.kind == site && e.building_tile == tl);
                 match b {
-                    Some(b) if b.is_completed() => {
+                    Some(b) if b.is_completed => {
                         self.site = Some(b.id);
                         self.phase = Phase::Gather;
                     }
                     Some(b) => {
-                        // Villagers that joined meanwhile help build.
-                        let idle: Vec<EntityId> = vils.iter().copied().filter(|&v| w.entity(v).is_some_and(|e| matches!(e.state, EntityState::Idle))).collect();
+                        let idle: Vec<EntityId> = vils
+                            .iter()
+                            .copied()
+                            .filter(|&v| {
+                                belief.own_entity(v).is_some_and(|e| matches!(e.state, EntityState::Idle))
+                            })
+                            .collect();
                         if !idle.is_empty() && idle.len() < vils.len() {
-                            out.push((P1, Command::RepairOrBuild { builders: idle, target: b.id }));
+                            ctx.emit(Command::RepairOrBuild { builders: idle, target: b.id });
                         }
                     }
                     None => {
-                        // The engine did not take it (no wood, or the spot was taken): a
-                        // second without a foundation, place again.
                         self.since_build += 1;
                         if self.since_build > aoe_core::types::TICK_RATE as u32 {
                             self.phase = Phase::Go;
@@ -364,17 +591,49 @@ impl Harvest {
                     }
                 }
             }
-            Phase::Gather => self.assign(w, &vils, &pos, out),
+            Phase::Gather => {
+                if !carrying && !self.has_open_source(ctx.world, belief) {
+                    ctx.emit(Command::Stop { units: vils });
+                    return if self.releasing.is_empty() {
+                        Status::Done
+                    } else {
+                        Status::Running
+                    };
+                }
+                self.assign(ctx, belief, &vils);
+            }
         }
         Status::Running
     }
+
+    fn cancel(&mut self, ctx: &mut Ctx, belief: &Belief) -> Status {
+        self.cancelling = true;
+        self.step(ctx, belief)
+    }
+
+    fn value(&self, belief: &Belief) -> f32 {
+        if self.cancelling {
+            return 0.0;
+        }
+        if let Some(a) = self.amount {
+            (a - self.delivered).max(0.0)
+        } else {
+            self.live(belief).map(|o| o.resource_left).sum()
+        }
+    }
+
+    fn units(&self) -> Vec<EntityId> {
+        let mut out = self.vils.clone();
+        for &(v, _) in &self.releasing {
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+        out
+    }
 }
 
-/// The nearest completed P1 building that takes `res` (not hunted meat).
-pub fn drop_site(w: &World, res: aoe_core::ResourceType, p: Vec2) -> Option<EntityId> {
-    w.entities
-        .iter()
-        .filter(|e| e.owner == P1 && e.kind.accepts_dropoff(res, false) && e.is_completed() && !e.is_dying())
-        .min_by(|a, b| a.pos.distance(p).total_cmp(&b.pos.distance(p)))
-        .map(|e| e.id)
+/// The nearest completed own building in `belief` that takes `res` (not hunted meat).
+pub fn drop_site(belief: &Belief, res: ResourceType, p: Vec2) -> Option<EntityId> {
+    belief.own_drop_site(res, false, p)
 }

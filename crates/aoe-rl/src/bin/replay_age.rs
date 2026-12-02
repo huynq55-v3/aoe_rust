@@ -8,13 +8,13 @@
 use aoe_core::{Age, CivChoice, CivId, FogState, MapSize, MapType, UnitKind, World};
 use aoe_env::scenario::two_side_config;
 use aoe_rl::skills::age::AgeUp;
-use aoe_rl::skills::{P1, Status};
+use aoe_rl::skills::{Belief, Ctx, EmitStats, P1, Skill, Status};
 use std::fmt::Write;
 
 fn start(seed: u64, dat: Option<&aoe_assets::DatFile>) -> World {
     let size = if seed % 2 == 0 { MapSize::Tiny } else { MapSize::Small };
     let mut cfg = two_side_config(size, 1, 1, seed);
-    cfg.map_type = [MapType::HillCountry, MapType::Highland][(seed / 2 % 2) as usize];
+    cfg.map_type = MapType::HillCountry;
     for s in &mut cfg.players {
         s.civ = CivChoice::Fixed(CivId::Greek);
     }
@@ -50,7 +50,9 @@ fn kind(k: UnitKind) -> Option<&'static str> {
 
 fn record(seed: u64, vils: usize, dat: Option<&aoe_assets::DatFile>) -> String {
     let mut w = start(seed, dat);
-    let mut sk = AgeUp::new(&w, vils);
+    let mut belief = Belief::new(&w, P1);
+    let mut stats = EmitStats::default();
+    let mut sk = AgeUp::new(&belief, vils);
     let (mw, mh) = (w.map.width, w.map.height);
     let mut grid = String::new();
     for y in 0..mh as i32 {
@@ -70,7 +72,9 @@ fn record(seed: u64, vils: usize, dat: Option<&aoe_assets::DatFile>) -> String {
     for f in 0..30 * 30 * 60u32 {
         let now = std::mem::take(&mut cmds);
         w.step(&now);
-        let st = sk.tick(&mut w, &mut cmds);
+        belief.update(&w);
+        let mut ctx = Ctx::new(&mut w, P1, &mut cmds, &mut stats);
+        let st = sk.step(&mut ctx, &belief);
         if f % 30 == 0 || st != Status::Running {
             let now = fog(&w);
             let diff: Vec<String> = last.iter().zip(&now).enumerate().filter(|(_, (a, b))| a != b).map(|(i, (_, b))| format!("{i},{b}")).collect();

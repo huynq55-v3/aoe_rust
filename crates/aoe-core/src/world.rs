@@ -3096,7 +3096,6 @@ impl World {
 
     /// Wildlife unit AI (`TribeHuntedAnimal/Elephant/LionUnitAIModule`), idle part.
     fn ai_wildlife(&mut self, idx: usize, ut_ms: u32, nearby_buf: &mut Vec<usize>) {
-        let ut_sec = ut_ms as f32 * 0.001;
         let kind = self.entities[idx].kind;
         let pos = self.entities[idx].pos;
         let home = self.entities[idx].home_pos;
@@ -3143,34 +3142,17 @@ impl World {
                 }
             }
             UnitKind::Elephant => {
-                // Authentic TribeElephantUnitAIModule: passive (no random wandering);
-                // attacks only when attacked and returns home if target dies or escapes leash.
+                // `TribeElephantUnitAIModule`: passive (`processIdle` returns 5, no wandering);
+                // attacks the closest attacker when attacked. `UnitAIModule` has no leash, no
+                // chase timer and no walk home: the elephant chases until its target is gone,
+                // then stands where it is.
                 if let Some(tid) = self.entities[idx].wildlife_aggro {
-                    let valid_target = self.entity_index(tid).and_then(|ti| {
-                        let t = &self.entities[ti];
-                        if t.is_alive_combat_target() {
-                            Some(t.pos)
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(tpos) = valid_target {
-                        if pos.distance(tpos) <= 9.0 {
-                            self.entities[idx].aggro_timer = 8.0;
-                        } else {
-                            self.entities[idx].aggro_timer -= ut_sec;
-                        }
-                        if self.entities[idx].aggro_timer <= 0.0 || pos.distance(home) > 28.0 {
-                            self.entities[idx].wildlife_aggro = None;
-                            self.entities[idx].attack_engaged = false;
-                            self.entities[idx].state = EntityState::Move(home);
-                            self.start_move_to(idx, home, None, 0.4);
-                        }
-                    } else {
+                    let valid = self.entity_index(tid).is_some_and(|ti| self.entities[ti].is_alive_combat_target());
+                    if !valid {
                         self.entities[idx].wildlife_aggro = None;
                         self.entities[idx].attack_engaged = false;
-                        self.entities[idx].state = EntityState::Move(home);
-                        self.start_move_to(idx, home, None, 0.4);
+                        self.entities[idx].state = EntityState::Idle;
+                        self.stop_moving(idx);
                     }
                 }
             }

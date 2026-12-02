@@ -113,6 +113,10 @@ pub fn free_spot(w: &World, kind: UnitKind, c: Vec2, r: i32) -> Option<(i32, i32
 pub(crate) const PUSH_STALL: u32 = 15;
 pub(crate) const PUSH_MAX: u32 = 45;
 
+/// Diagnostic: pushes given up [stalled, too long], and (walk home at start, at give-up).
+pub static GIVE_UPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub static GIVE_UP_DIST: std::sync::Mutex<Vec<(f32, f32)>> = std::sync::Mutex::new(Vec::new());
+
 pub(crate) fn angle_to(from: Vec2, to: Vec2) -> f32 {
     let mut d = to.y.atan2(to.x) - from.y.atan2(from.x);
     while d > std::f32::consts::PI {
@@ -195,6 +199,8 @@ pub(crate) struct Push {
     secs: u32,
     /// Stalled once on this target: no more pushing it.
     pub gave_up: bool,
+    /// Walk home when the push started (diagnostic).
+    pub start: Option<f32>,
 }
 
 impl Push {
@@ -208,9 +214,10 @@ impl Push {
 
     /// As `step`, giving up after `stall_limit` seconds behind it, within `close` tiles,
     /// without progress, or after `max_secs` within 5 tiles of it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn step_with(&mut self, a: usize, geo: Option<(Vec2, Vec2, Vec2, f32)>, stall_limit: u32, close: f32, max_secs: u32) -> bool {
         if a == 12 && !self.on {
-            *self = Push { on: true, side: 0.0, best: f32::MAX, stall: 0, secs: 0, gave_up: self.gave_up };
+            *self = Push { on: true, side: 0.0, best: f32::MAX, stall: 0, secs: 0, gave_up: self.gave_up, start: None };
         } else if a != 0 && a != 12 {
             self.on = false;
         }
@@ -224,6 +231,9 @@ impl Push {
         if self.side == 0.0 {
             self.side = push_side(v, t, d);
         }
+        if self.start.is_none() {
+            self.start = Some(dist);
+        }
         let behind = angle_to((v - t).normalize_or_zero(), (t - d).normalize_or_zero()).abs() < 1.0;
         // The time limit counts from when it is close, not the walk there.
         if v.distance(t) < 5.0 {
@@ -236,6 +246,8 @@ impl Push {
             self.stall += 1;
         }
         if self.stall >= stall_limit || self.secs >= max_secs {
+            GIVE_UPS[(self.stall < stall_limit) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            GIVE_UP_DIST.lock().unwrap().push((self.start.unwrap_or(dist), dist));
             self.on = false;
             self.gave_up = true;
             return false;
@@ -260,9 +272,19 @@ pub(crate) fn busy_with(state: &EntityState, target: Option<EntityId>) -> bool {
 /// up on a walk round a lake): its id, the path and the path's length. None when none can
 /// be walked to.
 pub(crate) fn drop_route(w: &World, p: Vec2) -> Option<(EntityId, Vec<Vec2>, f32)> {
+    drop_route_opt(w, p, false)
+}
+
+/// `drop_route`, also over Storage Pits still being built when `foundations`.
+pub(crate) fn drop_route_opt(w: &World, p: Vec2, foundations: bool) -> Option<(EntityId, Vec<Vec2>, f32)> {
     w.entities
         .iter()
-        .filter(|e| e.owner == P1 && matches!(e.kind, UnitKind::TownCenter | UnitKind::StoragePit) && e.is_completed() && !e.is_dying())
+        .filter(|e| {
+            e.owner == P1
+                && !e.is_dying()
+                && (matches!(e.kind, UnitKind::TownCenter | UnitKind::StoragePit) && e.is_completed()
+                    || foundations && e.kind == UnitKind::StoragePit)
+        })
         .filter_map(|d| {
             let path = aoe_core::find_path(&w.map, p, d.pos, 20_000);
             // The path ends next to the building (its tiles are blocked).

@@ -176,6 +176,30 @@ impl FogOfWar {
             .collect()
     }
 
+    /// Writes `player`'s current fog state into `fog` and stamps `tick` into `last_seen`
+    /// for every currently visible tile (zero-allocation steady state for `Belief`).
+    pub fn write_fog_and_seen(&self, player: PlayerId, all_visible: bool, tick: u32, fog: &mut [FogState], last_seen: &mut [u32]) {
+        debug_assert_eq!(fog.len(), self.unified.len());
+        debug_assert_eq!(last_seen.len(), self.unified.len());
+        if all_visible {
+            fog.fill(FogState::Visible);
+            last_seen.fill(tick);
+            return;
+        }
+        let p = (player.0 as usize).min(self.players() - 1);
+        let (vis, exp) = (self.vis_mask[p], self.exp_mask[p]);
+        for ((&u, f), ls) in self.unified.iter().zip(fog.iter_mut()).zip(last_seen.iter_mut()) {
+            if u & vis != 0 {
+                *f = FogState::Visible;
+                *ls = tick;
+            } else if u & exp != 0 {
+                *f = FogState::Explored;
+            } else {
+                *f = FogState::Unexplored;
+            }
+        }
+    }
+
     fn explore_cell(&mut self, p: usize, i: usize) {
         let mut v = self.counts[p][i].wrapping_add(1);
         if v == 0 {

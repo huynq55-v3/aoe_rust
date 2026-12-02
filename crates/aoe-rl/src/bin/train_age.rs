@@ -1,19 +1,23 @@
-//! RL `LênĐời2` v1 (envs/age_up.rs): the policy gives each free villager its job.
+//! RL `LênĐời2` v2 (spatial CNN + factored verb/cell actions, Hill Country):
 //!
-//!   PLAN_NET=target/plan_net.bpk PLAN_TOPK=5 cargo run --release -p aoe-rl --bin train_age -- \
-//!       [--minutes 120] [--train-maps 96] [--ns 20,24,28] [--envs 16] [--bc-epochs 3]
+//!   PLAN_FAST=spot cargo run --release -p aoe-rl --bin train_age -- \
+//!       [--minutes 120] [--train-maps 96] [--ns 20,24,28] [--envs 16] [--bc-epochs 20] [--stream [8765]]
 //!
-//! 1. The script's time on every training map (seeds 1001..) and n, and on the eval maps
-//!    (seeds 1..32, n = 24), cached in target/age_base.csv; the training runs' samples are
-//!    used for behaviour cloning (the script's picks).
-//! 2. PPO for the wall-clock budget; reward (script − own time) / 60 at the end.
-//! 3. Eval on maps 1..32 (n = 24), greedy: own time vs the script per map.
-//!
-//! CSV per update: target/train_age.csv; model: target/age_model.
+//! 1. Script times on training maps (seeds 1001..) and eval maps (1..32), plus BC samples
+//!    cached in `target/age_base_<tag>.csv` and `target/age_bc_<tag>.bin`.
+//! 2. Spatial PPO (`SpatialPpo`, `10×16×16` grid + scalars), learning job assignment plus
+//!    where/when to build Storage Pits (`build_bs`) and Granaries (`build_bg`).
+//! 3. Eval on maps 1..32 (n = 24), greedy and sampled: time vs script, food >= 500, BS/BG
+//!    built, idle time, and verb mix.
 
-use aoe_rl::envs::age_up::{ACT, AgeEnv, Base, Game, OBS};
-use aoe_rl::ppo::{Ppo, PpoConfig, collect};
-use aoe_rl::vecenv::{Episode, VecEnv};
+use aoe_core::UnitKind;
+use aoe_rl::envs::age_up::{
+    AgeEnv, Base, GRID, GRID_C, Game, MASK_LEN, N_VERBS, OBS, SCALAR_OBS, SpatialAction, Verb,
+};
+use aoe_rl::ppo::PpoConfig;
+use aoe_rl::spatial_ppo::{SpatialPpo, SpatialRollout};
+use aoe_rl::vecenv::Episode;
+use burn::module::Module;
 use burn::tensor::Device;
 use rayon::prelude::*;
 use std::io::Write;
@@ -23,30 +27,80 @@ fn arg<T: std::str::FromStr>(args: &[String], name: &str, def: T) -> T {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)?.parse().ok()).unwrap_or(def)
 }
 
-const BASE: &str = "target/age_base.csv";
+fn stream_port(args: &[String]) -> Option<u16> {
+    let i = args.iter().position(|a| a == "--stream")?;
+    Some(args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(8765))
+}
+
+fn collect_age(
+    ppo: &mut SpatialPpo,
+    env: &mut AgeEnv,
+    obs: &mut Vec<f32>,
+    mask: &mut Vec<bool>,
+    episodes: &mut Vec<Episode>,
+) -> SpatialRollout {
+    let n = env.n_envs();
+    let mut r = SpatialRollout { n_envs: n, ..Default::default() };
+    let mut rew = vec![0.0; n];
+    let mut done = vec![false; n];
+    for _ in 0..ppo.cfg.n_steps {
+        let (a, lp, v, probs) = ppo.act_probs(obs, mask, false);
+        env.record_env0_decision(a[0], v[0], &probs[..N_VERBS], &mask[..MASK_LEN]);
+        r.obs.extend_from_slice(obs);
+        r.mask.extend_from_slice(mask);
+        episodes.extend(env.step_spatial(&a, obs, mask, &mut rew, &mut done));
+        for act in a {
+            r.verb.push(act.verb);
+            r.cell.push(act.cell);
+        }
+        r.logp.extend(lp);
+        r.val.extend(v);
+        r.rew.extend_from_slice(&rew);
+        r.done.extend_from_slice(&done);
+    }
+    r.last_val = ppo.act(obs, mask, true).2;
+    r
+}
+
 const EVAL_N: usize = 24;
 
-/// Greedy (or sampled) games on `seeds` with `n`: (seed, seconds to Tool Age or None).
-fn eval(ppo: &mut Ppo, seeds: &[u64], n: usize, greedy: bool, dat: Option<&aoe_assets::DatFile>) -> (Vec<(u64, Option<f32>)>, [usize; ACT]) {
+/// One eval game: seed, seconds to Tool Age, food then, idle villager-s, choices, BS count, BG count.
+type Res = (u64, Option<f32>, f32, f32, u32, usize, usize);
+
+fn eval(
+    ppo: &mut SpatialPpo,
+    seeds: &[u64],
+    n: usize,
+    greedy: bool,
+    dat: Option<&aoe_assets::DatFile>,
+) -> (Vec<Res>, [usize; N_VERBS]) {
     let mut games: Vec<Game> = seeds.par_iter().map(|&s| Game::new(s, n, None, dat)).collect();
-    let mut hist = [0usize; ACT];
+    let mut hist = [0usize; N_VERBS];
     loop {
         let live: Vec<usize> = (0..games.len()).filter(|&i| !games[i].done).collect();
         if live.is_empty() {
             break;
         }
-        let (mut o, mut m) = (vec![0.0; live.len() * OBS], vec![false; live.len() * ACT]);
+        let (mut o, mut m) = (vec![0.0; live.len() * OBS], vec![false; live.len() * MASK_LEN]);
         for (k, &i) in live.iter().enumerate() {
-            games[i].obs(&mut o[k * OBS..(k + 1) * OBS], &mut m[k * ACT..(k + 1) * ACT]);
+            games[i].obs(&mut o[k * OBS..(k + 1) * OBS], &mut m[k * MASK_LEN..(k + 1) * MASK_LEN]);
         }
-        let a = ppo.act(&o, &m, greedy).0;
+        let a: Vec<SpatialAction> = ppo.act(&o, &m, greedy).0;
         for &x in &a {
-            hist[x] += 1;
+            hist[x.verb] += 1;
         }
         let mut refs: Vec<&mut Game> = games.iter_mut().filter(|g| !g.done).collect();
         refs.par_iter_mut().zip(a.par_iter()).for_each(|(g, &x)| g.act(x));
     }
-    (games.iter().map(|g| (g.seed, g.tool)).collect(), hist)
+    let out = games
+        .iter()
+        .map(|g| {
+            let bs = g.belief.own_buildings().filter(|e| e.kind == UnitKind::StoragePit).count();
+            let bg = g.belief.own_buildings().filter(|e| e.kind == UnitKind::Granary).count();
+            (g.seed, g.tool, g.food, g.idle as f32 / 30.0, g.steps, bs, bg)
+        })
+        .collect();
+    (out, hist)
 }
 
 fn main() {
@@ -55,75 +109,171 @@ fn main() {
     let train_maps: u64 = arg(&args, "--train-maps", 96);
     let n_envs: usize = arg(&args, "--envs", 16);
     let seed: u64 = arg(&args, "--seed", 1);
-    let bc_epochs: usize = arg(&args, "--bc-epochs", 3);
+    let bc_epochs: usize = arg(&args, "--bc-epochs", 20);
     let ns: Vec<usize> = arg(&args, "--ns", "20,24,28".to_string()).split(',').filter_map(|x| x.parse().ok()).collect();
     let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("AOE1/data2/empires.dat");
     let dat = path.exists().then(|| aoe_assets::DatFile::load_file(&path).unwrap());
+    let tag = aoe_rl::envs::hunt_group::planner_tag();
+    println!("dat: {} ({}), planner: {tag}, obs: {OBS} ({SCALAR_OBS} + {GRID_C}x{GRID}x{GRID}), mask: {MASK_LEN}", dat.is_some(), path.display());
+    let stream = stream_port(&args).map(|port| {
+        let hub = aoe_rl::stream::StreamHub::start(port).expect("failed to bind stream port");
+        println!("stream: http://127.0.0.1:{} (open in browser to watch training live)", hub.port());
+        hub.push_status("Starting", 0.0, &format!("planner={tag}, train_maps={train_maps}, envs={n_envs}"));
+        hub
+    });
+    let map_tag = std::env::var("AGE_MAP").map(|m| format!("_{m}")).unwrap_or_else(|_| "_hill".into());
+    let base_path = format!("target/age_base_{tag}{map_tag}.csv");
+    let bc_path = format!("target/age_bc_{tag}{map_tag}.bin");
     let t_all = Instant::now();
 
-    // 1. The script's times (and its samples, for the pairs not cached yet).
+    // 1. Script baselines and BC samples.
     let train_seeds: Vec<u64> = (1001..1001 + train_maps).collect();
     let eval_seeds: Vec<u64> = (1..=32).collect();
-    let mut base = Base::load(BASE);
-    let mut pairs: Vec<(u64, usize)> = train_seeds.iter().flat_map(|&s| ns.iter().map(move |&n| (s, n))).collect();
-    pairs.extend(eval_seeds.iter().map(|&s| (s, EVAL_N)));
-    let todo = pairs.iter().filter(|p| !base.times.contains_key(p)).count();
-    println!("script times: {} cached, {todo} to run", pairs.len() - todo);
-    let (bo, bm, ba) = base.fill(BASE, &pairs, dat.as_ref());
+    let mut base = Base::load(&base_path);
+    let train_pairs: Vec<(u64, usize)> = train_seeds.iter().flat_map(|&s| ns.iter().map(move |&n| (s, n))).collect();
+    let eval_pairs: Vec<(u64, usize)> = eval_seeds.iter().map(|&s| (s, EVAL_N)).collect();
+    let train_todo = train_pairs.iter().filter(|p| !base.times.contains_key(p)).count();
+    let eval_todo = eval_pairs.iter().filter(|p| !base.times.contains_key(p)).count();
+    println!("script times ({base_path}): train {} cached/{train_todo} to run, eval {} cached/{eval_todo} to run", train_pairs.len() - train_todo, eval_pairs.len() - eval_todo);
+    if let Some(hub) = &stream {
+        hub.push_status("Baselines", t_all.elapsed().as_secs_f64(), &format!("collecting {train_todo} train + {eval_todo} eval runs"));
+    }
+    let bc = if bc_epochs > 0 {
+        let (s, cached) = base.load_or_collect_bc(&base_path, &bc_path, &train_pairs, &tag, dat.as_ref());
+        println!("BC samples ({bc_path}): {} choices ({})", s.verb.len(), if cached { "from cache" } else { "collected" });
+        s
+    } else {
+        base.fill(&base_path, &train_pairs, dat.as_ref());
+        aoe_rl::envs::age_up::Samples::default()
+    };
+    base.fill(&base_path, &eval_pairs, dat.as_ref());
     let ev_base: Vec<f32> = eval_seeds.iter().map(|&s| base.times[&(s, EVAL_N)]).collect();
     println!(
-        "script: eval maps mean {:.0} s; {} samples for behaviour cloning ({:.1} min)",
+        "script: eval maps mean {:.0} s; {} BC samples ({:.1} min)",
         ev_base.iter().sum::<f32>() / ev_base.len() as f32,
-        ba.len(),
+        bc.verb.len(),
         t_all.elapsed().as_secs_f64() / 60.0
     );
+
+    let ev_food: Vec<f32> = eval_seeds.iter().map(|&s| base.food[&(s, EVAL_N)]).collect();
+    println!(
+        "script on the eval maps: food >= 500 at Tool Age on {}/32, food mean {:.0}, idle {:.0} villager-s per game",
+        ev_food.iter().filter(|&&f| f >= aoe_rl::envs::age_up::FOOD_GOAL).count(),
+        ev_food.iter().sum::<f32>() / 32.0,
+        eval_seeds.iter().map(|&s| base.idle[&(s, EVAL_N)]).sum::<f32>() / 32.0
+    );
+    if args.iter().any(|a| a == "--script-only") {
+        return;
+    }
 
     let cfg = PpoConfig {
         seed,
         n_steps: arg(&args, "--steps", 64),
         epochs: 4,
-        minibatch: 256,
+        minibatch: 128,
         lr: arg(&args, "--lr", 3e-4),
         gamma: 1.0,
-        lam: arg(&args, "--lam", 0.95f32),
-        ent_coef: arg(&args, "--ent", 0.01f32),
+        lam: arg(&args, "--lam", 0.99f32),
+        ent_coef: arg(&args, "--ent", 0.005f32),
         hidden: 128,
         ..Default::default()
     };
-    let mut ppo = Ppo::new(cfg, OBS, ACT, Device::flex());
-    if bc_epochs > 0 && !ba.is_empty() {
-        let ret = vec![0.0; ba.len()];
-        let acc = ppo.bc_update(&bo, &bm, &ba, &ret, bc_epochs, 1.0);
-        println!("behaviour cloning: {bc_epochs} epochs, accuracy (not Wait) {:.1}%", acc * 100.0);
+    let mut ppo = SpatialPpo::new(
+        cfg,
+        SCALAR_OBS,
+        GRID_C,
+        GRID,
+        N_VERBS,
+        Verb::BuildBS as usize,
+        Verb::BuildBG as usize,
+        Device::flex(),
+    );
+    if bc_epochs > 0 {
+        assert!(!bc.verb.is_empty(), "BC requested (--bc-epochs {bc_epochs}) but no samples were collected");
+        if let Some(hub) = &stream {
+            hub.push_status("Behaviour cloning", t_all.elapsed().as_secs_f64(), &format!("{bc_epochs} epochs on {} choices", bc.verb.len()));
+        }
+        let acc = ppo.bc_update(&bc.obs, &bc.mask, &bc.verb, &bc.cell, &bc.ret, bc_epochs, 1.0);
+        println!("behaviour cloning: {bc_epochs} epochs on {} choices, accuracy (not Wait) {:.1}%", bc.verb.len(), acc * 100.0);
+        ppo.reference = Some(ppo.model().valid());
+        ppo.kl_coef = arg(&args, "--kl", 0.01f32);
+    } else {
+        println!("behaviour cloning disabled (--bc-epochs 0); reference policy and KL term disabled (kl_coef = 0)");
     }
-    let train_base: std::collections::HashMap<(u64, usize), f32> = base.times.iter().filter(|(k, _)| train_seeds.contains(&k.0)).map(|(k, v)| (*k, *v)).collect();
+    let vf_warm: usize = arg(&args, "--vf-warm", 10);
+
+    let train_base: std::collections::HashMap<(u64, usize), f32> =
+        base.times.iter().filter(|(k, _)| train_seeds.contains(&k.0)).map(|(k, v)| (*k, *v)).collect();
+    if let Some(hub) = &stream {
+        hub.push_status("Pre-PPO eval", t_all.elapsed().as_secs_f64(), "evaluating 32 maps before PPO");
+    }
     let (before, _) = eval(&mut ppo, &eval_seeds, EVAL_N, true, dat.as_ref());
-    let d0: Vec<f32> = before.iter().zip(&ev_base).map(|((_, t), b)| t.unwrap_or(1800.0) - b).collect();
-    println!("before PPO (greedy): {:+.1} s vs the script on average ({} of 32 slower)", d0.iter().sum::<f32>() / 32.0, d0.iter().filter(|&&d| d > 0.5).count());
+    let d0: Vec<f32> = before.iter().zip(&ev_base).map(|(r, b)| r.1.unwrap_or(1800.0) - b).collect();
+    println!(
+        "before PPO (greedy): {:+.1} s vs script ({} of 32 slower); food >= 500 on {}/32; BS {:.2} BG {:.2}; {:.0} choices",
+        d0.iter().sum::<f32>() / 32.0,
+        d0.iter().filter(|&&d| d > 0.5).count(),
+        before.iter().filter(|r| r.1.is_some() && r.2 >= aoe_rl::envs::age_up::FOOD_GOAL).count(),
+        before.iter().map(|r| r.5 as f32).sum::<f32>() / 32.0,
+        before.iter().map(|r| r.6 as f32).sum::<f32>() / 32.0,
+        before.iter().map(|r| r.4 as f32).sum::<f32>() / 32.0
+    );
 
     // 2. PPO.
     let mut env = AgeEnv::new(n_envs, train_seeds.clone(), ns.clone(), train_base, seed, dat.clone());
+    if let Some(hub) = &stream {
+        env.set_stream(hub.clone());
+        hub.push_status("PPO (VF warm-up)", t_all.elapsed().as_secs_f64(), "starting rollout collection");
+    }
     let n = env.n_envs();
-    let (mut obs, mut mask) = (vec![0.0; n * OBS], vec![false; n * ACT]);
-    env.reset(&mut obs, &mut mask);
+    let (mut obs, mut mask) = (vec![0.0; n * OBS], vec![false; n * MASK_LEN]);
+    env.reset_spatial(&mut obs, &mut mask);
     let mut eps: Vec<Episode> = Vec::new();
     let mut csv = std::fs::File::create("target/train_age.csv").unwrap();
     writeln!(csv, "samples,secs,episodes,mean_ret_50,finished_50,entropy,approx_kl,clip_frac,explained_var").unwrap();
     let t0 = Instant::now();
     let (mut samples, mut upd) = (0usize, 0usize);
     while t0.elapsed().as_secs_f64() < minutes * 60.0 {
-        let r = collect(&mut ppo, &mut env, &mut obs, &mut mask, &mut eps);
+        ppo.value_only = upd < vf_warm;
+        let r = collect_age(&mut ppo, &mut env, &mut obs, &mut mask, &mut eps);
         samples += r.rew.len();
         let st = ppo.update(&r);
         upd += 1;
         let k = eps.len().min(50);
         let ret = eps.iter().rev().take(k).map(|e| e.ret).sum::<f32>() / k.max(1) as f32;
         let fin = eps.iter().rev().take(k).filter(|e| e.success).count() as f32 / k.max(1) as f32;
-        writeln!(csv, "{samples},{:.0},{},{ret:.3},{fin:.3},{:.4},{:.5},{:.4},{:.4}", t0.elapsed().as_secs_f64(), eps.len(), st.entropy, st.approx_kl, st.clip_frac, st.explained_var).unwrap();
+        writeln!(
+            csv,
+            "{samples},{:.0},{},{ret:.3},{fin:.3},{:.4},{:.5},{:.4},{:.4}",
+            t0.elapsed().as_secs_f64(),
+            eps.len(),
+            st.entropy,
+            st.approx_kl,
+            st.clip_frac,
+            st.explained_var
+        )
+        .unwrap();
         csv.flush().ok();
+        if let Some(hub) = &stream {
+            hub.push_metrics(
+                upd,
+                samples,
+                t0.elapsed().as_secs_f64(),
+                eps.len(),
+                ret,
+                fin,
+                st.entropy,
+                st.approx_kl,
+                st.clip_frac,
+                st.explained_var,
+                ppo.value_only,
+            );
+            let phase = if ppo.value_only { "PPO (VF warm-up)" } else { "PPO training" };
+            hub.push_status(phase, t_all.elapsed().as_secs_f64(), &format!("upd {upd} | {samples} samples | {} games | score50 {ret:+.2}m", eps.len()));
+        }
         if upd % 5 == 0 {
             println!(
-                "{:>6.1} min  {samples:>7} samples  {:>4} games  ret50 {ret:>+6.2} min vs script  done50 {:.2}  ent {:.3}  kl {:.4}  ev {:.2}",
+                "{:>6.1} min  {samples:>7} samples  {:>4} games  score50 {ret:>+6.2} min  done50 {:.2}  ent {:.3}  kl {:.4}  ev {:.2}",
                 t0.elapsed().as_secs_f64() / 60.0,
                 eps.len(),
                 fin,
@@ -131,26 +281,33 @@ fn main() {
                 st.approx_kl,
                 st.explained_var
             );
-            if let Err(e) = burn::module::Module::save_file(ppo.model.clone(), "target/age_model") {
+            if let Err(e) = Module::save_file(ppo.model().clone(), "target/age_model") {
                 eprintln!("model not saved: {e:?}");
             }
         }
     }
     println!("trained {samples} samples ({} games) in {:.1} min", eps.len(), t0.elapsed().as_secs_f64() / 60.0);
-    if let Err(e) = burn::module::Module::save_file(ppo.model.clone(), "target/age_model") {
+    if let Err(e) = Module::save_file(ppo.model().clone(), "target/age_model") {
         eprintln!("model not saved: {e:?}");
     }
 
     // 3. Eval.
-    let names = ["wait", "wood", "berries", "berries2", "gazelle", "scout"];
+    if let Some(hub) = &stream {
+        hub.push_status("Final eval", t_all.elapsed().as_secs_f64(), "evaluating greedy + sampled on 32 maps");
+    }
     for greedy in [true, false] {
         let (res, hist) = eval(&mut ppo, &eval_seeds, EVAL_N, greedy, dat.as_ref());
-        let d: Vec<f32> = res.iter().zip(&ev_base).map(|((_, t), b)| t.unwrap_or(1800.0) - b).collect();
-        let per: Vec<String> = res.iter().zip(&d).map(|((s, _), d)| format!("{s}:{d:+.0}")).collect();
+        let d: Vec<f32> = res.iter().zip(&ev_base).map(|(r, b)| r.1.unwrap_or(1800.0) - b).collect();
+        let per: Vec<String> = res.iter().zip(&d).map(|(r, d)| format!("{}:{d:+.0}/{:.0}", r.0, r.2)).collect();
+        let choices = res.iter().map(|r| r.4 as f32).sum::<f32>() / 32.0;
+        let bs_mean = res.iter().map(|r| r.5 as f32).sum::<f32>() / 32.0;
+        let bg_mean = res.iter().map(|r| r.6 as f32).sum::<f32>() / 32.0;
+        let food_ok = res.iter().filter(|r| r.1.is_some() && r.2 >= aoe_rl::envs::age_up::FOOD_GOAL).count();
+        let idle = res.iter().map(|r| r.3).sum::<f32>() / res.len() as f32;
         let tot = hist.iter().sum::<usize>().max(1) as f32;
-        let mix: Vec<String> = names.iter().zip(&hist).map(|(nm, &h)| format!("{nm} {:.0}%", h as f32 / tot * 100.0)).collect();
+        let mix: Vec<String> = Verb::NAMES.iter().zip(&hist).map(|(nm, &h)| format!("{nm} {:.0}%", h as f32 / tot * 100.0)).collect();
         println!(
-            "EVAL {}: {:+.1} s vs the script on average (faster on {}, slower on {} of 32); per map (s): {}; jobs: {}",
+            "EVAL {}: {:+.1} s vs script (faster {}, slower {} of 32); food >= 500 on {food_ok}/32; BS {bs_mean:.2} BG {bg_mean:.2}; idle {idle:.0}s; {choices:.0} choices; per map (s/food): {}; verbs: {}",
             if greedy { "greedy" } else { "sampled" },
             d.iter().sum::<f32>() / 32.0,
             d.iter().filter(|&&x| x < -0.5).count(),
@@ -158,6 +315,9 @@ fn main() {
             per.join(" "),
             mix.join(", ")
         );
+    }
+    if let Some(hub) = &stream {
+        hub.push_status("Done", t_all.elapsed().as_secs_f64(), &format!("finished {samples} samples ({} games)", eps.len()));
     }
     println!("total {:.1} min", t_all.elapsed().as_secs_f64() / 60.0);
 }

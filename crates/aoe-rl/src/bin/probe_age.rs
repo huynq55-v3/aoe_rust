@@ -10,7 +10,7 @@ use aoe_core::{Age, Command, UnitKind, World};
 use aoe_env::scenario::open_tile_near;
 use aoe_rl::envs::hunt::template;
 use aoe_rl::skills::build::Build;
-use aoe_rl::skills::{P1, Status};
+use aoe_rl::skills::{Belief, Ctx, EmitStats, P1, Skill, Status};
 use glam::Vec2;
 
 fn main() {
@@ -39,6 +39,8 @@ fn main() {
         let (tcid, tcp) = (tc.id, tc.pos);
         let vils: Vec<_> = w.entities.iter().filter(|e| e.owner == P1 && e.kind == UnitKind::Villager).map(|e| e.id).take(2).collect();
         w.player_mut(P1).resources.wood = 1000.0;
+        let mut belief = Belief::new(&w, P1);
+        let mut stats = EmitStats::default();
         let before = w.can_advance_age(P1).err();
         let mut built = Vec::new();
         for kind in [UnitKind::Granary, UnitKind::StoragePit] {
@@ -48,7 +50,9 @@ fn main() {
             for _ in 0..30 * 300 {
                 let now = std::mem::take(&mut cmds);
                 w.step(&now);
-                st = b.tick(&w, &mut cmds);
+                belief.update(&w);
+                let mut ctx = Ctx::new(&mut w, P1, &mut cmds, &mut stats);
+                st = b.step(&mut ctx, &belief);
                 if st != Status::Running {
                     break;
                 }
@@ -93,13 +97,17 @@ fn main() {
     let tc = w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::TownCenter).unwrap();
     let (tcid, tcp) = (tc.id, tc.pos);
     let vils: Vec<_> = w.entities.iter().filter(|e| e.owner == P1 && e.kind == UnitKind::Villager).map(|e| e.id).take(2).collect();
+    let mut belief = Belief::new(&w, P1);
+    let mut stats = EmitStats::default();
     for kind in [UnitKind::Granary, UnitKind::StoragePit] {
         let mut b = Build::new(&vils, kind, tcp, 12);
         let mut cmds = Vec::new();
         for _ in 0..30 * 300 {
             let now = std::mem::take(&mut cmds);
             w.step(&now);
-            if b.tick(&w, &mut cmds) != Status::Running {
+            belief.update(&w);
+            let mut ctx = Ctx::new(&mut w, P1, &mut cmds, &mut stats);
+            if b.step(&mut ctx, &belief) != Status::Running {
                 break;
             }
         }
@@ -116,7 +124,9 @@ fn main() {
         for _ in 0..30 * 300 {
             let now = std::mem::take(&mut cmds);
             w.step(&now);
-            st = b.tick(&w, &mut cmds);
+            belief.update(&w);
+            let mut ctx = Ctx::new(&mut w, P1, &mut cmds, &mut stats);
+            st = b.step(&mut ctx, &belief);
             if st != Status::Running {
                 break;
             }

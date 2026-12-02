@@ -6,6 +6,7 @@
 //!
 //!   [PLAN_NET=target/plan_net.bpk PLAN_TOPK=5] cargo run --release -p aoe-rl --bin bench_gazelle -- [--episodes 200]
 
+use aoe_core::fog::SightArea;
 use aoe_core::{EntityId, PlayerId, UnitKind, World};
 use aoe_env::scenario::open_tile_near;
 use aoe_rl::envs::hunt::template;
@@ -13,7 +14,7 @@ use aoe_rl::envs::hunt_group::HuntEnd;
 use aoe_rl::envs::hunt_one::free_spot;
 use aoe_rl::rng::Rng;
 use aoe_rl::skills::gazelle::{GazelleHunt, HuntWay};
-use aoe_rl::skills::{P1, Status};
+use aoe_rl::skills::{Belief, Ctx, EmitStats, P1, Skill, Status};
 use glam::Vec2;
 use rayon::prelude::*;
 
@@ -67,17 +68,34 @@ fn run(base: &World, seed: u64, way: HuntWay) -> Res {
             w.spawn_entity(P1, UnitKind::Villager, p, 0, 1.0, (p.x as i32, p.y as i32))
         })
         .collect();
+    let areas: Vec<SightArea> = herd
+        .iter()
+        .filter_map(|&g| w.entity(g))
+        .map(|e| SightArea::Circle { player: P1.0, x: e.pos.x as i32, y: e.pos.y as i32, r: 4 })
+        .collect();
+    for &a in &areas {
+        w.fog.explore(a);
+    }
+    let mut belief = Belief::new(&w, P1);
+    for &a in &areas {
+        w.fog.unexplore(a);
+    }
+    belief.update(&w);
+
     let food0 = w.player(P1).resources.food;
-    let mut sk = GazelleHunt::new(&w, &vils, herd, way);
+    let mut sk = GazelleHunt::new(&w, &belief, &vils, herd, way);
     let mut res = Res { n, gazelles: n_gz, pit, dist: at.distance(tc), secs: MAX_SECS as f32, ..Default::default() };
     let mut cmds = Vec::new();
+    let mut stats = EmitStats::default();
     for f in 0..30 * MAX_SECS {
         let now = std::mem::take(&mut cmds);
         w.step(&now);
+        belief.update(&w);
         if f == 30 * 240 {
-            res.food4 = w.player(P1).resources.food - food0;
+            res.food4 = belief.resources_stock.food - food0;
         }
-        if sk.tick(&mut w, &mut cmds) != Status::Running {
+        let mut ctx = Ctx::new(&mut w, P1, &mut cmds, &mut stats);
+        if sk.step(&mut ctx, &belief) != Status::Running {
             res.done = true;
             res.secs = f as f32 / 30.0;
             break;
@@ -135,4 +153,17 @@ fn main() {
     }
     let wall = t0.elapsed().as_secs_f32();
     println!("wall {wall:.0} s");
+    {
+        use aoe_rl::envs::hunt_one::{GIVE_UPS, GIVE_UP_DIST};
+        let r = std::sync::atomic::Ordering::Relaxed;
+        let d = GIVE_UP_DIST.lock().unwrap();
+        let n = d.len().max(1) as f32;
+        let sh = aoe_rl::envs::hunt_group::shot_stats();
+        println!(
+            "live gazelles shot: home {}, push gave up {}, cornered {}, no walk home {}, other {}; pushes given up: stalled {}, too long {}; walk home at start {:.1}, at give-up {:.1}",
+            sh[0], sh[1], sh[2], sh[3], sh[4], GIVE_UPS[0].load(r), GIVE_UPS[1].load(r),
+            d.iter().map(|x| x.0).sum::<f32>() / n,
+            d.iter().map(|x| x.1).sum::<f32>() / n
+        );
+    }
 }

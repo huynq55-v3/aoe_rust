@@ -10,12 +10,13 @@
 //!
 //!   cargo run --release -p aoe-rl --bin bench_harvest -- [--episodes 300] [--wood 200]
 
+use aoe_core::fog::SightArea;
 use aoe_core::{EntityId, UnitKind, World};
 use aoe_env::scenario::open_tile_near;
 use aoe_rl::envs::hunt::template;
 use aoe_rl::rng::Rng;
-use aoe_rl::skills::harvest::{Harvest, cluster};
-use aoe_rl::skills::{P1, Status};
+use aoe_rl::skills::harvest::Harvest;
+use aoe_rl::skills::{Belief, Ctx, EmitStats, P1, Skill, Status};
 use glam::Vec2;
 use rayon::prelude::*;
 
@@ -34,6 +35,23 @@ struct Res {
 
 const MAX_SECS: u32 = 20 * 60;
 
+fn world_cluster(w: &World, first: EntityId, gap: f32) -> Vec<EntityId> {
+    let Some(k) = w.entity(first).map(|e| e.kind) else { return Vec::new() };
+    let all: Vec<(EntityId, Vec2)> = w.entities.iter().filter(|e| e.kind == k && e.resource_left > 0.0).map(|e| (e.id, e.pos)).collect();
+    let mut out = vec![first];
+    let mut i = 0;
+    while i < out.len() {
+        let p = w.entity(out[i]).map_or(Vec2::ZERO, |e| e.pos);
+        for &(id, q) in &all {
+            if !out.contains(&id) && p.distance(q) <= gap {
+                out.push(id);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 fn run(base: &World, seed: u64, wood: Option<f32>, build: bool) -> Res {
     let mut rng = Rng::new(seed);
     let mut w = base.clone();
@@ -49,7 +67,7 @@ fn run(base: &World, seed: u64, wood: Option<f32>, build: bool) -> Res {
         let mut clusters = Vec::new();
         for e in w.entities.iter().filter(|e| e.kind == UnitKind::BerryBush && e.pos.distance(tc) < e.pos.distance(enemy)) {
             if !seen.contains(&e.id) {
-                let c = cluster(&w, e.id, 3.0);
+                let c = world_cluster(&w, e.id, 3.0);
                 seen.extend(&c);
                 clusters.push(e.id);
             }
@@ -65,14 +83,37 @@ fn run(base: &World, seed: u64, wood: Option<f32>, build: bool) -> Res {
             w.spawn_entity(P1, UnitKind::Villager, p, 0, 1.0, (p.x as i32, p.y as i32))
         })
         .collect();
-    let mut sk = Harvest::new(&w, &vils, first, build, wood);
+    // Reveal the chosen cluster or tree stand once (as if scouted) before updating Belief.
+    let fp = w.entity(first).unwrap().pos;
+    let areas: Vec<SightArea> = if wood.is_some() {
+        vec![SightArea::Circle { player: P1.0, x: fp.x as i32, y: fp.y as i32, r: 6 }]
+    } else {
+        world_cluster(&w, first, 3.0)
+            .into_iter()
+            .filter_map(|id| w.entity(id))
+            .map(|e| SightArea::Circle { player: P1.0, x: e.pos.x as i32, y: e.pos.y as i32, r: 5 })
+            .collect()
+    };
+    for &a in &areas {
+        w.fog.explore(a);
+    }
+    let mut belief = Belief::new(&w, P1);
+    for &a in &areas {
+        w.fog.unexplore(a);
+    }
+    belief.update(&w);
+
+    let mut sk = Harvest::new(&belief, &vils, first, build, wood);
     let c = sk.sources.iter().filter_map(|&b| w.entity(b)).map(|b| b.pos).sum::<Vec2>() / sk.sources.len().max(1) as f32;
     let mut res = Res { vils: n, dist: c.distance(tc), secs: MAX_SECS as f32, ..Default::default() };
     let mut cmds = Vec::new();
+    let mut stats = EmitStats::default();
     for f in 0..30 * MAX_SECS {
         let now = std::mem::take(&mut cmds);
         w.step(&now);
-        let st = sk.tick(&w, &mut cmds);
+        belief.update(&w);
+        let mut ctx = Ctx::new(&mut w, P1, &mut cmds, &mut stats);
+        let st = sk.step(&mut ctx, &belief);
         if std::env::var("HV_TRACE").is_ok_and(|v| v.parse::<u64>().ok() == Some(seed)) && f % 150 == 0 {
             eprintln!("t{} delivered {} cmds {:?}", f / 30, sk.delivered, cmds);
             for &v in &vils {

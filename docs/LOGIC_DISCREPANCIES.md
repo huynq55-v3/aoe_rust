@@ -445,7 +445,7 @@ sang effect.
 | Thú | Gốc (`taiuaimd.cpp`) | Rust (`world.rs:971 update_wildlife`) |
 |---|---|---|
 | Gazelle (`TribeHuntedAnimalUnitAIModule`) | Idle timeout **4000 ms**. `processIdle` lấy `closestObject` (trong `importantObjects`) rồi `evasiveMoveTo` xa `maxSpeed * 3`. Bị đánh thì `runAwayFromAttackers`. | Quét LOS mỗi tick, chạy ×1.45 tốc độ, cooldown 1.6/2.2 s, có "herd panic" bán kính 3.5 (**không có trong gốc**). |
-| Elephant (`TribeElephantUnitAIModule`) | Không tự gây sự (`processIdle` trả 5). Bị đánh thì `attackObject(closestAttacker)`. **Không** có leash hay tự về nhà. | Aggro timer 8 s/14 s, leash 28 ô, tự về `home_pos`, đều tự đặt. |
+| Elephant (`TribeElephantUnitAIModule`) | Không tự gây sự (`processIdle` trả 5). Bị đánh thì `attackObject(closestAttacker)`. **Không** có leash hay tự về nhà. | **Đã sửa (2026-12-02):** bỏ aggro timer, leash 28 ô và tự về `home_pos`; voi đuổi tới khi mục tiêu chết/mất rồi đứng tại chỗ. Còn lệch: đổi mục tiêu theo **người đánh sau cùng** thay vì `closestAttacker`. |
 | Lion (`TribeLionUnitAIModule`) | Quét mỗi **6000 ms**. Tấn công nếu `distance_to_object <= 2×LOS` (scenario dễ: 0.5 đến 0.75 LOS). Giết xong nghỉ **25000 ms**. Mục tiêu ra ngoài LOS (notify 0x1FC) thì dừng. | Quét mỗi 6 tick, phạm vi LOS (gazelle 3.2), leash 14 ô từ home, ×1.2 tốc độ, nghỉ 25 s hoặc 1.5 s. |
 
 ### 6.4 [P1] AI máy tính

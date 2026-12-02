@@ -35,9 +35,10 @@ fn main() {
     let dropped: usize = oc.iter().map(|o| o.dropped).sum();
     let sd = (oc.iter().map(|o| (o.rate() - rate).powi(2)).sum::<f32>() / (episodes as f32 - 1.0)).sqrt();
     println!(
-        "{episodes} episodes, {steps} vec steps ({st} env steps), wall {wall:.1} s on {} threads; food per villager-minute {rate:.1} ± {:.1} (95% CI); of {hunters} hunters lost {lost}, left their gazelle {dropped}; learnt planner: {}",
+        "{episodes} episodes, {steps} vec steps ({st} env steps), wall {wall:.1} s on {} threads; food per villager-minute {rate:.1} ± {:.1} (95% CI); of {hunters} hunters lost {lost}, left their gazelle {dropped}; planner: {} ({})",
         rayon::current_num_threads(),
         1.96 * sd / (episodes as f32).sqrt(),
+        aoe_rl::envs::hunt_group::planner_tag(),
         std::env::var("PLAN_NET").map_or("off".to_string(), |p| format!("{p}, top {}", std::env::var("PLAN_TOPK").unwrap_or("5".into())))
     );
     // `--per FILE`: one line per episode (env, seq, rate, food, hunters, lost, dropped).

@@ -1,0 +1,538 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AoE1 RL Live Stream</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --border: #2a323d; --text: #e6edf3;
+    --muted: #8b949e; --accent: #58a6ff; --good: #3fb950; --warn: #d29922; --bad: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); font-size: 13px; }
+  header {
+    display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center;
+    padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .live { display: flex; align-items: center; gap: 7px; font-weight: 700; letter-spacing: .3px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--warn); box-shadow: 0 0 8px currentColor; }
+  .dot.on { background: var(--good); color: var(--good); }
+  .dot.off { background: var(--bad); color: var(--bad); }
+  .pill { background: #21262d; border: 1px solid var(--border); padding: 3px 9px; border-radius: 999px; color: var(--text); }
+  .pill span { color: var(--muted); margin-right: 4px; }
+  .res { display: flex; gap: 14px; margin-left: auto; font-variant-numeric: tabular-nums; font-weight: 600; }
+  .controls {
+    display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center;
+    padding: 8px 16px; background: #11161d; border-bottom: 1px solid var(--border);
+  }
+  button, select {
+    background: #21262d; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 12px;
+  }
+  button:hover { border-color: var(--accent); }
+  label { display: flex; align-items: center; gap: 5px; color: var(--muted); cursor: pointer; }
+  main { display: grid; grid-template-columns: minmax(340px, 680px) minmax(320px, 1fr); gap: 14px; padding: 14px 16px; align-items: start; }
+  @media (max-width: 980px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+  .card h3 { margin: 0 0 8px 0; font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+  #mapWrap { position: relative; width: 100%; aspect-ratio: 1 / 1; background: #080b10; border-radius: 6px; overflow: hidden; }
+  #mapCanvas { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px 14px; margin-top: 8px; font-size: 11px; color: var(--muted); }
+  .lg { display: flex; align-items: center; gap: 5px; }
+  .sw { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+  .side { display: flex; flex-direction: column; gap: 12px; }
+  .prob-row { display: grid; grid-template-columns: 70px 1fr 46px; gap: 8px; align-items: center; margin: 4px 0; font-variant-numeric: tabular-nums; }
+  .prob-row.masked { opacity: .35; }
+  .bar-bg { height: 12px; background: #0d1117; border-radius: 3px; overflow: hidden; border: 1px solid #252c36; }
+  .bar-fill { height: 100%; background: #3b82f6; transition: width .08s linear; }
+  .bar-fill.picked { background: var(--good); }
+  .bar-fill.script { box-shadow: inset 0 0 0 1px #facc15; }
+  .stats-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 8px; }
+  .stat { background: #0d1117; border: 1px solid #222933; border-radius: 6px; padding: 6px 8px; font-variant-numeric: tabular-nums; }
+  .stat .k { font-size: 10px; color: var(--muted); text-transform: uppercase; }
+  .stat .v { font-size: 14px; font-weight: 700; margin-top: 2px; }
+  #chartCanvas { width: 100%; height: 165px; display: block; background: #0d1117; border: 1px solid #222933; border-radius: 6px; }
+  #logBox {
+    height: 170px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px; line-height: 1.45; background: #0d1117; border: 1px solid #222933;
+    border-radius: 6px; padding: 8px; white-space: pre-wrap;
+  }
+  .badge { font-size: 11px; padding: 1px 7px; border-radius: 4px; background: #21262d; color: var(--text); }
+  .badge.match { background: #143622; color: var(--good); }
+  .badge.diff { background: #3a2610; color: #f59e0b; }
+</style>
+</head>
+<body>
+<header>
+  <div class="live"><span id="connDot" class="dot"></span><span id="connTxt">Connecting...</span></div>
+  <div class="pill"><span>Phase</span><strong id="phaseTxt">-</strong></div>
+  <div class="pill"><span>Map</span><strong id="mapTxt">-</strong></div>
+  <div class="pill"><span>Target</span><strong id="vilsTxt">-</strong></div>
+  <div class="pill"><span>Script</span><strong id="baseTxt">-</strong></div>
+  <div class="res">
+    <span>Time <strong id="timeTxt">0:00</strong></span>
+    <span style="color:#f472b6">Food <strong id="foodTxt">0</strong></span>
+    <span style="color:#4ade80">Wood <strong id="woodTxt">0</strong></span>
+    <span style="color:#93c5fd">Pop <strong id="popTxt">0/0</strong></span>
+    <span style="color:#facc15">Idle <strong id="idleTxt">0</strong></span>
+    <span id="ageTxt" class="badge">Stone</span>
+  </div>
+</header>
+<div class="controls">
+  <button id="pauseBtn">Pause</button>
+  <label>Tốc độ:
+    <select id="speedSel">
+      <option value="-1" selected>Live mượt</option>
+      <option value="0">Live (mới nhất)</option>
+      <option value="10">10x</option>
+      <option value="5">5x</option>
+      <option value="2">2x</option>
+      <option value="1">1x</option>
+    </select>
+  </label>
+  <button id="liveBtn">Jump to Live (<span id="qLen">0</span>)</button>
+  <label><input type="checkbox" id="fogChk" checked> Hiện sương mù (Fog)</label>
+  <span id="detailTxt" style="margin-left:auto;color:var(--muted)"></span>
+</div>
+<main>
+  <section class="card">
+    <h3><span>Env #0 Live Replay</span><span id="gameIdTxt" style="font-weight:400">game -</span></h3>
+    <div id="mapWrap"><canvas id="mapCanvas" width="680" height="680"></canvas></div>
+    <div class="legend">
+      <span class="lg"><i class="sw" style="background:#e85999"></i>Berries</span>
+      <span class="lg"><i class="sw" style="background:#51cf66"></i>Wood</span>
+      <span class="lg"><i class="sw" style="background:#fcc419"></i>Gazelle</span>
+      <span class="lg"><i class="sw" style="background:#20c997"></i>Elephant</span>
+      <span class="lg"><i class="sw" style="background:#ffa94d"></i>Build</span>
+      <span class="lg"><i class="sw" style="background:#74c0fc"></i>Scout</span>
+      <span class="lg"><i class="sw" style="background:#f8f9fa"></i>Free</span>
+      <span class="lg"><i class="sw" style="background:#c026d3;border-radius:2px"></i>Bush</span>
+      <span class="lg"><i class="sw" style="background:#f97316;border-radius:2px"></i>Lion</span>
+      <span class="lg"><i class="sw" style="background:#60a5fa;border-radius:2px"></i>P1 Building</span>
+    </div>
+  </section>
+  <aside class="side">
+    <section class="card">
+      <h3>
+        <span>RL Decision (Env #0)</span>
+        <span id="actBadge" class="badge">-</span>
+      </h3>
+      <div id="actMeta" style="color:var(--muted);margin-bottom:6px;font-size:12px">Chờ quyết định đầu tiên...</div>
+      <div id="probsBox"></div>
+    </section>
+    <section class="card">
+      <h3>
+        <span>PPO Progress</span>
+        <span id="modeBadge" class="badge">-</span>
+      </h3>
+      <div class="stats-grid">
+        <div class="stat"><div class="k">Update</div><div class="v" id="stUpd">0</div></div>
+        <div class="stat"><div class="k">Samples</div><div class="v" id="stSamp">0</div></div>
+        <div class="stat"><div class="k">Games</div><div class="v" id="stEps">0</div></div>
+        <div class="stat"><div class="k">Score50</div><div class="v" id="stScore">-</div></div>
+        <div class="stat"><div class="k">Done50</div><div class="v" id="stDone">-</div></div>
+        <div class="stat"><div class="k">Entropy</div><div class="v" id="stEnt">-</div></div>
+        <div class="stat"><div class="k">KL</div><div class="v" id="stKl">-</div></div>
+        <div class="stat"><div class="k">EV</div><div class="v" id="stEv">-</div></div>
+      </div>
+      <canvas id="chartCanvas" width="520" height="165"></canvas>
+    </section>
+    <section class="card">
+      <h3><span>Game Log</span></h3>
+      <div id="logBox"></div>
+    </section>
+  </aside>
+</main>
+<script>
+const JOBS = ["wait", "wood", "berries", "gazelle", "scout", "build_bs", "build_bg"];
+const JOB_COLORS = {
+  berries: "#e85999", wood: "#51cf66", gazelle: "#fcc419",
+  elephant: "#20c997", build: "#ffa94d", scout: "#74c0fc", free: "#f8f9fa"
+};
+const OBJ_STYLE = {
+  tc: ["#3b82f6", 6.2, true], house: ["#60a5fa", 4.2, true], granary: ["#818cf8", 5.0, true],
+  pit: ["#38bdf8", 5.0, true], barracks: ["#2563eb", 5.2, true],
+  bush: ["#c026d3", 2.8, false], gazelle: ["#d6a15c", 2.2, false],
+  elephant: ["#94a3b8", 3.6, false], lion: ["#ef4444", 2.6, false], carcass: ["#b91c1c", 2.6, false]
+};
+
+const state = {
+  meta: null,
+  terrainCanvas: null,
+  queue: [],
+  latestFrame: null,
+  currentFrame: null,
+  paused: false,
+  speed: -1,
+  logs: [],
+  metrics: []
+};
+
+const $ = id => document.getElementById(id);
+const mapCanvas = $("mapCanvas");
+const mapCtx = mapCanvas.getContext("2d");
+const chartCanvas = $("chartCanvas");
+const chartCtx = chartCanvas.getContext("2d");
+
+function fmtTime(s) {
+  if (s == null || isNaN(s)) return "-";
+  const m = Math.floor(s / 60), r = Math.floor(s % 60);
+  return `${m}:${r.toString().padStart(2, "0")}`;
+}
+
+function buildTerrain(meta) {
+  const c = document.createElement("canvas");
+  c.width = meta.w;
+  c.height = meta.h;
+  const g = c.getContext("2d");
+  const img = g.createImageData(meta.w, meta.h);
+  const d = img.data;
+  const grid = meta.grid;
+  for (let i = 0; i < grid.length; i++) {
+    const ch = grid[i];
+    let r = 45, gr = 64, b = 36;
+    if (ch === "T") { r = 20; gr = 83; b = 45; }
+    else if (ch === "~") { r = 23; gr = 63; b = 107; }
+    else if (ch === "#") { r = 55; gr = 65; b = 81; }
+    const o = i * 4;
+    d[o] = r; d[o + 1] = gr; d[o + 2] = b; d[o + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  state.terrainCanvas = c;
+}
+
+function renderMap(frame) {
+  const meta = state.meta;
+  if (!meta || !frame) return;
+  const W = mapCanvas.width, H = mapCanvas.height;
+  const sx = W / meta.w, sy = H / meta.h;
+  mapCtx.imageSmoothingEnabled = false;
+  if (state.terrainCanvas) {
+    mapCtx.drawImage(state.terrainCanvas, 0, 0, W, H);
+  } else {
+    mapCtx.fillStyle = "#1b2419";
+    mapCtx.fillRect(0, 0, W, H);
+  }
+  if ($("fogChk").checked && frame.fog && frame.fog.length === meta.w * meta.h) {
+    for (let y = 0; y < meta.h; y++) {
+      for (let x = 0; x < meta.w; x++) {
+        const v = frame.fog.charCodeAt(y * meta.w + x) - 48;
+        if (v === 0) {
+          mapCtx.fillStyle = "#080b10";
+          mapCtx.fillRect(x * sx, y * sy, Math.ceil(sx), Math.ceil(sy));
+        } else if (v === 1) {
+          mapCtx.fillStyle = "rgba(6,9,14,0.48)";
+          mapCtx.fillRect(x * sx, y * sy, Math.ceil(sx), Math.ceil(sy));
+        }
+      }
+    }
+  }
+  if (meta.enemy) {
+    for (const [ex, ey] of meta.enemy) {
+      mapCtx.strokeStyle = "#f85149";
+      mapCtx.lineWidth = 2;
+      mapCtx.strokeRect(ex * sx - 5, ey * sy - 5, 10, 10);
+    }
+  }
+  for (const [k, x, y, built] of frame.o || []) {
+    const st = OBJ_STYLE[k] || ["#9ca3af", 2.5, false];
+    const [col, rad, isBld] = st;
+    const px = x * sx, py = y * sy;
+    if (isBld) {
+      const sz = rad * (sx / 6);
+      mapCtx.save();
+      mapCtx.fillStyle = built ? col : "rgba(96,165,250,0.28)";
+      mapCtx.strokeStyle = col;
+      mapCtx.lineWidth = 1.5;
+      if (!built) mapCtx.setLineDash([3, 2]);
+      mapCtx.fillRect(px - sz, py - sz, sz * 2, sz * 2);
+      mapCtx.strokeRect(px - sz, py - sz, sz * 2, sz * 2);
+      mapCtx.restore();
+    } else {
+      mapCtx.fillStyle = col;
+      mapCtx.beginPath();
+      mapCtx.arc(px, py, Math.max(2, rad * (sx / 7)), 0, Math.PI * 2);
+      mapCtx.fill();
+    }
+  }
+  if (frame.act && frame.act.cell) {
+    const [cx, cy] = frame.act.cell;
+    const px = cx * sx, py = cy * sy;
+    mapCtx.save();
+    mapCtx.strokeStyle = "#fde047";
+    mapCtx.lineWidth = 2;
+    mapCtx.setLineDash([4, 3]);
+    mapCtx.strokeRect(px - sx * 2, py - sy * 2, sx * 4, sy * 4);
+    mapCtx.restore();
+  }
+  for (const [x, y, job, carry, hp] of frame.u || []) {
+    const px = x * sx, py = y * sy;
+    const r = Math.max(3, sx * 0.48);
+    mapCtx.fillStyle = JOB_COLORS[job] || "#fff";
+    mapCtx.strokeStyle = "#000";
+    mapCtx.lineWidth = 1;
+    mapCtx.beginPath();
+    mapCtx.arc(px, py, r, 0, Math.PI * 2);
+    mapCtx.fill();
+    mapCtx.stroke();
+    if (carry > 0) {
+      mapCtx.fillStyle = "#fde047";
+      mapCtx.beginPath();
+      mapCtx.arc(px + r * 0.65, py - r * 0.65, Math.max(1.5, r * 0.42), 0, Math.PI * 2);
+      mapCtx.fill();
+    }
+    if (hp < 0.99) {
+      const bw = r * 2.2;
+      mapCtx.fillStyle = "#111";
+      mapCtx.fillRect(px - bw / 2, py - r - 4, bw, 2.5);
+      mapCtx.fillStyle = hp > 0.5 ? "#3fb950" : "#f85149";
+      mapCtx.fillRect(px - bw / 2, py - r - 4, bw * Math.max(0, hp), 2.5);
+    }
+  }
+}
+
+function renderDecision(act) {
+  if (!act) return;
+  const rawName = JOBS[act.pick] ?? String(act.pick);
+  const pickName = act.cell ? `${rawName}@(${act.cell[0].toFixed(0)},${act.cell[1].toFixed(0)})` : rawName;
+  const scriptName = act.script != null ? (JOBS[act.script] ?? String(act.script)) : null;
+  const badge = $("actBadge");
+  if (scriptName == null) {
+    badge.className = "badge";
+    badge.textContent = `pick: ${pickName}`;
+  } else if (act.pick === act.script) {
+    badge.className = "badge match";
+    badge.textContent = `MATCH: ${pickName}`;
+  } else {
+    badge.className = "badge diff";
+    badge.textContent = `RL ${pickName} vs script ${scriptName}`;
+  }
+  $("actMeta").textContent = `t = ${fmtTime(act.t)} | V(s) = ${act.val >= 0 ? "+" : ""}${act.val.toFixed(3)} phút`;
+  const box = $("probsBox");
+  box.innerHTML = "";
+  for (let i = 0; i < JOBS.length; i++) {
+    const p = (act.probs && act.probs[i]) || 0;
+    const ok = !act.mask || act.mask[i];
+    const row = document.createElement("div");
+    row.className = "prob-row" + (ok ? "" : " masked");
+    const lbl = document.createElement("span");
+    lbl.textContent = JOBS[i];
+    if (i === act.pick) lbl.style.fontWeight = "700";
+    const bg = document.createElement("div");
+    bg.className = "bar-bg";
+    const fill = document.createElement("div");
+    fill.className = "bar-fill" + (i === act.pick ? " picked" : "") + (act.script === i ? " script" : "");
+    fill.style.width = `${Math.min(100, Math.max(0, p * 100)).toFixed(1)}%`;
+    bg.appendChild(fill);
+    const pct = document.createElement("span");
+    pct.textContent = ok ? `${(p * 100).toFixed(0)}%` : "mask";
+    row.append(lbl, bg, pct);
+    box.appendChild(row);
+  }
+}
+
+function renderFrame(frame) {
+  state.currentFrame = frame;
+  $("timeTxt").textContent = fmtTime(frame.t);
+  $("foodTxt").textContent = frame.food;
+  $("woodTxt").textContent = frame.wood;
+  $("popTxt").textContent = `${frame.pop}/${frame.cap}`;
+  $("idleTxt").textContent = frame.idle;
+  $("ageTxt").textContent = frame.age === 2 ? "Tool" : frame.age === 1 ? "Tool..." : "Stone";
+  if (frame.act) renderDecision(frame.act);
+  if (frame.log && frame.log.length) {
+    state.logs.push(...frame.log);
+    if (state.logs.length > 80) state.logs.splice(0, state.logs.length - 80);
+    const lb = $("logBox");
+    lb.textContent = state.logs.join("\n");
+    lb.scrollTop = lb.scrollHeight;
+  }
+  renderMap(frame);
+}
+
+function renderChart() {
+  const m = state.metrics;
+  const W = chartCanvas.width, H = chartCanvas.height;
+  chartCtx.clearRect(0, 0, W, H);
+  if (m.length === 0) return;
+  const padL = 36, padR = 10, padT = 12, padB = 18;
+  const pw = W - padL - padR, ph = H - padT - padB;
+  const scores = m.map(d => d.score50);
+  const lo = Math.min(-0.5, ...scores), hi = Math.max(0.5, ...scores);
+  const yOf = v => padT + ph * (1 - (v - lo) / Math.max(0.01, hi - lo));
+  const xOf = i => padL + (m.length === 1 ? pw * 0.5 : (i / (m.length - 1)) * pw);
+
+  const y0 = yOf(0);
+  chartCtx.strokeStyle = "#30363d";
+  chartCtx.setLineDash([4, 3]);
+  chartCtx.beginPath(); chartCtx.moveTo(padL, y0); chartCtx.lineTo(W - padR, y0); chartCtx.stroke();
+  chartCtx.setLineDash([]);
+
+  chartCtx.fillStyle = "#8b949e";
+  chartCtx.font = "10px ui-monospace, monospace";
+  chartCtx.fillText(hi.toFixed(1), 4, padT + 8);
+  chartCtx.fillText("0.0", 8, Math.min(H - padB, Math.max(padT + 10, y0 + 3)));
+  chartCtx.fillText(lo.toFixed(1), 4, H - padB);
+
+  chartCtx.strokeStyle = "#3fb950";
+  chartCtx.lineWidth = 2;
+  chartCtx.beginPath();
+  m.forEach((d, i) => { i ? chartCtx.lineTo(xOf(i), yOf(d.score50)) : chartCtx.moveTo(xOf(i), yOf(d.score50)); });
+  chartCtx.stroke();
+
+  chartCtx.strokeStyle = "#38bdf8";
+  chartCtx.lineWidth = 1.4;
+  chartCtx.beginPath();
+  m.forEach((d, i) => {
+    const ev = Math.max(-1, Math.min(1, d.ev));
+    const y = padT + ph * (1 - (ev + 1) * 0.5);
+    i ? chartCtx.lineTo(xOf(i), y) : chartCtx.moveTo(xOf(i), y);
+  });
+  chartCtx.stroke();
+}
+
+function updateQueueUI() {
+  $("qLen").textContent = state.queue.length;
+}
+
+const es = new EventSource("/events");
+es.onopen = () => { $("connDot").className = "dot on"; $("connTxt").textContent = "LIVE"; };
+es.onerror = () => { $("connDot").className = "dot off"; $("connTxt").textContent = "Reconnecting..."; };
+
+es.addEventListener("status", e => {
+  const s = JSON.parse(e.data);
+  $("phaseTxt").textContent = s.phase;
+  $("detailTxt").textContent = `${s.detail} (${fmtTime(s.elapsed_s)})`;
+});
+
+// Frames (one per game second) come in bursts: the envs wait for the policy, PPO updates
+// pause them. "Live mượt" plays the buffer on a continuous game clock whose speed eases
+// towards (buffered game seconds) / SMOOTH_S, and moves units between frames by id.
+const SMOOTH_S = 6;
+const play = { t: null, rate: 1, last: null, shown: null };
+es.addEventListener("meta", e => {
+  const m = JSON.parse(e.data);
+  if (state.speed !== 0 && (state.queue.length > 0 || state.paused)) {
+    state.queue.push({ meta: m });
+    return;
+  }
+  applyMeta(m);
+});
+
+function applyMeta(m) {
+  const newGame = !state.meta || state.meta.game_id !== m.game_id;
+  state.meta = m;
+  buildTerrain(m);
+  if (newGame) {
+    state.logs = [];
+    $("logBox").textContent = "";
+    $("mapTxt").textContent = `#${m.seed} (${m.w}x${m.h})`;
+    $("vilsTxt").textContent = `${m.target_vils} vils`;
+    $("baseTxt").textContent = fmtTime(m.base);
+    $("gameIdTxt").textContent = `game #${m.game_id}`;
+    updateQueueUI();
+  }
+}
+
+es.addEventListener("frame", e => {
+  const f = JSON.parse(e.data);
+  state.latestFrame = f;
+  if (state.speed === 0 && !state.paused) {
+    flushToLive();
+  } else {
+    state.queue.push(f);
+    if (state.queue.length > 900) {
+      // Too far behind: drop the oldest, keeping the newest game's map.
+      for (const q of state.queue.splice(0, state.queue.length - 900)) if (q.meta) applyMeta(q.meta);
+      play.t = null;
+    }
+    updateQueueUI();
+  }
+});
+
+es.addEventListener("metrics", e => {
+  const d = JSON.parse(e.data);
+  state.metrics.push(d);
+  if (state.metrics.length > 500) state.metrics.shift();
+  $("stUpd").textContent = d.upd;
+  $("stSamp").textContent = d.samples;
+  $("stEps").textContent = d.episodes;
+  $("stScore").textContent = (d.score50 >= 0 ? "+" : "") + d.score50.toFixed(2);
+  $("stDone").textContent = `${(d.done50 * 100).toFixed(0)}%`;
+  $("stEnt").textContent = d.ent.toFixed(3);
+  $("stKl").textContent = d.kl.toFixed(4);
+  $("stEv").textContent = d.ev.toFixed(2);
+  $("modeBadge").textContent = d.value_only ? "VF warm-up" : "PPO";
+  renderChart();
+});
+
+// Jump to the newest frame, applying any queued new-game meta first.
+function flushToLive() {
+  for (const q of state.queue) if (q.meta) applyMeta(q.meta);
+  state.queue.length = 0;
+  play.t = null;
+  play.shown = null;
+  updateQueueUI();
+  if (state.latestFrame) renderFrame(state.latestFrame);
+}
+$("pauseBtn").onclick = () => {
+  state.paused = !state.paused;
+  $("pauseBtn").textContent = state.paused ? "Play" : "Pause";
+  if (!state.paused && state.speed === 0) flushToLive();
+};
+$("speedSel").onchange = ev => {
+  state.speed = Number(ev.target.value);
+  if (state.speed === 0 && !state.paused) flushToLive();
+};
+$("liveBtn").onclick = flushToLive;
+$("fogChk").onchange = () => { if (state.currentFrame) renderMap(state.currentFrame); };
+
+
+// Frame `a` moved `k` (0..1) of the way to frame `b`: units and animals matched by id.
+function lerpFrame(a, b, k) {
+  if (!b || k <= 0) return a;
+  const pos = new Map();
+  for (const u of b.u || []) if (u[5] !== undefined) pos.set("u" + u[5], u);
+  for (const o of b.o || []) if (o[4] !== undefined) pos.set("o" + o[4], o);
+  const mix = (p, q) => p + (q - p) * k;
+  const u = (a.u || []).map(u => {
+    const v = pos.get("u" + u[5]);
+    return v ? [mix(u[0], v[0]), mix(u[1], v[1]), u[2], u[3], u[4], u[5]] : u;
+  });
+  const o = (a.o || []).map(o => {
+    const v = pos.get("o" + o[4]);
+    return v ? [o[0], mix(o[1], v[1]), mix(o[2], v[2]), o[3], o[4]] : o;
+  });
+  return Object.assign({}, a, { u, o });
+}
+
+function pump(now) {
+  const dt = play.last == null ? 0 : Math.min(0.25, (now - play.last) / 1000);
+  play.last = now;
+  const q = state.queue;
+  if (!state.paused && state.speed !== 0) {
+    while (q.length && q[0].meta) { applyMeta(q.shift().meta); play.t = null; play.shown = null; }
+    if (q.length) {
+      // Frames of the current game: q[0..n).
+      let n = 0;
+      while (n < q.length && !q[n].meta) n++;
+      const end = q[n - 1].t;
+      if (play.t == null || play.t < q[0].t) play.t = q[0].t;
+      const target = state.speed > 0 ? state.speed : Math.max(0.5, (end - play.t) / SMOOTH_S);
+      play.rate += (target - play.rate) * Math.min(1, dt * 2);
+      play.t = Math.min(end, play.t + play.rate * dt);
+      while (n > 1 && q[1].t <= play.t) { q.shift(); n--; }
+      const a = q[0], b = n > 1 ? q[1] : null;
+      if (play.shown !== a) { play.shown = a; renderFrame(a); updateQueueUI(); }
+      renderMap(lerpFrame(a, b, b ? (play.t - a.t) / Math.max(1e-6, b.t - a.t) : 0));
+      // The game's last frame is shown and the next game is waiting: move on.
+      if (!b && n < q.length) { q.shift(); updateQueueUI(); }
+    }
+  }
+  requestAnimationFrame(pump);
+}
+requestAnimationFrame(pump);
+</script>
+</body>
+</html>
