@@ -27,6 +27,8 @@ fn main() {
     let maps: u64 = arg(&args, "--maps", 64);
     let bot: f32 = arg(&args, "--bot", 0.5);
     let seed: u64 = arg(&args, "--seed", 1);
+    let cap_min: f32 = arg(&args, "--cap-min", 0.0);
+    aoe_rl::envs::fight::CAP.store((cap_min * 60.0 * 30.0) as u64, std::sync::atomic::Ordering::Relaxed);
     let model_out: String = arg(&args, "--model-out", "target/fight_model".to_string());
     let csv_out: String = arg(&args, "--csv-out", "target/train_fight.csv".to_string());
     let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("AOE1/data2/empires.dat");

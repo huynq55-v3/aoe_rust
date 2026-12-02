@@ -154,3 +154,48 @@ fn captured_ruins_switch_to_the_owners_player_coloured_sprite() {
     assert_eq!(st.artifact_graphic(UnitKind::Artifact, 0, true), 12);
     assert_eq!(st.artifact_graphic(UnitKind::Artifact, 0, false), 11);
 }
+
+#[test]
+fn an_owned_artifact_walks_where_it_is_sent() {
+    let Some(dat) = dat() else { return };
+    let mut w = world(&dat, 5);
+    let at = open_spot(&w, w.p1_spawn + Vec2::new(4.0, 4.0));
+    let art = w.spawn_entity(PlayerId::GAIA, UnitKind::Artifact, at, 0, 1.0, (0, 0));
+    for _ in 0..6 {
+        w.step(&[]);
+    }
+    assert_eq!(w.entity(art).unwrap().owner, PlayerId::PLAYER1);
+    let to = open_spot(&w, at + Vec2::new(-8.0, 6.0));
+    w.step(&[(PlayerId::PLAYER1, Command::Move { units: vec![art], target: to })]);
+    for _ in 0..30 * 30 {
+        w.step(&[]);
+    }
+    let e = w.entity(art).unwrap();
+    assert!(e.pos.distance(to) < 1.5, "artifact at {} instead of {to}", e.pos);
+}
+
+#[test]
+fn a_map_artifact_walks_once_taken() {
+    let Some(dat) = dat() else { return };
+    let mut w = (0..40).map(|s| world(&dat, s)).find(|w| w.artifact_count > 0).unwrap();
+    let i = w.entities.iter().position(|e| e.kind == UnitKind::Artifact).unwrap();
+    let (art, at) = (w.entities[i].id, w.entities[i].pos);
+    // A villager next to it takes it on first sight.
+    let vil = w.entities.iter().find(|e| e.owner == PlayerId::PLAYER1 && e.kind == UnitKind::Villager).unwrap().id;
+    let near = at + Vec2::new(1.0, 0.0);
+    w.step(&[(PlayerId::PLAYER1, Command::Move { units: vec![vil], target: near })]);
+    for _ in 0..30 * 120 {
+        w.step(&[]);
+        if w.entity(art).unwrap().owner == PlayerId::PLAYER1 {
+            break;
+        }
+    }
+    assert_eq!(w.entity(art).unwrap().owner, PlayerId::PLAYER1);
+    let to = open_spot(&w, at + Vec2::new(-6.0, 6.0));
+    w.step(&[(PlayerId::PLAYER1, Command::Move { units: vec![art], target: to })]);
+    for _ in 0..30 * 30 {
+        w.step(&[]);
+    }
+    let e = w.entity(art).unwrap();
+    assert!(e.pos.distance(to) < 1.5, "artifact at {} instead of {to}", e.pos);
+}

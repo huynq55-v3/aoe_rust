@@ -1,7 +1,7 @@
 //! `ĐánhNhau1`: two Shang sides on a Tiny map, Stone Age locked, play until one side has
 //! nothing left (the engine's standard defeat: no finished building or unit) or the cap
-//! (a draw). Reward: +1 win, −1 loss, 0 draw, plus potential shaping on the networth
-//! difference (paid back at the end, so the total is the result).
+//! (a draw). Reward: +1 win, −1 loss, 0 draw, plus potential shaping on the networth and
+//! villager-count differences (paid back at the end, so the total is the result).
 //!
 //! The policy commands each unit on its own (`docs/RL_DESIGN.md` §7.0g): `Hold`, `Move` to a
 //! cell, `Click` (right-click) an entity of the list, build (House, Storage Pit, Granary,
@@ -27,10 +27,20 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const SIDES: usize = 2;
-/// Game length cap (frames): 30 game minutes.
-pub const CAP: u64 = 30 * 60 * 30;
+/// Time scale of the clock feature (frames): 30 game minutes.
+const TIME_SCALE: u64 = 30 * 60 * 30;
+/// Game length cap in frames; 0 = none (a game lasts until one side is wiped out).
+/// `train_fight --cap-min N` sets it.
+pub static CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn capped(tick: u64) -> bool {
+    let c = CAP.load(std::sync::atomic::Ordering::Relaxed);
+    c > 0 && tick >= c
+}
 /// Shaping weight: reward units per 1000 networth of difference.
 pub const NW_SHAPE: f32 = 0.5;
+/// Shaping weight per villager of difference (killing an enemy villager pays this at once).
+pub const VIL_SHAPE: f32 = 0.05;
 
 pub const K: usize = 64;
 pub const F: usize = 32;
@@ -229,6 +239,13 @@ impl Side {
                         ask.push((e.id, Why::Reask));
                     }
                 }
+                // A taken artifact walks like a unit (it only moves or stays).
+                UnitKind::Artifact => {
+                    let idle = matches!(e.state, EntityState::Idle);
+                    if since(&self.asked, e.id, if idle { IDLE_AGAIN } else { MIL_AGAIN }) {
+                        ask.push((e.id, if idle { Why::Idle } else { Why::Reask }));
+                    }
+                }
                 UnitKind::TownCenter | UnitKind::Barracks => {
                     if e.is_completed && e.train_queue_len == 0 && since(&self.asked, e.id, PROD_AGAIN) {
                         ask.push((e.id, Why::Prod));
@@ -375,6 +392,12 @@ impl Side {
                     m[Verb::Gazelle as usize] = r.is_some() || h.is_some();
                 }
             }
+            UnitKind::Artifact => {
+                m[Verb::Keep as usize] = why == Why::Reask;
+                m[Verb::Move as usize] = true;
+                let mv = N_VERBS + K;
+                m[mv..mv + CELLS].iter_mut().for_each(|x| *x = true);
+            }
             _ => return None,
         }
         let choices = m[..N_VERBS].iter().filter(|&&x| x).count();
@@ -419,7 +442,7 @@ impl Side {
             p.pop as f32 / 50.0,
             p.pop_cap as f32 / 50.0,
             (p.pop >= p.pop_cap) as u8 as f32,
-            w.tick as f32 / CAP as f32,
+            w.tick as f32 / TIME_SCALE as f32,
             count(UnitKind::Villager) / 30.0,
             count(UnitKind::Clubman) / 30.0,
             count(UnitKind::House) / 10.0,
@@ -590,7 +613,8 @@ impl Side {
 
     fn phi(&self, w: &World) -> f32 {
         let enemy = side_player(1 - (self.player.0 as usize - 1));
-        NW_SHAPE * (networth(w, self.player) - networth(w, enemy)) / 1000.0
+        let vils = |p: PlayerId| w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::Villager && !e.is_dying() && e.hp > 0.0).count() as f32;
+        NW_SHAPE * (networth(w, self.player) - networth(w, enemy)) / 1000.0 + VIL_SHAPE * (vils(self.player) - vils(enemy))
     }
 
     /// Reward since the last call; the end part once the game is over.
@@ -743,7 +767,7 @@ impl Game {
                     prof[4] += t2.elapsed().as_secs_f64();
                 });
             }
-            let over = self.w.winner.is_some() || self.w.tick >= CAP;
+            let over = self.w.winner.is_some() || capped(self.w.tick);
             if self.stream.is_some() && (self.w.tick % 30 == 0 || over) {
                 if over {
                     let t = self.w.tick / 30;
@@ -999,7 +1023,7 @@ impl AsyncFightEnv {
                     first = false;
                     self.rx.recv().expect("fight worker exited")
                 } else if n < target && ready.len() < min_batch && in_flight > 0 && t.elapsed() < wait {
-                    match self.rx.recv_timeout(wait - t.elapsed()) {
+                    match self.rx.recv_timeout(wait.saturating_sub(t.elapsed())) {
                         Ok(m) => m,
                         Err(mpsc::RecvTimeoutError::Timeout) => break,
                         Err(e) => panic!("fight worker: {e}"),
@@ -1108,6 +1132,33 @@ mod tests {
         }
         eprintln!("4 min: questions {asks:?}, shaping {sum:?}");
         assert!(asks.iter().all(|&a| a > 20), "{asks:?}");
+    }
+
+    #[test]
+    fn a_taken_artifact_is_asked_and_walks() {
+        let mut w = start(4, None);
+        let p1 = side_player(0);
+        let at = w.entities.iter().find(|e| e.owner == p1 && e.kind == UnitKind::TownCenter).unwrap().pos + Vec2::new(3.0, 3.0);
+        let art = w.spawn_entity(p1, UnitKind::Artifact, at, 0, 1.0, (0, 0));
+        let mut g = Game::new(w, 4, Opponent::Bot);
+        let (mut o, mut m) = (vec![0.0; OBS], vec![false; MASK]);
+        let mut asked = 0;
+        while g.w.tick < 30 * 60 {
+            g.obs(&mut o, &mut m);
+            let me = g.sides[g.cur].q.as_ref().map(|q| q.0);
+            let a = if me == Some(art) {
+                asked += 1;
+                assert!(m[Verb::Move as usize] && !m[Verb::Click as usize]);
+                // Somewhere else on the map each time.
+                UnitAction { verb: Verb::Move as usize, slot: 0, cell: (asked * 37) % CELLS }
+            } else {
+                UnitAction { verb: Verb::Hold as usize, slot: 0, cell: 0 }
+            };
+            g.act(a);
+        }
+        let now = g.w.entity(art).unwrap().pos;
+        assert!(asked > 2, "artifact asked {asked} times");
+        assert!(now.distance(at) > 3.0, "artifact still at {now} (from {at})");
     }
 
     #[test]

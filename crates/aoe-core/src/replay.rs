@@ -64,17 +64,26 @@ impl<'a> Player<'a> {
     /// Steps `w` once with the recorded commands of its tick. `Err(tick)` when the state
     /// differs from the recorded digest (the replay diverged).
     pub fn step(&mut self, w: &mut World) -> Result<(), u64> {
+        self.rep.step(w, &mut self.next)
+    }
+}
+
+impl Replay {
+    /// Steps `w` once with the commands recorded for its tick; `next` is the index of the
+    /// first command not played yet (start at 0). `Err(tick)` when the state differs from
+    /// the recorded digest.
+    pub fn step(&self, w: &mut World, next: &mut usize) -> Result<(), u64> {
         let mut c = Vec::new();
-        while self.next < self.rep.cmds.len() && self.rep.cmds[self.next].0 <= w.tick {
-            let (t, p, cmd) = &self.rep.cmds[self.next];
+        while *next < self.cmds.len() && self.cmds[*next].0 <= w.tick {
+            let (t, p, cmd) = &self.cmds[*next];
             if *t == w.tick {
                 c.push((*p, cmd.clone()));
             }
-            self.next += 1;
+            *next += 1;
         }
         w.step(&c);
-        match self.rep.digests.binary_search_by_key(&w.tick, |d| d.0) {
-            Ok(i) if self.rep.digests[i].1 != w.state_digest() => Err(w.tick),
+        match self.digests.binary_search_by_key(&w.tick, |d| d.0) {
+            Ok(i) if self.digests[i].1 != w.state_digest() => Err(w.tick),
             _ => Ok(()),
         }
     }

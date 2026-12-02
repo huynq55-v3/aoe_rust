@@ -108,6 +108,10 @@ pub struct AoeApp {
     tps_display: f32,
     tps_timer: f32,
     status_notice: Option<(String, f32)>,
+    /// `--watch`: the trainer's latest game (from the poller) and the one being played.
+    watch_latest: Option<crate::watch::Latest>,
+    watching: Option<crate::watch::Watching>,
+    watch_env: usize,
 }
 
 impl AoeApp {
@@ -117,6 +121,7 @@ impl AoeApp {
         lobby_config: GameConfig,
         quick_start: bool,
         start_fullscreen: bool,
+        watch: Option<crate::watch::WatchCfg>,
     ) -> Self {
         if let Some(render_state) = &cc.wgpu_render_state {
             let renderer =
@@ -188,7 +193,76 @@ impl AoeApp {
             tps_display: 30.0,
             tps_timer: 0.0,
             status_notice: None,
+            watch_env: watch.as_ref().map_or(0, |w| w.env),
+            watch_latest: watch.as_ref().map(crate::watch::start_poller),
+            watching: None,
         }
+    }
+
+    /// Loads the newest game when none is playing, or a while after the current one ended.
+    fn watch_poll(&mut self, raw_dt: f32) {
+        let Some(latest) = &self.watch_latest else { return };
+        if let Some(w) = &mut self.watching
+            && w.next >= w.rep.cmds.len()
+            && self.world.tick >= w.rep.ticks
+        {
+            w.done_for += raw_dt;
+        }
+        let ready = self.watching.as_ref().is_none_or(|w| self.world.tick >= w.rep.ticks && w.done_for > 4.0);
+        if !ready {
+            return;
+        }
+        let newer = {
+            let l = latest.lock().unwrap();
+            l.as_ref().filter(|r| self.watching.as_ref().is_none_or(|w| w.rep.game_id != r.game_id)).cloned()
+        };
+        if let Some(rep) = newer {
+            let speed = self.game_speed;
+            self.start_match_from_config(rep.config.clone());
+            self.ais.clear();
+            if self.watching.is_some() {
+                self.game_speed = speed;
+            }
+            self.set_notice(format!("Ván {} của env {}", rep.game_id, self.watch_env));
+            self.watching = Some(crate::watch::Watching { rep, next: 0, diverged: None, done_for: 0.0 });
+        }
+    }
+
+    fn draw_watch_overlay(&self, ctx: &egui::Context) {
+        if self.watch_latest.is_none() {
+            return;
+        }
+        let text = match &self.watching {
+            None => format!("Đang chờ ván đầu tiên từ trainer (env {})…", self.watch_env),
+            Some(w) => {
+                let (t, end) = (self.world.tick / 30, w.rep.ticks / 30);
+                let mut s = format!(
+                    "Xem env {} · ván {} · {}:{:02} / {}:{:02} · {}",
+                    self.watch_env,
+                    w.rep.game_id,
+                    t / 60,
+                    t % 60,
+                    end / 60,
+                    end % 60,
+                    w.rep.note
+                );
+                if let Some(d) = w.diverged {
+                    s += &format!(" · LỆCH với trainer từ tick {d} (khác code/DAT?)");
+                }
+                if self.world.tick >= w.rep.ticks {
+                    s += " · hết ván, đang chờ ván mới";
+                }
+                s
+            }
+        };
+        egui::Area::new(egui::Id::new("watch_overlay"))
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 36.0])
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 170))
+                    .inner_margin(6.0)
+                    .show(ui, |ui| ui.label(egui::RichText::new(text).color(Color32::from_rgb(253, 224, 71))));
+            });
     }
 
     fn start_match_from_config(&mut self, cfg: GameConfig) {
@@ -2439,6 +2513,7 @@ impl AoeApp {
     fn draw_bottom_bar(&mut self, ctx: &egui::Context, viewport: Rect) {
         egui::TopBottomPanel::bottom("aoe_bottom_hud")
             .exact_height(HUD_H)
+            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin { left: 8, right: 0, top: 6, bottom: 0 }))
             .show(ctx, |ui| {
                 let ctx = ui.ctx().clone();
                 ui.horizontal(|ui| {
@@ -2701,7 +2776,8 @@ impl AoeApp {
 
                     ui.separator();
 
-                    ui.vertical(|ui| {
+                    // Minimap flush with the bottom of the screen (bottom-up column).
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
                         self.update_and_draw_minimap(ui, &ctx, viewport);
                     });
                 });
@@ -2863,6 +2939,36 @@ impl AoeApp {
         self.icon(ctx, icons::TECH, ic as usize)
     }
     fn step_simulation(&mut self, raw_dt: f32) {
+        if self.watch_latest.is_some() {
+            // Watching: only the recorded commands move the world (the viewer's are dropped).
+            self.pending_commands.clear();
+            if let Some(w) = &mut self.watching
+                && !self.paused
+                && self.world.tick < w.rep.ticks
+            {
+                self.sim_accumulator += raw_dt * self.game_speed;
+                let tick_dt = self.world.step_seconds();
+                let mut steps = 0;
+                while self.sim_accumulator >= tick_dt && steps < 64 && self.world.tick < w.rep.ticks {
+                    if let Err(t) = w.rep.step(&mut self.world, &mut w.next) {
+                        w.diverged.get_or_insert(t);
+                    }
+                    self.sim_accumulator -= tick_dt;
+                    self.tps_counter += 1;
+                    steps += 1;
+                }
+                if steps == 64 && self.sim_accumulator > tick_dt * 2.0 {
+                    self.sim_accumulator = 0.0;
+                }
+            }
+            self.tps_timer += raw_dt;
+            if self.tps_timer >= 0.5 {
+                self.tps_display = self.tps_counter as f32 / self.tps_timer;
+                self.tps_counter = 0;
+                self.tps_timer = 0.0;
+            }
+            return;
+        }
         if !self.paused && self.world.winner.is_none() {
             self.sim_accumulator += raw_dt * self.game_speed;
             let tick_dt = self.world.step_seconds();
@@ -2923,9 +3029,11 @@ impl eframe::App for AoeApp {
         }
         self.target_flashes.retain(|f| f.ttl > 0.0);
 
+        self.watch_poll(raw_dt);
         self.handle_keyboard(ctx, raw_dt);
 
         self.draw_top_bar(ctx);
+        self.draw_watch_overlay(ctx);
 
         let avail = ctx.available_rect();
         let est_viewport = Rect::from_min_max(
@@ -2947,7 +3055,7 @@ impl eframe::App for AoeApp {
                 self.render_world(ui, viewport, alpha);
             });
 
-        if let Some(winner) = self.world.winner {
+        if let Some(winner) = self.world.winner.filter(|_| self.watch_latest.is_none()) {
             egui::Window::new("Match Finished")
                 .collapsible(false)
                 .resizable(false)

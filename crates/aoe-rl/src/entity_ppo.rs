@@ -377,6 +377,10 @@ impl EntityPpo {
                 let ent_v = (v_p * v_safe).sum_dim(1).neg().reshape([b]);
                 let ent_k = (k_lp.exp() * k_safe).sum_dim(1).neg().reshape([b]);
                 let ent_c = (c_lp.exp() * c_safe).sum_dim(2).neg().reshape([b, dm.nsp]);
+                // Sub-head entropies scaled to at most 1 (by ln of their size): unscaled, a verb
+                // with a 256-cell head would earn ~5.5 nats of bonus just for being picked.
+                let ent_k = ent_k / (dm.k as f32).ln();
+                let ent_c = ent_c / (cells as f32).ln();
                 let ent = (ent_v + w_k * ent_k + (w_c * ent_c).sum_dim(1).reshape([b])).mean();
                 let loss = pl.clone() + vl.clone() * self.cfg.vf_coef - ent.clone() * self.cfg.ent_coef;
 

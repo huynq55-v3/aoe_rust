@@ -3,6 +3,7 @@ mod atlas;
 mod icons;
 mod iso;
 mod renderer;
+mod watch;
 
 use aoe_assets::AoeAssets;
 use aoe_core::{
@@ -19,6 +20,7 @@ struct CliArgs {
     quick_start: bool,
     verify_assets: bool,
     windowed: bool,
+    watch: Option<watch::WatchCfg>,
 }
 
 fn parse_args() -> CliArgs {
@@ -37,6 +39,7 @@ fn parse_args() -> CliArgs {
         quick_start: false,
         verify_assets: false,
         windowed: false,
+        watch: None,
     };
 
     let mut it = std::env::args().skip(1);
@@ -65,6 +68,21 @@ fn parse_args() -> CliArgs {
                         133..=160 => MapSize::Large,
                         _ => MapSize::Huge,
                     });
+                }
+            }
+            "--watch" => {
+                let addr = it.next().filter(|v| !v.starts_with("--")).unwrap_or_else(|| "127.0.0.1:8765".to_string());
+                let env = args.watch.as_ref().map_or(0, |w| w.env);
+                args.watch = Some(watch::WatchCfg { addr, env });
+            }
+            "--env" => {
+                if let Some(v) = it.next()
+                    && let Ok(e) = v.parse()
+                {
+                    match &mut args.watch {
+                        Some(w) => w.env = e,
+                        None => args.watch = Some(watch::WatchCfg { addr: "127.0.0.1:8765".to_string(), env: e }),
+                    }
                 }
             }
             "--quick-start" => args.quick_start = true,
@@ -314,7 +332,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
-    let quick_start = args.quick_start;
+    if let Some(w) = &args.watch {
+        println!("watching the trainer at {} (env {})", w.addr, w.env);
+        // Until the first game arrives: a small map.
+        config.map_size = MapSize::Tiny;
+    }
+    let quick_start = args.quick_start || args.watch.is_some();
+    let watch = args.watch;
     eframe::run_native(
         "Age of Empires I: Rise of Rome (Rust)",
         native_options,
@@ -325,6 +349,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 config,
                 quick_start,
                 start_fullscreen,
+                watch,
             )))
         }),
     )?;

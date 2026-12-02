@@ -1265,7 +1265,7 @@ impl AsyncAgeEnv {
                     first = false;
                     self.req_rx.recv().expect("async age worker exited unexpectedly")
                 } else if collected < target_samples && ready.len() < min_batch && in_flight > 0 && t_first.elapsed() < wait {
-                    match self.req_rx.recv_timeout(wait - t_first.elapsed()) {
+                    match self.req_rx.recv_timeout(wait.saturating_sub(t_first.elapsed())) {
                         Ok(m) => m,
                         Err(mpsc::RecvTimeoutError::Timeout) => break,
                         Err(mpsc::RecvTimeoutError::Disconnected) => panic!("async age worker disconnected"),

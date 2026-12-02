@@ -194,9 +194,9 @@ pub fn angle_to_slp_facet_hysteresis(
 }
 
 /// Computes normalized 2:1 isometric diamond edge-pan direction when pointer crosses any edge.
-/// Strip along the bottom of the map view (above the HUD) where the pointer pans the map
-/// down; over the HUD itself the map never pans.
-pub const BOTTOM_PAN_STRIP: f32 = 24.0;
+/// Strip along the bottom edge of the screen (under the HUD) where the pointer pans the map
+/// down; elsewhere over the HUD the map never pans.
+pub const BOTTOM_PAN_STRIP: f32 = 8.0;
 
 pub fn diamond_edge_pan_dir(
     pos: Pos2,
@@ -205,13 +205,15 @@ pub fn diamond_edge_pan_dir(
     block_bottom: bool,
     block_right: bool,
 ) -> Option<Vec2> {
-    if pos.y > viewport.max.y {
+    // Down pans at the bottom edge of the screen (under the HUD), like the top edge;
+    // elsewhere over the HUD nothing pans.
+    let on_bottom = !block_bottom && pos.y >= screen.max.y - BOTTOM_PAN_STRIP;
+    if pos.y > viewport.max.y && !on_bottom {
         return None;
     }
     let on_left = pos.x <= screen.min.x + 22.0;
     let on_right = !block_right && pos.x >= screen.max.x - 22.0;
     let on_top = pos.y <= viewport.min.y + 8.0;
-    let on_bottom = !block_bottom && pos.y >= viewport.max.y - BOTTOM_PAN_STRIP;
     if !(on_left || on_right || on_top || on_bottom) {
         return None;
     }
@@ -275,22 +277,25 @@ mod tests {
         let dir_l = diamond_edge_pan_dir(left_mid, viewport, screen, false, false).unwrap();
         assert!((dir_l.x + 1.0).abs() < 1e-4 && dir_l.y.abs() < 1e-4);
 
-        let bot_right = Pos2::new(screen.max.x, viewport.max.y);
+        let bot_right = Pos2::new(screen.max.x, screen.max.y);
         let dir_se = diamond_edge_pan_dir(bot_right, viewport, screen, false, false).unwrap();
         let want_se = Vec2::new(2.0, 1.0).normalize();
         assert!(dir_se.distance(want_se) < 1e-4, "got {dir_se:?}");
 
-        let bot_mid = Pos2::new(viewport.center().x, viewport.max.y);
+        let bot_mid = Pos2::new(viewport.center().x, screen.max.y);
         assert_eq!(
             diamond_edge_pan_dir(bot_mid, viewport, screen, true, false),
             None
         );
 
-        // The map's bottom strip pans down; the HUD below it never pans.
-        let strip = Pos2::new(viewport.center().x, viewport.max.y - BOTTOM_PAN_STRIP * 0.5);
+        // The screen's bottom edge (under the HUD) pans down; the map's bottom and the rest
+        // of the HUD do not.
+        let strip = Pos2::new(viewport.center().x, screen.max.y - BOTTOM_PAN_STRIP * 0.5);
         let d = diamond_edge_pan_dir(strip, viewport, screen, false, false).unwrap();
         assert!(d.y > 0.99, "got {d:?}");
-        let above = Pos2::new(viewport.center().x, viewport.max.y - BOTTOM_PAN_STRIP - 4.0);
+        let map_bottom = Pos2::new(viewport.center().x, viewport.max.y - 2.0);
+        assert_eq!(diamond_edge_pan_dir(map_bottom, viewport, screen, false, false), None);
+        let above = Pos2::new(viewport.center().x, screen.max.y - BOTTOM_PAN_STRIP - 4.0);
         assert_eq!(diamond_edge_pan_dir(above, viewport, screen, false, false), None);
         let hud = Pos2::new(viewport.center().x, viewport.max.y + 2.0);
         assert_eq!(diamond_edge_pan_dir(hud, viewport, screen, false, false), None);
