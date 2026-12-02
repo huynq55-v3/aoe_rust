@@ -165,6 +165,9 @@ pub struct EntityPpo {
     dev: Device,
     plain: Device,
     pub rng: Rng,
+    /// Epsilon exploration on the verb head: the policy is `(1 − ε)·π + ε·uniform` over the
+    /// legal verbs, in sampling and in the PPO ratio alike (so it stays on-policy).
+    pub eps: f32,
 }
 
 struct Batch {
@@ -189,7 +192,7 @@ impl EntityPpo {
             .with_grad_clipping(Some(burn::optim::grad_clipping::GradientClippingConfig::Norm(cfg.max_grad_norm)))
             .init();
         let rng = Rng::new(cfg.seed);
-        Self { cfg, dims, heads, model: Some(model), optim, dev: ad, plain: dev, rng }
+        Self { cfg, dims, heads, model: Some(model), optim, dev: ad, plain: dev, rng, eps: 0.0 }
     }
 
     pub fn model(&self) -> &EntityPolicy {
@@ -247,10 +250,17 @@ impl EntityPpo {
     }
 
     /// Log-probs of the three heads: `(verb [B, V], pointer [B, K], cells [B, NSP, G*G], value [B])`.
-    fn log_probs(m: &EntityPolicy, t: Batch) -> (Tensor<2>, Tensor<2>, Tensor<3>, Tensor<1>, Batch) {
+    fn log_probs(m: &EntityPolicy, t: Batch, eps: f32) -> (Tensor<2>, Tensor<2>, Tensor<3>, Tensor<1>, Batch) {
         let (v_lg, k_lg, c_lg, val) = m.forward(t.sc.clone(), t.pr.clone(), t.ent.clone(), t.pad.clone(), t.grid.clone());
         let [b, nsp, cells] = c_lg.dims();
-        let v_lp = masked_log_softmax(v_lg, t.inv_v.clone());
+        let mut v_lp = masked_log_softmax(v_lg, t.inv_v.clone());
+        if eps > 0.0 {
+            // Mix with the uniform over legal verbs; illegal verbs stay at ~0.
+            let legal = t.inv_v.clone().bool_not().float();
+            let n = legal.clone().sum_dim(1).clamp_min(1.0);
+            let mix = v_lp.exp() * (1.0 - eps) + legal / n * eps + 1e-12;
+            v_lp = mix.log().mask_fill(t.inv_v.clone(), -1e9);
+        }
         let k_lp = masked_log_softmax(k_lg, t.inv_k.clone());
         let c_lp = masked_log_softmax(c_lg.reshape([b * nsp, cells]), t.inv_c.clone().reshape([b * nsp, cells])).reshape([b, nsp, cells]);
         (v_lp, k_lp, c_lp, val, t)
@@ -269,7 +279,7 @@ impl EntityPpo {
         let dm = self.dims;
         let b = obs.len() / dm.obs();
         let t = self.batch(obs, mask, b, &self.plain);
-        let (v_lp, k_lp, c_lp, val, _) = Self::log_probs(&self.model().valid(), t);
+        let (v_lp, k_lp, c_lp, val, _) = Self::log_probs(&self.model().valid(), t, self.eps);
         let v_lp = v_lp.into_data().try_to_vec::<f32>().unwrap();
         let k_lp = k_lp.into_data().try_to_vec::<f32>().unwrap();
         let c_lp = c_lp.into_data().try_to_vec::<f32>().unwrap();
@@ -363,7 +373,7 @@ impl EntityPpo {
                 let a = f1(chunk.iter().map(|&i| (adv[i] - mean) / std).collect());
                 let rt = f1(chunk.iter().map(|&i| ret[i]).collect());
 
-                let (v_lp, k_lp, c_lp, v, t) = Self::log_probs(self.model(), t);
+                let (v_lp, k_lp, c_lp, v, t) = Self::log_probs(self.model(), t, self.eps);
                 let v_safe = v_lp.clone().mask_fill(t.inv_v.clone(), 0.0);
                 let k_safe = k_lp.clone().mask_fill(t.inv_k.clone(), 0.0);
                 let c_safe = c_lp.clone().mask_fill(t.inv_c.clone(), 0.0);
@@ -422,7 +432,8 @@ impl EntityPpo {
                 let a: Vec<&UnitAction> = chunk.iter().map(|&i| &acts[i]).collect();
                 let (tv, tk, tc, use_k, use_c) = self.taken(&a, &self.dev);
                 let rt = Tensor::<1>::from_data(TensorData::new(chunk.iter().map(|&i| ret[i]).collect::<Vec<_>>(), [b]), &self.dev);
-                let (v_lp, k_lp, c_lp, v, t) = Self::log_probs(self.model(), t);
+                // Behaviour cloning fits the policy itself, without the exploration mix.
+                let (v_lp, k_lp, c_lp, v, t) = Self::log_probs(self.model(), t, 0.0);
                 let pred: Vec<i64> = v_lp.clone().argmax(1).into_data().iter::<i64>().collect();
                 hit += chunk.iter().zip(&pred).filter(|&(&i, &p)| p as usize == acts[i].verb).count();
                 tot += b;
@@ -469,6 +480,21 @@ mod tests {
             mask.extend(m);
         }
         (obs, mask)
+    }
+
+    #[test]
+    fn epsilon_gives_every_legal_verb_its_share() {
+        let dims = Dims { s: 2, p: 1, k: 3, f: 2, c: 1, g: 2, v: 4, nsp: 1 };
+        let heads = Heads { pointer: vec![false; 4], cell: vec![None; 4] };
+        let mut ppo = EntityPpo::new(PpoConfig { hidden: 8, ..Default::default() }, dims, heads, Device::flex());
+        ppo.eps = 0.2;
+        let obs = vec![0.3; dims.obs()];
+        let mut mask = vec![true; dims.mask()];
+        mask[3] = false;
+        let (_, _, _, probs) = ppo.act_probs(&obs, &mask, false);
+        assert!((probs.iter().sum::<f32>() - 1.0).abs() < 1e-4, "{probs:?}");
+        assert!(probs[..3].iter().all(|&p| p >= 0.2 / 3.0 - 1e-5), "{probs:?}");
+        assert!(probs[3] < 1e-6, "{probs:?}");
     }
 
     #[test]

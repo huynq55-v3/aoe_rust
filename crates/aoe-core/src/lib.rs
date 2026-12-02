@@ -7,6 +7,7 @@ pub mod pathfinding;
 pub mod replay;
 pub mod prof;
 pub mod rmm;
+pub mod score;
 pub mod sim;
 pub mod tech;
 pub mod types;

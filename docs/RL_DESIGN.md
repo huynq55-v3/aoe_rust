@@ -1005,41 +1005,47 @@ Không có lệnh "đi theo": gộp quân là nhiều con cùng nhận lệnh đ
 6. AI đánh với các bot.
 7. Self-play có league.
 
-### 7.0h ĐánhNhau1: 2 phe Shang đánh nhau ở đời 1 (người dùng chốt 2026-12-02)
+### 7.0h ĐánhNhau1: 2 phe Shang đánh nhau, mở mọi đời (người dùng chốt 2026-12-02)
 
 **Vì sao đổi hướng:** tài nguyên trên bản đồ có hạn, nên phe chiếm được nhiều tài nguyên hơn và đánh tốt hơn sẽ thắng; lên đời sớm không quyết định thắng thua. Vì vậy bỏ mục tiêu lên đời nhanh, cho hai phe đánh nhau luôn.
 
 **Luật ván** (`envs/fight.rs`):
-- Map Tiny, hai phe Shang, khóa ở đời 1 bằng `GameConfig::max_age` (lệnh lên đời và research công nghệ lên đời đều bị chặn).
+- Map Tiny, hai phe Shang. Ban đầu khóa ở đời 1; từ 2026-12-02 (người dùng: "bỏ khóa đời đá") mở mọi đời, AI tự học lúc nào lên đời và nâng cấp gì.
 - Thắng như AoE thật: phe kia không còn quân hay nhà hoàn chỉnh nào (`world.winner`, đúng theo decomp).
-- Hết 30 phút game thì hòa.
-- Reward: +1 thắng, −1 thua, 0 hòa. Cộng thêm shaping theo hiệu số networth (hệ số 0,5 cho mỗi 1000 networth chênh lệch), trả lại ở cuối ván nên tổng reward đúng bằng kết quả.
+- Không giới hạn thời gian (người dùng: 30 phút là ít). `train_fight --cap-min N` đặt lại giới hạn; hết giờ thì hòa.
+- Reward: +1 thắng, −1 thua, 0 hòa. Cộng thêm shaping theo hiệu số networth (0,5 cho mỗi 1000 chênh lệch), hiệu số dân (0,05 mỗi con) và hiệu số **điểm game** (0,3 cho mỗi 100 điểm, từ 2026-12-02), trả lại ở cuối ván nên tổng reward đúng bằng kết quả (potential-based shaping với γ = 1).
+- Điểm game (`aoe_core::score`) theo đúng bản gốc: các mục `TRIBE_World::new_game` đăng ký (`tworld.cpp:876-900`), tính lại mỗi giây theo luật của `RGE_Victory_Conditions` (`victory.cpp:1206-1339`). Gồm quân sự (giết/2, phá nhà, giết trừ mất, đạo quân lớn nhất +25), kinh tế (vàng/100, cống/60, đỉnh số dân, nhiều dân nhất +25, % bản đồ khám phá/3, khám phá nhiều nhất +25), tôn giáo, công nghệ (2 điểm mỗi công nghệ, nhiều nhất +50, lên Đồng / Sắt đầu tiên +25 mỗi mốc), sống sót +100. Đây là con số màn hình Thành tựu và Timeline hiển thị.
+- Networth tính cả phần đã đầu tư: móng nhà, quân trong hàng đợi, đồ dân đang mang, và giá các công nghệ đã nghiên cứu hoặc đang nghiên cứu (kể cả lên đời). Nhờ vậy tiêu tiền chỉ đổi dạng tài sản, không bị phạt; trước đây thiếu phần này nên AI sụp về `Hold`.
 
 **Lệnh cho từng con:**
 
 | Đơn vị | Lệnh |
 |---|---|
-| Dân | `Hold`, `Move` tới ô, `Click` (chuột phải) vào một vật thể trong danh sách, xây House / Storage Pit / Granary / Barracks lên ô, săn hươu (script cũ), `Keep` (giữ việc đang làm) |
-| Lính chùy | `Hold`, `Move`, `Click`, `Keep` |
-| TC | Ra dân hoặc chờ |
-| Barracks | Ra lính chùy hoặc chờ |
+| Dân | `Hold`, `Move` tới ô, `Click` (chuột phải) vào một vật thể trong danh sách, xây một trong 13 loại nhà (`BUILD_KINDS`: House, Storage Pit, Granary, Barracks, Archery Range, Stable, Market, Farm, Watch Tower, Academy, Government Center, Siege Workshop, Temple) lên ô, săn hươu (script cũ), `Keep` (giữ việc đang làm) |
+| Quân (mọi loại, kể cả Priest) | `Hold`, `Move`, `Click`, `Keep` |
+| Artifact đã chiếm | `Hold`, `Move`, `Keep` |
+| Nhà sản xuất / nghiên cứu (TC, Barracks, Range, Stable, Academy, Siege Workshop, Temple, Storage Pit, Granary, Market, Government Center) | Ra một trong 19 loại quân (`TRAIN_KINDS`), nghiên cứu một trong 77 công nghệ (`TECHS`, gồm lên đời 101–103), hoặc chờ |
+
+- Lệnh được đánh số cố định: 5 lệnh lõi, rồi xây, ra quân, nghiên cứu (114 lệnh, 14 lệnh không gian). Mask chỉ theo luật engine (`can_build`, `trainable_at`, `research_blocker`, đủ tiền, còn chỗ dân số), không có luật chiến thuật.
 
 - Chuột phải được đổi thành lệnh engine theo mục tiêu:
   - tài nguyên (cây, bụi quả, mỏ, xác thú, thú sống): dân thu hoạch / săn;
   - địch: tấn công;
-  - nhà mình chưa xong hoặc bị hỏng: xây tiếp hoặc sửa.
+  - nhà mình chưa xong hoặc bị hỏng: xây tiếp hoặc sửa;
+  - ruộng của mình: dân làm ruộng;
+  - Priest nhấn vào địch: cải đạo (engine tự đổi).
 
 **Khi nào một đơn vị được hỏi:**
 - Lúc rảnh (đứng yên).
 - Sau mỗi lần nộp đồ.
 - Khi bị đánh.
 - Theo hẹn giờ: lính mỗi 5 giây, dân mỗi 30 giây.
-- TC hoặc Barracks khi hàng đợi trống.
+- Nhà sản xuất / nghiên cứu khi hàng đợi trống.
 - Câu hỏi chỉ có một lựa chọn thì bỏ qua.
 
 **Obs** (từ belief có sương mù của phe đó):
-- 24 số vô hướng.
-- 64 vật thể × 32 đặc trưng. Ô 0 là đơn vị đang được hỏi; sau đó tới quân/nhà của mình, của địch, rồi tài nguyên, mỗi nhóm xếp gần trước.
+- 24 số vô hướng, cộng đời hiện tại (one-hot 4) và 77 cờ "đã nghiên cứu" theo `TECHS`.
+- 64 vật thể × 61 đặc trưng (one-hot theo `UnitKind`, cộng cờ xác thú). Ô 0 là đơn vị đang được hỏi; sau đó tới quân/nhà của mình, của địch, rồi tài nguyên, mỗi nhóm xếp gần trước.
 - Lưới 8 kênh × 16×16.
 - Critic được xem thêm networth thật của hai phe; actor không thấy.
 

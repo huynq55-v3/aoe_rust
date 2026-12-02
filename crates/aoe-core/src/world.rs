@@ -362,6 +362,9 @@ pub struct PlayerState {
     /// Bookkeeping for RL rewards and evaluation. Written only, never read by game logic.
     #[serde(default)]
     pub stats: PlayerStats,
+    /// The game score (`victory_conditions` point entries), updated once a second.
+    #[serde(default)]
+    pub score: crate::score::Score,
 }
 
 /// Per-player counters (RL rewards / evaluation). Not part of the original game; game
@@ -420,6 +423,7 @@ impl PlayerState {
             update_time: 0.0,
             defeated: false,
             stats: PlayerStats::default(),
+            score: crate::score::Score::default(),
         }
     }
 
@@ -442,6 +446,7 @@ impl PlayerState {
             update_time: 0.0,
             defeated: false,
             stats: PlayerStats::default(),
+            score: crate::score::Score::default(),
         }
     }
 }
@@ -6588,10 +6593,12 @@ impl World {
     /// team with players still in the game wins.
     fn check_winner(&mut self) {
         let dt = self.clock.dt;
+        let mut second = false;
         for pi in 1..self.players.len() {
             self.players[pi].update_time += dt;
             while self.players[pi].update_time > 1.0 {
                 self.players[pi].update_time -= 1.0;
+                second = true;
                 if self.players[pi].defeated {
                     continue;
                 }
@@ -6608,6 +6615,9 @@ impl World {
                     self.players[pi].defeated = true;
                 }
             }
+        }
+        if second {
+            self.update_scores();
         }
         if !self.had_opposing_teams {
             return;

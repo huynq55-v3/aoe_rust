@@ -1,13 +1,15 @@
-//! `ĐánhNhau1`: two Shang sides on a Tiny map, Stone Age locked, play until one side has
+//! `ĐánhNhau1`: two Shang sides on a Tiny map, every age open, play until one side has
 //! nothing left (the engine's standard defeat: no finished building or unit) or the cap
-//! (a draw). Reward: +1 win, −1 loss, 0 draw, plus potential shaping on the networth and
-//! villager-count differences (paid back at the end, so the total is the result).
+//! (a draw, only with `--cap-min`). Reward: +1 win, −1 loss, 0 draw, plus potential shaping on the
+//! networth, villager-count and game-score differences (paid back at the end, so the total is
+//! the result).
 //!
 //! The policy commands each unit on its own (`docs/RL_DESIGN.md` §7.0g): `Hold`, `Move` to a
-//! cell, `Click` (right-click) an entity of the list, build (House, Storage Pit, Granary,
-//! Barracks) on a cell, hunt gazelles (the existing script), train at the TC / Barracks, or
-//! `Keep` the current job. A unit is asked when it goes idle, after a drop-off, when hit, on
-//! a timer, and a TC / Barracks when its queue is empty. The actor sees only its side's
+//! cell, `Click` (right-click) an entity of the list, build any building of `BUILD_KINDS` on a
+//! cell, hunt gazelles (the existing script), or `Keep` the current job; a building trains any
+//! unit of `TRAIN_KINDS` or researches any tech of `TECHS` (ages included) the engine allows
+//! there. A unit is asked when it goes idle, after a drop-off, when hit, on a timer, and a
+//! building when its queue is empty. The actor sees only its side's
 //! fog-honest belief; the critic also gets both sides' true networth.
 
 use crate::entity_ppo::{Dims, EntityPpo, EntityRollout, F_VALID, Heads, UnitAction};
@@ -18,7 +20,7 @@ use crate::skills::gazelle::{GazelleHunt, HuntWay, herd};
 use crate::skills::{Belief, Cmds, Ctx, EmitStats, Skill};
 use crate::stream::{FrameInfo, StreamHub};
 use crate::vecenv::Episode;
-use aoe_core::{Age, CivChoice, CivId, Command, Entity, EntityId, EntityState, FogState, MapSize, PlayerId, ScriptedAi, UnitKind, World};
+use aoe_core::{CivChoice, CivId, Command, Entity, EntityId, EntityState, FogState, MapSize, PlayerId, ScriptedAi, UnitKind, World};
 use glam::Vec2;
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
@@ -41,48 +43,151 @@ fn capped(tick: u64) -> bool {
 pub const NW_SHAPE: f32 = 0.5;
 /// Shaping weight per villager of difference (killing an enemy villager pays this at once).
 pub const VIL_SHAPE: f32 = 0.05;
+/// Shaping weight per 100 points of game-score difference (`aoe_core::score`: military,
+/// economy, religion, technology, survival — what the achievements screen and timeline show).
+pub const SCORE_SHAPE: f32 = 0.3;
 
 pub const K: usize = 64;
-pub const F: usize = 32;
+/// Per-entity features: 17 numbers, a one-hot over `UnitKind::ALL`, a carcass flag.
+pub const F: usize = 17 + UnitKind::ALL.len() + 1;
 pub const G: usize = 16;
 pub const CELLS: usize = G * G;
 pub const GC: usize = 8;
-pub const S: usize = 24;
+/// Scalars: 24 base, the age (one-hot), the techs of `TECHS` done.
+pub const S: usize = 24 + 4 + TECHS.len();
 pub const P: usize = 4;
 
+/// The fixed verbs; builds, trains and researches follow at `BUILD_BASE`, `TRAIN_BASE`,
+/// `RESEARCH_BASE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Verb {
     Hold,
     Move,
     Click,
-    House,
-    Pit,
-    Granary,
-    Barracks,
     Gazelle,
-    TrainVil,
-    TrainClub,
     Keep,
 }
 
-pub const N_VERBS: usize = 11;
-pub const VERBS: [Verb; N_VERBS] =
-    [Verb::Hold, Verb::Move, Verb::Click, Verb::House, Verb::Pit, Verb::Granary, Verb::Barracks, Verb::Gazelle, Verb::TrainVil, Verb::TrainClub, Verb::Keep];
-pub const VERB_NAMES: [&str; N_VERBS] = ["hold", "move", "click", "house", "pit", "granary", "barracks", "gazelle", "vil", "club", "keep"];
-/// Spatial verbs in cell-head order.
-const SPATIAL: [Verb; 5] = [Verb::Move, Verb::House, Verb::Pit, Verb::Granary, Verb::Barracks];
-const BUILDS: [(Verb, UnitKind); 4] = [(Verb::House, UnitKind::House), (Verb::Pit, UnitKind::StoragePit), (Verb::Granary, UnitKind::Granary), (Verb::Barracks, UnitKind::Barracks)];
+/// Buildings a villager can place (walls, docks and wonders left out).
+pub const BUILD_KINDS: [UnitKind; 13] = [
+    UnitKind::House,
+    UnitKind::StoragePit,
+    UnitKind::Granary,
+    UnitKind::Barracks,
+    UnitKind::ArcheryRange,
+    UnitKind::Stable,
+    UnitKind::Market,
+    UnitKind::Farm,
+    UnitKind::WatchTower,
+    UnitKind::Academy,
+    UnitKind::GovernmentCenter,
+    UnitKind::SiegeWorkshop,
+    UnitKind::Temple,
+];
+/// Units a building can train (each at the building the engine says).
+pub const TRAIN_KINDS: [UnitKind; 19] = [
+    UnitKind::Villager,
+    UnitKind::Clubman,
+    UnitKind::Axeman,
+    UnitKind::Slinger,
+    UnitKind::ShortSwordsman,
+    UnitKind::Bowman,
+    UnitKind::ImprovedBowman,
+    UnitKind::ChariotArcher,
+    UnitKind::HorseArcher,
+    UnitKind::ElephantArcher,
+    UnitKind::Scout,
+    UnitKind::Chariot,
+    UnitKind::Cavalry,
+    UnitKind::WarElephant,
+    UnitKind::Camel,
+    UnitKind::Hoplite,
+    UnitKind::StoneThrower,
+    UnitKind::Ballista,
+    UnitKind::Priest,
+];
+/// DAT techs researched at a building (ages 101–103 at the TC); naval and the nameless
+/// Academy techs left out. The engine (`research_blocker`) says which are open.
+pub const TECHS: [u16; 77] = [
+    101, 102, 103, // Town Center: ages
+    63, 64, 65, 66, 77, // Barracks
+    38, 56, 57, 59, 60, 61, // Archery Range
+    68, 69, 70, 71, 78, 125, 126, // Stable
+    73, 79, // Academy
+    27, 36, 54, 58, // Siege Workshop
+    18, 19, 20, 21, 22, 23, 24, 119, 120, // Temple
+    40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 117, 122, // Storage Pit
+    2, 11, 12, 13, 14, 15, 16, // Granary
+    28, 30, 31, 32, 80, 81, 107, 108, 109, 110, 111, // Market
+    34, 35, 37, 106, 112, 113, 114, 121, // Government Center
+];
+const N_CORE: usize = 5;
+pub const BUILD_BASE: usize = N_CORE;
+pub const TRAIN_BASE: usize = BUILD_BASE + BUILD_KINDS.len();
+pub const RESEARCH_BASE: usize = TRAIN_BASE + TRAIN_KINDS.len();
+pub const N_VERBS: usize = RESEARCH_BASE + TECHS.len();
+/// Spatial verbs: Move, then one per building of `BUILD_KINDS` (cell-head order).
+const N_SPATIAL: usize = 1 + BUILD_KINDS.len();
 
-pub const DIMS: Dims = Dims { s: S, p: P, k: K, f: F, c: GC, g: G, v: N_VERBS, nsp: SPATIAL.len() };
+pub fn train_verb(k: UnitKind) -> usize {
+    TRAIN_BASE + TRAIN_KINDS.iter().position(|&x| x == k).expect("not a trained kind")
+}
+
+pub fn build_verb(k: UnitKind) -> usize {
+    BUILD_BASE + BUILD_KINDS.iter().position(|&x| x == k).expect("not a built kind")
+}
+
+pub fn research_verb(tech: u16) -> usize {
+    RESEARCH_BASE + TECHS.iter().position(|&x| x == tech).expect("not a listed tech")
+}
+
+/// A short name for verb `v` (logs).
+pub fn verb_name(v: usize) -> String {
+    const CORE: [&str; N_CORE] = ["hold", "move", "click", "gazelle", "keep"];
+    if v < BUILD_BASE {
+        CORE[v].to_string()
+    } else if v < TRAIN_BASE {
+        format!("build {:?}", BUILD_KINDS[v - BUILD_BASE])
+    } else if v < RESEARCH_BASE {
+        format!("train {:?}", TRAIN_KINDS[v - TRAIN_BASE])
+    } else {
+        format!("tech {}", TECHS[v - RESEARCH_BASE])
+    }
+}
+
+pub const DIMS: Dims = Dims { s: S, p: P, k: K, f: F, c: GC, g: G, v: N_VERBS, nsp: N_SPATIAL };
 pub const OBS: usize = S + P + K * F + GC * CELLS;
-pub const MASK: usize = N_VERBS + K + SPATIAL.len() * CELLS;
+pub const MASK: usize = N_VERBS + K + N_SPATIAL * CELLS;
 
 pub fn heads() -> Heads {
     Heads {
-        pointer: VERBS.iter().map(|&v| v == Verb::Click).collect(),
-        cell: VERBS.iter().map(|&v| SPATIAL.iter().position(|&s| s == v)).collect(),
+        pointer: (0..N_VERBS).map(|v| v == Verb::Click as usize).collect(),
+        cell: (0..N_VERBS)
+            .map(|v| match v {
+                v if v == Verb::Move as usize => Some(0),
+                v if (BUILD_BASE..TRAIN_BASE).contains(&v) => Some(1 + v - BUILD_BASE),
+                _ => None,
+            })
+            .collect(),
     }
+}
+
+/// At most this many buildings of a kind.
+fn build_cap(k: UnitKind) -> usize {
+    match k {
+        UnitKind::StoragePit | UnitKind::Granary | UnitKind::Barracks => 3,
+        UnitKind::ArcheryRange | UnitKind::Stable | UnitKind::Academy | UnitKind::SiegeWorkshop | UnitKind::Temple => 2,
+        UnitKind::Market | UnitKind::GovernmentCenter => 1,
+        UnitKind::WatchTower => 8,
+        UnitKind::Farm => 16,
+        _ => usize::MAX,
+    }
+}
+
+/// Buildings that are asked what to train or research.
+fn producer(k: UnitKind) -> bool {
+    k.is_building() && !matches!(k, UnitKind::House | UnitKind::Farm | UnitKind::WatchTower | UnitKind::Wall)
 }
 
 /// Frames between event checks, and the minimum gaps before asking a unit again.
@@ -94,15 +199,12 @@ const VIL_AGAIN: u64 = 900;
 const PROD_AGAIN: u64 = 30;
 /// Build masks are recomputed at most this often (frames).
 const BUILD_MASK_EVERY: u64 = 60;
-const MAX_PITS: usize = 4;
-const MAX_GRANARIES: usize = 3;
-const MAX_BARRACKS: usize = 3;
 /// Gazelles hunted only within this many tiles of a meat drop.
 const GAZELLE_FAR: f32 = 32.0;
 
 pub fn start(seed: u64, dat: Option<&aoe_assets::DatFile>) -> World {
     let mut cfg = aoe_env::scenario::two_side_config(MapSize::Tiny, 1, 1, seed);
-    cfg.max_age = Some(Age::Stone);
+    cfg.max_age = None;
     for s in &mut cfg.players {
         s.civ = CivChoice::Fixed(CivId::Shang);
     }
@@ -123,6 +225,13 @@ pub fn networth(w: &World, p: PlayerId) -> f32 {
         c.food + c.wood + c.gold + c.stone
     };
     let mut nw = r.food + r.wood + r.gold + r.stone;
+    // Techs paid for (researching or done): research only changes the resources' form.
+    for t in 0..w.techs().len() {
+        if w.tech_state(p, t) >= aoe_core::tech::tech_state::RESEARCHING {
+            let c = w.tech_cost(t);
+            nw += c.food + c.wood + c.gold + c.stone;
+        }
+    }
     for e in w.entities.iter().filter(|e| e.owner == p && !e.is_dying() && e.hp > 0.0) {
         nw += cost(e.kind) + e.carry_amount;
         for j in &e.train_queue {
@@ -167,7 +276,7 @@ pub struct Side {
     last_carry: HashMap<EntityId, f32>,
     /// The open question: unit, why, entity slots, mask.
     q: Option<(EntityId, Why, Vec<Slot>, Vec<bool>)>,
-    build_masks: [Vec<bool>; 4],
+    build_masks: [Vec<bool>; BUILD_KINDS.len()],
     build_masks_at: Option<u64>,
     last: Option<f32>,
     /// +1 win, −1 loss, 0 draw, once the game is over.
@@ -223,7 +332,7 @@ impl Side {
                 continue;
             }
             match e.kind {
-                UnitKind::Villager | UnitKind::Clubman => {
+                k if k.is_mobile() && !k.is_artifact() && !k.is_wildlife() => {
                     if self.hunting(e.id) {
                         continue;
                     }
@@ -235,7 +344,7 @@ impl Side {
                         ask.push((e.id, Why::Idle));
                     } else if !idle && (dropped || hit && since(&self.asked, e.id, HIT_AGAIN)) {
                         ask.push((e.id, Why::Reask));
-                    } else if !idle && since(&self.asked, e.id, if e.kind == UnitKind::Clubman { MIL_AGAIN } else { VIL_AGAIN }) {
+                    } else if !idle && since(&self.asked, e.id, if e.kind == UnitKind::Villager { VIL_AGAIN } else { MIL_AGAIN }) {
                         ask.push((e.id, Why::Reask));
                     }
                 }
@@ -246,7 +355,7 @@ impl Side {
                         ask.push((e.id, if idle { Why::Idle } else { Why::Reask }));
                     }
                 }
-                UnitKind::TownCenter | UnitKind::Barracks => {
+                k if producer(k) => {
                     if e.is_completed && e.train_queue_len == 0 && since(&self.asked, e.id, PROD_AGAIN) {
                         ask.push((e.id, Why::Prod));
                     }
@@ -293,17 +402,12 @@ impl Side {
         let count = |k: UnitKind| self.belief.own_buildings().filter(|e| e.kind == k).count();
         let (mw, mh) = (self.belief.width, self.belief.height);
         let reach = crate::skills::age::cell_reach(mw, mh);
-        for (i, &(_, kind)) in BUILDS.iter().enumerate() {
-            let cap = match kind {
-                UnitKind::StoragePit => MAX_PITS,
-                UnitKind::Granary => MAX_GRANARIES,
-                UnitKind::Barracks => MAX_BARRACKS,
-                _ => usize::MAX,
-            };
+        for (i, &kind) in BUILD_KINDS.iter().enumerate() {
             let afford = self.belief.resources_stock.can_afford(w.unit_cost(self.player, kind));
             let m = &mut self.build_masks[i];
             m.iter_mut().for_each(|x| *x = false);
-            if !afford || count(kind) >= cap {
+            // Cheap checks first: the cell scan is the costly part.
+            if !afford || count(kind) >= build_cap(kind) || w.can_build(self.player, kind).is_err() {
                 continue;
             }
             for c in 0..CELLS {
@@ -362,11 +466,22 @@ impl Side {
         let room = p.pop < p.pop_cap;
         m[Verb::Hold as usize] = true;
         match e.kind {
-            UnitKind::TownCenter | UnitKind::Barracks => {
-                let (verb, kind) = if e.kind == UnitKind::TownCenter { (Verb::TrainVil, UnitKind::Villager) } else { (Verb::TrainClub, UnitKind::Clubman) };
-                m[verb as usize] = room && e.train_queue_len == 0 && self.belief.resources_stock.can_afford(w.unit_cost(self.player, kind));
+            k if producer(k) => {
+                if !e.is_completed || e.train_queue_len > 0 {
+                    return None;
+                }
+                let can = w.trainable_at(self.player, k);
+                for (i, &u) in TRAIN_KINDS.iter().enumerate() {
+                    m[TRAIN_BASE + i] = room && can.contains(&u) && self.belief.resources_stock.can_afford(w.unit_cost(self.player, u));
+                }
+                // Without a DAT tech tree there is nothing to research.
+                if w.has_tech_tree() {
+                    for (i, &t) in TECHS.iter().enumerate() {
+                        m[RESEARCH_BASE + i] = (t as usize) < w.techs().len() && w.research_blocker(self.player, me, t as usize).is_none();
+                    }
+                }
             }
-            UnitKind::Villager | UnitKind::Clubman => {
+            k if k.is_mobile() && !k.is_artifact() && !k.is_wildlife() => {
                 let vil = e.kind == UnitKind::Villager;
                 m[Verb::Keep as usize] = why == Why::Reask;
                 m[Verb::Move as usize] = true;
@@ -376,17 +491,18 @@ impl Side {
                     let ok = match s.owner {
                         1 => true,
                         2 => s.live || vil && !matches!(s.kind, UnitKind::Gazelle | UnitKind::Elephant | UnitKind::Lion) || vil && s.carcass,
-                        _ => vil && (!s.completed || s.damaged) && s.kind.is_building(),
+                        // Own: a foundation or a damaged building to work on, a farm to tend.
+                        _ => vil && s.kind.is_building() && (!s.completed || s.damaged || s.kind == UnitKind::Farm),
                     };
                     m[N_VERBS + j] = ok;
                 }
                 m[Verb::Click as usize] = m[N_VERBS + 1..N_VERBS + K].iter().any(|&x| x);
                 if vil {
                     self.refresh_build_masks(w);
-                    for (i, &(verb, _)) in BUILDS.iter().enumerate() {
+                    for i in 0..BUILD_KINDS.len() {
                         let off = N_VERBS + K + (i + 1) * CELLS;
                         m[off..off + CELLS].copy_from_slice(&self.build_masks[i]);
-                        m[verb as usize] = self.build_masks[i].iter().any(|&x| x);
+                        m[BUILD_BASE + i] = self.build_masks[i].iter().any(|&x| x);
                     }
                     let (r, h) = self.gazelle_option();
                     m[Verb::Gazelle as usize] = r.is_some() || h.is_some();
@@ -460,7 +576,11 @@ impl Side {
             (*why == Why::Reask) as u8 as f32,
             b.unexplored_fraction(),
         ];
-        o[..S].copy_from_slice(&sc);
+        o[..sc.len()].copy_from_slice(&sc);
+        o[sc.len() + (p.age as usize).min(3)] = 1.0;
+        for (i, &t) in TECHS.iter().enumerate() {
+            o[sc.len() + 4 + i] = (w.tech_state(self.player, t as usize) == aoe_core::tech::tech_state::DONE) as u8 as f32;
+        }
         let enemy = side_player(1 - (self.player.0 as usize - 1));
         let (nw_me, nw_en) = (networth(w, self.player), networth(w, enemy));
         let army = w.entities.iter().filter(|e| e.owner == enemy && e.kind == UnitKind::Clubman && !e.is_dying()).count();
@@ -502,25 +622,8 @@ impl Side {
             row[14] = idle;
             row[15] = seen;
             row[16] = vis;
-            let k = match s.kind {
-                UnitKind::Villager => 0,
-                UnitKind::Clubman => 1,
-                k if k.is_mobile() && !matches!(k, UnitKind::Gazelle | UnitKind::Elephant | UnitKind::Lion) => 2,
-                UnitKind::TownCenter => 3,
-                UnitKind::House => 4,
-                UnitKind::Barracks => 5,
-                UnitKind::Granary => 6,
-                UnitKind::StoragePit => 7,
-                UnitKind::Tree => 9,
-                UnitKind::BerryBush => 10,
-                UnitKind::GoldMine | UnitKind::StoneMine => 11,
-                _ if s.carcass => 14,
-                UnitKind::Gazelle => 12,
-                UnitKind::Elephant => 13,
-                UnitKind::Lion => 15,
-                _ => 8,
-            };
-            row[17 + k.min(14)] = 1.0;
+            row[17 + UnitKind::ALL.iter().position(|&k| k == s.kind).unwrap_or(0)] = 1.0;
+            row[F - 1] = s.carcass as u8 as f32;
         }
         // Grid: own units, own buildings, enemy units, enemy buildings, trees, food, explored, me.
         let g0 = S + P + K * F;
@@ -564,10 +667,31 @@ impl Side {
         let Some((me, _, slots, _)) = self.q.take() else { return };
         self.steps += 1;
         self.verb_hist[a.verb] += 1;
-        let verb = VERBS[a.verb];
         let pl = self.player;
         let at = |c: usize| crate::skills::age::cell_center(w.map.width, w.map.height, c);
-        let cmd = match verb {
+        let cmd = if a.verb >= RESEARCH_BASE {
+            Some(Command::Research { building: me, tech: TECHS[a.verb - RESEARCH_BASE] })
+        } else if a.verb >= TRAIN_BASE {
+            Some(Command::Train { building: me, kind: TRAIN_KINDS[a.verb - TRAIN_BASE] })
+        } else if a.verb >= BUILD_BASE {
+            let kind = BUILD_KINDS[a.verb - BUILD_BASE];
+            let from = self.belief.own_entity(me).map_or(Vec2::ZERO, |e| e.pos);
+            let reach = crate::skills::age::cell_reach(w.map.width, w.map.height);
+            // The cell's mask may be up to BUILD_MASK_EVERY frames old: re-check placement.
+            self.build_masks_at = None;
+            spot_for_building(w, &self.belief, kind, at(a.cell), reach, from, true).map(|tile| Command::Build { builders: vec![me], kind, tile })
+        } else {
+            self.core_answer(w, me, &slots, a)
+        };
+        if let Some(c) = cmd {
+            self.cmds.push((pl, c));
+        }
+    }
+
+    fn core_answer(&mut self, w: &World, me: EntityId, slots: &[Slot], a: UnitAction) -> Option<Command> {
+        let at = |c: usize| crate::skills::age::cell_center(w.map.width, w.map.height, c);
+        let verb = [Verb::Hold, Verb::Move, Verb::Click, Verb::Gazelle, Verb::Keep][a.verb];
+        match verb {
             Verb::Hold => {
                 let is_bld = self.belief.own_entity(me).is_some_and(|e| e.kind.is_building());
                 (!is_bld).then(|| Command::Stop { units: vec![me] })
@@ -575,6 +699,7 @@ impl Side {
             Verb::Keep => None,
             Verb::Move => Some(Command::Move { units: vec![me], target: at(a.cell) }),
             Verb::Click => slots.get(a.slot).map(|s| match s.owner {
+                0 if s.kind == UnitKind::Farm && s.completed && !s.damaged => Command::Gather { units: vec![me], target: s.id },
                 0 => Command::RepairOrBuild { builders: vec![me], target: s.id },
                 1 => Command::AttackUnit { units: vec![me], target: s.id },
                 _ => {
@@ -582,14 +707,6 @@ impl Side {
                     if vil { Command::Gather { units: vec![me], target: s.id } } else { Command::AttackUnit { units: vec![me], target: s.id } }
                 }
             }),
-            Verb::House | Verb::Pit | Verb::Granary | Verb::Barracks => {
-                let kind = BUILDS.iter().find(|b| b.0 == verb).unwrap().1;
-                let from = self.belief.own_entity(me).map_or(Vec2::ZERO, |e| e.pos);
-                let reach = crate::skills::age::cell_reach(w.map.width, w.map.height);
-                // The cell's mask may be up to BUILD_MASK_EVERY frames old: re-check placement.
-                self.build_masks_at = None;
-                spot_for_building(w, &self.belief, kind, at(a.cell), reach, from, true).map(|tile| Command::Build { builders: vec![me], kind, tile })
-            }
             Verb::Gazelle => {
                 match self.gazelle_option() {
                     (Some(i), _) => self.gz[i].join(&self.belief, me),
@@ -603,18 +720,15 @@ impl Side {
                 }
                 None
             }
-            Verb::TrainVil => Some(Command::Train { building: me, kind: UnitKind::Villager }),
-            Verb::TrainClub => Some(Command::Train { building: me, kind: UnitKind::Clubman }),
-        };
-        if let Some(c) = cmd {
-            self.cmds.push((pl, c));
         }
     }
 
     fn phi(&self, w: &World) -> f32 {
         let enemy = side_player(1 - (self.player.0 as usize - 1));
         let vils = |p: PlayerId| w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::Villager && !e.is_dying() && e.hp > 0.0).count() as f32;
-        NW_SHAPE * (networth(w, self.player) - networth(w, enemy)) / 1000.0 + VIL_SHAPE * (vils(self.player) - vils(enemy))
+        NW_SHAPE * (networth(w, self.player) - networth(w, enemy)) / 1000.0
+            + VIL_SHAPE * (vils(self.player) - vils(enemy))
+            + SCORE_SHAPE * (w.score(self.player) - w.score(enemy)) as f32 / 100.0
     }
 
     /// Reward since the last call; the end part once the game is over.
@@ -965,7 +1079,7 @@ impl AsyncFightEnv {
     }
 
     pub fn take_verbs(&mut self) -> [u64; N_VERBS] {
-        std::mem::take(&mut self.verbs)
+        std::mem::replace(&mut self.verbs, [0; N_VERBS])
     }
 
     fn handle(&mut self, msg: Msg, buf: &mut [Traj], n: &mut usize, eps: &mut Vec<Episode>) -> Option<Ask> {
@@ -1134,6 +1248,64 @@ mod tests {
         assert!(asks.iter().all(|&a| a > 20), "{asks:?}");
     }
 
+    fn test_dat() -> Option<aoe_assets::DatFile> {
+        let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("AOE1/data2/empires.dat");
+        path.exists().then(|| aoe_assets::DatFile::load_file(&path).unwrap())
+    }
+
+    /// With the DAT: a side that is rich builds a Granary and a Storage Pit, advances to the
+    /// Tool Age and researches there; paying for research leaves networth unchanged.
+    #[test]
+    fn a_rich_side_ages_up_and_researches() {
+        let Some(dat) = test_dat() else { return };
+        let mut w = start(5, Some(&dat));
+        for p in [side_player(0), side_player(1)] {
+            let r = &mut w.player_mut(p).resources;
+            (r.food, r.wood, r.gold, r.stone) = (3000.0, 3000.0, 3000.0, 3000.0);
+        }
+        let mut g = Game::new(w, 5, Opponent::Bot);
+        let (mut o, mut m) = (vec![0.0; OBS], vec![false; MASK]);
+        let ages = research_verb(101);
+        let tool_techs = [research_verb(46), research_verb(63), research_verb(40)];
+        let mut researched = 0;
+        while g.w.tick < 30 * 60 * 12 && !g.done {
+            g.obs(&mut o, &mut m);
+            let have = |k: UnitKind| g.sides[0].belief.own_buildings().any(|e| e.kind == k);
+            let first_cell = |v: usize, m: &[bool]| {
+                let off = N_VERBS + K + (1 + v - BUILD_BASE) * CELLS;
+                (0..CELLS).find(|&c| m[off + c]).unwrap_or(0)
+            };
+            let a = if m[ages] {
+                UnitAction { verb: ages, ..Default::default() }
+            } else if let Some(&v) = tool_techs.iter().find(|&&v| m[v]) {
+                researched += 1;
+                let before = networth(&g.w, side_player(0));
+                let act = UnitAction { verb: v, ..Default::default() };
+                g.act(act);
+                let after = networth(&g.w, side_player(0));
+                // The step that started the research also moved other units: allow carried food.
+                assert!((after - before).abs() < 40.0, "research changed networth {before} -> {after}");
+                continue;
+            } else if let Some(k) = [UnitKind::Granary, UnitKind::StoragePit].into_iter().find(|&k| !have(k) && m[build_verb(k)]) {
+                UnitAction { verb: build_verb(k), slot: 0, cell: first_cell(build_verb(k), &m) }
+            } else if m[Verb::Keep as usize] {
+                UnitAction { verb: Verb::Keep as usize, ..Default::default() }
+            } else {
+                UnitAction { verb: Verb::Hold as usize, ..Default::default() }
+            };
+            g.act(a);
+        }
+        let st = |t: usize| g.w.tech_state(side_player(0), t);
+        eprintln!("tick {} age {:?} techs 101:{} 46:{} 63:{} 40:{}", g.w.tick, g.w.player(side_player(0)).age, st(101), st(46), st(63), st(40));
+        let sc = &g.w.player(side_player(0)).score;
+        let groups: Vec<i32> = (0..5).map(|k| sc.group(k)).collect();
+        eprintln!("score {} by group {groups:?}", sc.total);
+        // Two techs at 2 points each, plus the most techs (50): the other side researched nothing.
+        assert!(sc.group(aoe_core::score::TECHNOLOGY) >= 54, "technology score {}", sc.group(aoe_core::score::TECHNOLOGY));
+        assert_eq!(st(101), aoe_core::tech::tech_state::DONE, "no Tool Age");
+        assert!(researched >= 2, "researched {researched} Tool Age techs");
+    }
+
     #[test]
     fn a_taken_artifact_is_asked_and_walks() {
         let mut w = start(4, None);
@@ -1197,14 +1369,18 @@ mod tests {
         let mut ppo = EntityPpo::new(cfg, DIMS, heads(), Device::flex());
         let mut env = AsyncFightEnv::new(2, vec![1, 2], 0.0, 5, None, None);
         let mut eps = Vec::new();
-        for _ in 0..2 {
+        // Per slot over all rollouts: which side answers first in one rollout is timing.
+        let mut lens = [0usize; 2 * SIDES];
+        for _ in 0..3 {
             let (r, _) = env.collect(&mut ppo, 60, 2, 1000, &mut eps);
             assert_eq!(r.env_lens.len(), 2 * SIDES);
-            assert!(r.env_lens.iter().all(|&l| l > 0), "{:?}", r.env_lens);
+            assert_eq!(r.env_lens.iter().sum::<usize>(), r.rew.len());
+            r.env_lens.iter().enumerate().for_each(|(i, &l)| lens[i] += l);
             assert_eq!(r.obs.len(), r.rew.len() * OBS);
             let st = ppo.update(&r);
             assert!(st.policy_loss.is_finite() && st.value_loss.is_finite());
         }
+        assert!(lens.iter().all(|&l| l > 0), "{lens:?}");
     }
 }
 
@@ -1223,8 +1399,8 @@ mod bench {
             while !g.done && g.w.tick < 30 * 60 * 6 {
                 g.obs(&mut o, &mut m);
                 let gaia = |j: usize| o[S + P + j * F + 8] > 0.5;
-                let a = if m[Verb::TrainVil as usize] {
-                    UnitAction { verb: Verb::TrainVil as usize, ..Default::default() }
+                let a = if m[train_verb(UnitKind::Villager)] {
+                    UnitAction { verb: train_verb(UnitKind::Villager), ..Default::default() }
                 } else if m[Verb::Keep as usize] {
                     UnitAction { verb: Verb::Keep as usize, ..Default::default() }
                 } else if let Some(j) = (1..K).find(|&j| m[N_VERBS + j] && gaia(j) && o[S + P + j * F + 17 + 9] > 0.5) {

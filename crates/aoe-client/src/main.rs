@@ -42,7 +42,7 @@ fn parse_args() -> CliArgs {
         watch: None,
     };
 
-    let mut it = std::env::args().skip(1);
+    let mut it = std::env::args().skip(1).peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--assets" => {
@@ -71,7 +71,8 @@ fn parse_args() -> CliArgs {
                 }
             }
             "--watch" => {
-                let addr = it.next().filter(|v| !v.starts_with("--")).unwrap_or_else(|| "127.0.0.1:8765".to_string());
+                // The address is optional: leave a following flag (`--watch --env 1`) unread.
+                let addr = it.next_if(|v| !v.starts_with("--")).unwrap_or_else(|| "127.0.0.1:8765".to_string());
                 let env = args.watch.as_ref().map_or(0, |w| w.env);
                 args.watch = Some(watch::WatchCfg { addr, env });
             }

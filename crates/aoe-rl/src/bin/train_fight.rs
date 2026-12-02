@@ -1,14 +1,16 @@
-//! PPO for `ĐánhNhau1` (`envs::fight`): two Shang sides, Stone Age, kill everything to win.
+//! PPO for `ĐánhNhau1` (`envs::fight`): two Shang sides, every age open, kill everything to win.
 //!
 //! `cargo run --release -p aoe-rl --bin train_fight -- --minutes 600 --envs 16 --bot 0.5`
 //! - `--bot F`: share of games against the engine's `ScriptedAi` (the rest is self-play).
 //! - `--load PATH`: start from a saved model (`.bpk`).
+//! - `--eps E`: epsilon exploration on the verb head (default 0.05): a share E of the choice is
+//!   uniform over the legal verbs.
 //! - `--stream PORT`: live page on http://127.0.0.1:PORT/ (8 games, P1's view).
 //! Writes the model after every update (`--model-out`, default `target/fight_model`) and a
 //! CSV log (`--csv-out`, default `target/train_fight.csv`).
 
 use aoe_rl::entity_ppo::EntityPpo;
-use aoe_rl::envs::fight::{AsyncFightEnv, DIMS, N_VERBS, VERB_NAMES, heads};
+use aoe_rl::envs::fight::{AsyncFightEnv, DIMS, N_VERBS, heads, verb_name};
 use aoe_rl::ppo::PpoConfig;
 use aoe_rl::vecenv::Episode;
 use burn::module::Module;
@@ -48,6 +50,8 @@ fn main() {
         ..Default::default()
     };
     let mut ppo = EntityPpo::new(cfg, DIMS, heads(), Device::flex());
+    ppo.eps = arg(&args, "--eps", 0.05f32);
+    println!("epsilon (verb head) {}", ppo.eps);
     if let Some(i) = args.iter().position(|a| a == "--load") {
         let p = args[i + 1].trim_end_matches(".bpk").to_string();
         let m = ppo.model().clone().load_file(&p);
@@ -102,7 +106,7 @@ fn main() {
         if upd == 1 || upd % 5 == 0 {
             let v = env.take_verbs();
             let tot = v.iter().sum::<u64>().max(1) as f32;
-            let mix: Vec<String> = (0..N_VERBS).filter(|&i| v[i] > 0).map(|i| format!("{} {:.0}%", VERB_NAMES[i], v[i] as f32 / tot * 100.0)).collect();
+            let mix: Vec<String> = (0..N_VERBS).filter(|&i| v[i] > 0).map(|i| format!("{} {:.0}%", verb_name(i), v[i] as f32 / tot * 100.0)).collect();
             println!(
                 "{:>6.1} min upd {upd:>4} {samples:>8} samples {:>5} games | last50 win {win:.2} loss {loss:.2} draw {draw:.2} len {len:.1} min | ent {:.3} kl {:.4} clip {:.3} ev {:.2} | wait {:.1}s infer {:.1}s (b={:.1}) ppo {ppo_s:.1}s | {}",
                 t0.elapsed().as_secs_f64() / 60.0,

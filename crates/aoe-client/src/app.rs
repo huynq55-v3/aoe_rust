@@ -246,6 +246,8 @@ impl AoeApp {
                     end % 60,
                     w.rep.note
                 );
+                let sc = |p: u8| self.world.player(PlayerId(p)).score.total;
+                s += &format!(" · điểm {} – {}", sc(1), sc(2));
                 if let Some(d) = w.diverged {
                     s += &format!(" · LỆCH với trainer từ tick {d} (khác code/DAT?)");
                 }
@@ -2513,7 +2515,6 @@ impl AoeApp {
     fn draw_bottom_bar(&mut self, ctx: &egui::Context, viewport: Rect) {
         egui::TopBottomPanel::bottom("aoe_bottom_hud")
             .exact_height(HUD_H)
-            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin { left: 8, right: 0, top: 6, bottom: 0 }))
             .show(ctx, |ui| {
                 let ctx = ui.ctx().clone();
                 ui.horizontal(|ui| {
@@ -2776,8 +2777,7 @@ impl AoeApp {
 
                     ui.separator();
 
-                    // Minimap flush with the bottom of the screen (bottom-up column).
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
+                    ui.vertical(|ui| {
                         self.update_and_draw_minimap(ui, &ctx, viewport);
                     });
                 });

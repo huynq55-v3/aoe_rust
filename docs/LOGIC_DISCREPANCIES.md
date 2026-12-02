@@ -1339,3 +1339,21 @@ every civ.
 - **Attack-move (engine command).** Each time a unit goes for a new enemy, that is a new
   attack (`TRIBE_Combat_Object::attack`): a missile unit gives the target's owner a flare.
   Wildlife never makes one, since no animal has a missile.
+
+## Game score (2026-12-02)
+
+- `aoe_core::score` registers the standard-game point entries of `TRIBE_World::new_game`
+  (`tworld.cpp:876-900`) and re-evaluates them once a second with the five rules of
+  `RGE_Victory_Conditions` (`victory.cpp:1206-1339`), including the original quirks: `First`
+  loops over Gaia too, `Highest` keeps its points on a tie, `HighOnce` compares the peak with
+  the best current value any other player has had.
+- The engine keeps no player attribute array for most inputs, so they are derived:
+  - kills (20) = units killed + buildings destroyed; razings (43) = buildings destroyed;
+    kills − losses (44) = kills − units lost, at least 0;
+  - civilian (37) / military (40) population = live villagers / live military units (priests
+    excluded); the original's DAT storage counts, and its conversion bug (`change_ownership`
+    leaves the +1 on the old owner), are not reproduced;
+  - technology count (21) = the DAT's attribute 21 when it is set, else techs done with a
+    research time; age (6) = 1 (Stone) … 4 (Iron); temples (52) = completed temples;
+  - gold earned (49) = gold delivered to drop sites; tribute sent (53) = all four resources.
+  - Wonders (42) are always 0: the engine has no wonder.
