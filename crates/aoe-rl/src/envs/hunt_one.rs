@@ -24,7 +24,7 @@
 //!   policy is paid for food per minute, not just food). Done when the carcass is empty
 //!   and the load delivered, or after 8 game minutes. One decision per second.
 
-use crate::envs::hunt::{DIRS, STEP_TILES, template, walk_mask, walk_obs};
+use crate::envs::hunt::{me, DIRS, STEP_TILES, template, walk_mask, walk_obs};
 use crate::rng::Rng;
 use crate::vecenv::{Episode, VecEnv};
 use aoe_assets::DatFile;
@@ -33,7 +33,6 @@ use aoe_env::scenario::open_tile_near;
 use glam::Vec2;
 use rayon::prelude::*;
 
-const P1: PlayerId = PlayerId(1);
 const FRAME_SKIP: u32 = 30;
 pub const MAX_DECISIONS: u32 = 480;
 const GRID: i32 = 5;
@@ -280,7 +279,7 @@ pub(crate) fn drop_route_opt(w: &World, p: Vec2, foundations: bool) -> Option<(E
     w.entities
         .iter()
         .filter(|e| {
-            e.owner == P1
+            e.owner == me()
                 && !e.is_dying()
                 && (matches!(e.kind, UnitKind::TownCenter | UnitKind::StoragePit) && e.is_completed()
                     || foundations && e.kind == UnitKind::StoragePit)
@@ -300,7 +299,7 @@ pub(crate) fn drop_route_opt(w: &World, p: Vec2, foundations: bool) -> Option<(E
 pub(crate) fn drop_site(w: &World, p: Vec2) -> Option<(EntityId, Vec2)> {
     w.entities
         .iter()
-        .filter(|e| e.owner == P1 && matches!(e.kind, UnitKind::TownCenter | UnitKind::StoragePit) && e.is_completed() && !e.is_dying())
+        .filter(|e| e.owner == me() && matches!(e.kind, UnitKind::TownCenter | UnitKind::StoragePit) && e.is_completed() && !e.is_dying())
         .map(|e| (e.id, e.pos))
         .min_by(|a, b| a.1.distance(p).total_cmp(&b.1.distance(p)))
 }
@@ -308,8 +307,8 @@ pub(crate) fn drop_site(w: &World, p: Vec2) -> Option<(EntityId, Vec2)> {
 impl One {
     fn reset(&mut self, templates: &[World]) {
         let mut w = templates[self.rng.below(templates.len())].clone();
-        w.retain_entities(|e| !(e.owner == P1 && e.kind == UnitKind::Villager));
-        self.tc = w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::TownCenter).map_or(Vec2::ZERO, |e| e.pos);
+        w.retain_entities(|e| !(e.owner == me() && e.kind == UnitKind::Villager));
+        self.tc = w.entities.iter().find(|e| e.owner == me() && e.kind == UnitKind::TownCenter).map_or(Vec2::ZERO, |e| e.pos);
         let (mw, mh) = (w.map.width as f32, w.map.height as f32);
         let inside = |p: Vec2| p.clamp(Vec2::splat(4.0), Vec2::new(mw - 4.0, mh - 4.0));
         let ang = self.rng.range(0.0, std::f32::consts::TAU);
@@ -328,14 +327,14 @@ impl One {
                 let (fw, fh) = UnitKind::StoragePit.footprint();
                 w.map.set_building_footprint(tile, (fw, fh), UnitKind::StoragePit, true);
                 let pos = Vec2::new(tile.0 as f32 + fw as f32 * 0.5, tile.1 as f32 + fh as f32 * 0.5);
-                w.spawn_entity(P1, UnitKind::StoragePit, pos, 0, 1.0, tile);
+                w.spawn_entity(me(), UnitKind::StoragePit, pos, 0, 1.0, tile);
                 pit = true;
             }
         }
         let spawn_vil = |w: &mut World, rng: &mut Rng| {
             let a = rng.range(0.0, std::f32::consts::TAU);
             let at = open_tile_near(w, inside(self.tc + Vec2::new(a.cos(), a.sin()) * rng.range(2.0, 20.0)));
-            w.spawn_entity(P1, UnitKind::Villager, at, 0, 1.0, (at.x as i32, at.y as i32))
+            w.spawn_entity(me(), UnitKind::Villager, at, 0, 1.0, (at.x as i32, at.y as i32))
         };
         let me = spawn_vil(&mut w, &mut self.rng);
         let ti = self.rng.below(n);
@@ -371,7 +370,7 @@ impl One {
     fn push_wanted(&self) -> bool {
         self.target_idx().is_some_and(|i| {
             let t = &self.world.entities[i];
-            !self.push.gave_up && !t.is_carcass && !t.is_dying() && self.world.shown_to(P1, i) && drop_site(&self.world, t.pos).is_some_and(|d| d.1.distance(t.pos) > PUSH_TO)
+            !self.push.gave_up && !t.is_carcass && !t.is_dying() && self.world.shown_to(me(), i) && drop_site(&self.world, t.pos).is_some_and(|d| d.1.distance(t.pos) > PUSH_TO)
         })
     }
 
@@ -413,7 +412,7 @@ impl One {
             12 => {
                 let i = self.target_idx()?;
                 let t = &self.world.entities[i];
-                if t.is_carcass || t.is_dying() || !self.world.shown_to(P1, i) {
+                if t.is_carcass || t.is_dying() || !self.world.shown_to(me(), i) {
                     return None;
                 }
                 let d = drop_site(&self.world, t.pos)?.1;
@@ -444,7 +443,7 @@ impl One {
             _ => match self.command(a) {
                 None => false,
                 Some(Command::DropOff { .. }) => true,
-                Some(c) => self.world.check_command(P1, &c).is_some_and(|k| k.allowed()),
+                Some(c) => self.world.check_command(me(), &c).is_some_and(|k| k.allowed()),
             },
         }
     }
@@ -466,7 +465,7 @@ impl One {
         put(obs, 1, rel(self.tc, 20.0));
         put(obs, 3, rel(self.last_seen, 10.0));
         let ti = self.target_idx();
-        let shown = ti.is_some_and(|i| w.shown_to(P1, i));
+        let shown = ti.is_some_and(|i| w.shown_to(me(), i));
         if let Some(i) = ti {
             let t = &w.entities[i];
             obs[5] = t.is_carcass as u8 as f32;
@@ -491,7 +490,7 @@ impl One {
         let mut others: Vec<usize> = (0..w.entities.len())
             .filter(|&i| {
                 let g = &w.entities[i];
-                g.kind == UnitKind::Gazelle && g.id != self.target && !g.is_carcass && !g.is_dying() && w.shown_to(P1, i)
+                g.kind == UnitKind::Gazelle && g.id != self.target && !g.is_carcass && !g.is_dying() && w.shown_to(me(), i)
             })
             .collect();
         others.sort_by(|&a, &b| w.entities[a].pos.distance(self.last_seen).total_cmp(&w.entities[b].pos.distance(self.last_seen)));
@@ -535,11 +534,11 @@ impl One {
         }
         let a = if self.push.on { 12 } else { a };
         if let Some(c) = self.command(a) {
-            cmds.push((P1, c));
+            cmds.push((me(), c));
         }
         for &(h, g, at) in &self.helpers {
             if at == self.t {
-                cmds.push((P1, Command::Gather { units: vec![h], target: g }));
+                cmds.push((me(), Command::Gather { units: vec![h], target: g }));
             }
         }
         if let Some(i) = self.target_idx() {
@@ -551,7 +550,7 @@ impl One {
         self.t += 1;
         let mut r = -TIME_COST;
         if let Some(i) = self.target_idx()
-            && self.world.shown_to(P1, i)
+            && self.world.shown_to(me(), i)
         {
             self.last_seen = self.world.entities[i].pos;
         }

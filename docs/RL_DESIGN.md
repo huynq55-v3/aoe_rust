@@ -969,6 +969,21 @@ Không có lệnh "đi theo": gộp quân là nhiều con cùng nhận lệnh đ
 **Hai phe Shang trên cùng một bản đồ:**
 - Env một phe không dạy được việc tranh hươu, voi, bụi quả ở giữa bản đồ, hay bị quấy khi đang hái. Vào 1v1 thì cách chơi đã học có thể hỏng.
 - Lộ trình: (1) phe 2 cũng chạy LênĐời2 trên cùng bản đồ, chưa đánh nhau, chỉ tranh tài nguyên; mẫu của cả hai phe đều dùng để train (gấp đôi dữ liệu, và đối thủ mạnh dần theo AI); (2) phe 2 quấy rối nhẹ; (3) đánh nhau thật.
+- Bước (1) đã làm (commit `e68ad35`): mỗi phe là một quỹ đạo riêng. Phe nào bấm lên đời trước thì tiếp tục chơi bằng script tới khi lên đời 2, để phe kia vẫn có đối thủ tranh tài nguyên.
+
+**Networth làm shaping, chỉ critic được xem (người dùng chốt 2026-12-02):**
+- Networth là chỉ số người chơi AoE hay dùng để đánh giá thế trận. Nó cộng giá trị của quân, nhà và công nghệ, cộng thêm phần bản đồ đã khám phá. Hệ số lấy theo bảng điểm của AoE.
+- **Không đưa vào engine:** để người chơi không soi được networth của đối phương. Networth chỉ là một hàm tính từ `World`, viết trong `aoe-rl`.
+- **Shaping theo hiệu số:** Φ = networth phe mình − networth phe địch, trả dần theo hiệu thế năng như `phi` của LênĐời2, nên chính sách tối ưu vẫn là thắng ván.
+  - Dùng hiệu số để AI không cày điểm vô ích, ví dụ xây nhà thừa, vì phần đó cũng có thể được dùng để tăng quân.
+  - Giết dân địch vừa làm giảm networth địch vừa làm tăng hiệu số.
+- **Asymmetric actor-critic** (như AlphaStar):
+  - **Actor** chỉ nhận obs có sương mù, không bao giờ thấy networth hay trạng thái của địch.
+  - **Critic** chỉ dùng lúc train, nên được xem toàn bộ trạng thái, gồm networth hai phe. Ước lượng giá trị chính xác hơn thì advantage ít nhiễu hơn.
+  - Lúc chơi chỉ chạy actor, nên không có thông tin ẩn nào lọt ra.
+- **Trọng số:**
+  - Networth đánh giá thấp vị trí, thời điểm và việc đang chuẩn bị đánh, nên chỉ làm tín hiệu phụ với hệ số nhỏ.
+  - Khi AI đã mạnh thì giảm dần hệ số về 0, để thắng/thua quyết định tất cả.
 
 **Đối thủ và cách học:**
 1. Viết 2–3 bot script Shang có lối chơi khác nhau, ví dụ đánh sớm ở đời 2, và lên thẳng đời 3. Chúng vừa là thầy để học theo (BC), vừa là đối thủ.

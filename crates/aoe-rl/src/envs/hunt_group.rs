@@ -15,7 +15,7 @@
 //!   target has not been seen for 30 s with the villager at the last seen spot ("lost").
 //!   The episode ends when every slot has ended, or after 8 game minutes.
 
-use crate::envs::hunt::{DIRS, STEP_TILES, template, walk_mask, walk_obs};
+use crate::envs::hunt::{me, DIRS, STEP_TILES, template, walk_mask, walk_obs};
 use crate::envs::hunt_one::{PUSH_MAX, PUSH_STALL, Push, angle_to, busy_with, drop_route, drop_site, free_spot, push_home_hl, push_side, push_target_avoiding, toward};
 use crate::rng::Rng;
 use crate::vecenv::{Episode, VecEnv};
@@ -130,7 +130,6 @@ pub fn plan_stats() -> [u64; 8] {
     ]
 }
 
-const P1: PlayerId = PlayerId(1);
 const FRAME_SKIP: u32 = 30;
 pub const MAX_DECISIONS: u32 = 480;
 pub const SLOTS: usize = 4;
@@ -290,8 +289,8 @@ struct One {
 impl One {
     fn reset(&mut self, templates: &[World]) {
         let mut w = templates[self.rng.below(templates.len())].clone();
-        w.retain_entities(|e| !(e.owner == P1 && e.kind == UnitKind::Villager));
-        self.tc = w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::TownCenter).map_or(Vec2::ZERO, |e| e.pos);
+        w.retain_entities(|e| !(e.owner == me() && e.kind == UnitKind::Villager));
+        self.tc = w.entities.iter().find(|e| e.owner == me() && e.kind == UnitKind::TownCenter).map_or(Vec2::ZERO, |e| e.pos);
         let (mw, mh) = (w.map.width as f32, w.map.height as f32);
         let inside = |p: Vec2| p.clamp(Vec2::splat(4.0), Vec2::new(mw - 4.0, mh - 4.0));
         let ang = self.rng.range(0.0, std::f32::consts::TAU);
@@ -310,7 +309,7 @@ impl One {
                 let (fw, fh) = UnitKind::StoragePit.footprint();
                 w.map.set_building_footprint(tile, (fw, fh), UnitKind::StoragePit, true);
                 let pos = Vec2::new(tile.0 as f32 + fw as f32 * 0.5, tile.1 as f32 + fh as f32 * 0.5);
-                w.spawn_entity(P1, UnitKind::StoragePit, pos, 0, 1.0, tile);
+                w.spawn_entity(me(), UnitKind::StoragePit, pos, 0, 1.0, tile);
                 pit = true;
             }
         }
@@ -323,7 +322,7 @@ impl One {
         for s in 0..hunters {
             let a = self.rng.range(0.0, std::f32::consts::TAU);
             let at = open_tile_near(&w, inside(self.tc + Vec2::new(a.cos(), a.sin()) * self.rng.range(2.0, 20.0)));
-            let vil = w.spawn_entity(P1, UnitKind::Villager, at, 0, 1.0, (at.x as i32, at.y as i32));
+            let vil = w.spawn_entity(me(), UnitKind::Villager, at, 0, 1.0, (at.x as i32, at.y as i32));
             let g = match mode {
                 0 => gz[first],
                 1 => gz[(first + s) % n],
@@ -354,7 +353,7 @@ impl One {
         for s in 0..SLOTS {
             let live = self.target_idx(s).filter(|&i| {
                 let t = &self.world.entities[i];
-                self.slots[s].active && !t.is_carcass && !t.is_dying() && self.world.shown_to(P1, i)
+                self.slots[s].active && !t.is_carcass && !t.is_dying() && self.world.shown_to(me(), i)
             });
             let Some(i) = live else {
                 self.slots[s].way = None;
@@ -546,7 +545,9 @@ impl One {
         }
         // A way run on a clone of `base` (`left` seconds of the episode left): its plan, score,
         // walk home, lost cost, the gazelle each second, and the world at the end.
-        let run = |base: &World, left: u32, &(r, k): &(f32, u32)| -> Option<Try> {
+        // The tries run on rayon threads: they act for this caller's player (`me` is per thread).
+        let player = me();
+        let run_as = |base: &World, left: u32, &(r, k): &(f32, u32)| -> Option<Try> {
                 let v0 = base.entity(vid)?.pos;
                 let t = base.entity(gid)?.pos;
                 let dir = Vec2::from_angle(k as f32 * std::f32::consts::TAU / PLAN_ANGLES as f32);
@@ -566,13 +567,13 @@ impl One {
                         plan.deadline = sec + 2;
                     }
                     let cmd = if plan.staged && (shoot || spear) {
-                        if was || plan.hit { vec![] } else { vec![(P1, Command::Gather { units: vec![vid], target })] }
+                        if was || plan.hit { vec![] } else { vec![(me(), Command::Gather { units: vec![vid], target })] }
                     } else {
-                        vec![(P1, Command::Move { units: vec![vid], target: q })]
+                        vec![(me(), Command::Move { units: vec![vid], target: q })]
                     };
                     let mut stop = false;
                     for f in 0..30 {
-                        let halt = [(P1, Command::Stop { units: vec![vid] })];
+                        let halt = [(me(), Command::Stop { units: vec![vid] })];
                         w.step(if f == 0 { &cmd } else if stop { &halt } else { &[] });
                         stop = false;
                         // One spear only: stop the thrower the frame after it hits (as
@@ -616,7 +617,7 @@ impl One {
                 }
                 let i = w.entity_index(gid)?;
                 let len = len_of(&w, w.entities[i].pos)?;
-                let lost = if w.entities[i].is_carcass || w.shown_to(P1, i) { 0.0 } else { LOST_COST };
+                let lost = if w.entities[i].is_carcass || w.shown_to(me(), i) { 0.0 } else { LOST_COST };
                 let scare: f32 = mates(&w).iter().zip(&mates_now).map(|(a, b)| (a - b).max(0.0)).sum();
                 if std::env::var("PLAN_DEBUG2").is_ok() {
                     eprintln!("   way {dir:?} r {r} shoot {shoot} secs {sec} len {len:.2} scare {scare:.2} lost {lost}");
@@ -624,6 +625,7 @@ impl One {
                 let end = len + lost + SCARE_COST * scare;
                 Some(Try { plan, score: end, end, len, lost, traj, secs: sec, world: w })
         };
+        let run = |base: &World, left: u32, wy: &(f32, u32)| crate::envs::hunt::as_player(player, || run_as(base, left, wy));
         let left = MAX_DECISIONS.saturating_sub(self.t);
         // Each way on its own clone, in parallel (sequentially in fast mode to avoid
         // nested rayon overhead); results are taken in order, so the pick is deterministic.
@@ -746,7 +748,7 @@ impl One {
                     maps[3 * n + c] += 1.0;
                 }
             }
-            if e.owner == P1 && e.kind == UnitKind::Villager && Some(e.id) != me {
+            if e.owner == crate::envs::hunt::me() && e.kind == UnitKind::Villager && Some(e.id) != me {
                 maps[2 * n + c] += 1.0;
             }
         }
@@ -806,7 +808,7 @@ impl One {
     fn home_live(&self, s: usize) -> bool {
         self.target_idx(s).is_some_and(|i| {
             let t = &self.world.entities[i];
-            !t.is_carcass && !t.is_dying() && t.hp > 0.0 && self.world.shown_to(P1, i) && is_home(&self.world, t.pos)
+            !t.is_carcass && !t.is_dying() && t.hp > 0.0 && self.world.shown_to(me(), i) && is_home(&self.world, t.pos)
         })
     }
 
@@ -904,7 +906,7 @@ impl One {
                 && !self.mate_pushing(s)
                 && !t.is_carcass
                 && !t.is_dying()
-                && self.world.shown_to(P1, i)
+                && self.world.shown_to(me(), i)
                 && self.slots[s].way.is_some()
         })
     }
@@ -1045,7 +1047,7 @@ impl One {
             12 => {
                 let i = self.target_idx(s)?;
                 let t = &self.world.entities[i];
-                if t.is_carcass || t.is_dying() || !self.world.shown_to(P1, i) {
+                if t.is_carcass || t.is_dying() || !self.world.shown_to(me(), i) {
                     return None;
                 }
                 let d = sl.way?.0;
@@ -1105,7 +1107,7 @@ impl One {
             _ => match self.command(s, a) {
                 None => false,
                 Some(Command::DropOff { .. }) => true,
-                Some(c) => self.world.check_command(P1, &c).is_some_and(|k| k.allowed()),
+                Some(c) => self.world.check_command(me(), &c).is_some_and(|k| k.allowed()),
             },
         }
     }
@@ -1131,7 +1133,7 @@ impl One {
         put(obs, 1, rel(self.tc, 20.0));
         put(obs, 3, rel(sl.last_seen, 10.0));
         let ti = self.target_idx(s);
-        let shown = ti.is_some_and(|i| w.shown_to(P1, i));
+        let shown = ti.is_some_and(|i| w.shown_to(me(), i));
         if let Some(i) = ti {
             let t = &w.entities[i];
             obs[5] = t.is_carcass as u8 as f32;
@@ -1155,7 +1157,7 @@ impl One {
         let mut others: Vec<usize> = (0..w.entities.len())
             .filter(|&i| {
                 let g = &w.entities[i];
-                g.kind == UnitKind::Gazelle && Some(g.id) != sl.target && !g.is_carcass && !g.is_dying() && w.shown_to(P1, i)
+                g.kind == UnitKind::Gazelle && Some(g.id) != sl.target && !g.is_carcass && !g.is_dying() && w.shown_to(me(), i)
             })
             .collect();
         others.sort_by(|&a, &b| w.entities[a].pos.distance(sl.last_seen).total_cmp(&w.entities[b].pos.distance(sl.last_seen)));
@@ -1210,7 +1212,7 @@ impl One {
         let mut stop: Vec<EntityId> = Vec::new();
         for k in 0..FRAME_SKIP {
             let any = !stop.is_empty();
-            let halt = [(P1, Command::Stop { units: std::mem::take(&mut stop) })];
+            let halt = [(me(), Command::Stop { units: std::mem::take(&mut stop) })];
             self.world.step(if k == 0 { &cmds } else if any { &halt } else { &[] });
             stop.extend(self.hits(&mut throwing));
 
@@ -1229,7 +1231,7 @@ impl One {
         let was_active: Vec<bool> = self.slots.iter().map(|s| s.active).collect();
         let mut cmds = Vec::new();
         if !self.stops.is_empty() {
-            cmds.push((P1, Command::Stop { units: std::mem::take(&mut self.stops) }));
+            cmds.push((me(), Command::Stop { units: std::mem::take(&mut self.stops) }));
         }
         for s in 0..SLOTS {
             if !self.slots[s].active {
@@ -1237,17 +1239,17 @@ impl One {
             }
             if let Some(c) = self.follow_route(s) {
                 self.slots[s].push.on = false;
-                cmds.push((P1, c));
+                cmds.push((me(), c));
                 continue;
             }
             // The engine found no way to its carcass (mates stand round it against a wall)
             // and has it look for other food: send it back to its carcass each second until
             // a mate's trip home frees a spot, or the carcass is eaten up.
             if self.no_room(s) {
-                if self.target_idx(s).is_some_and(|i| self.world.shown_to(P1, i)) {
-                    cmds.push((P1, Command::Gather { units: vec![self.slots[s].vil.unwrap()], target: self.slots[s].target.unwrap() }));
+                if self.target_idx(s).is_some_and(|i| self.world.shown_to(me(), i)) {
+                    cmds.push((me(), Command::Gather { units: vec![self.slots[s].vil.unwrap()], target: self.slots[s].target.unwrap() }));
                 } else {
-                    cmds.push((P1, Command::Move { units: vec![self.slots[s].vil.unwrap()], target: self.slots[s].last_seen }));
+                    cmds.push((me(), Command::Move { units: vec![self.slots[s].vil.unwrap()], target: self.slots[s].last_seen }));
                 }
                 continue;
             }
@@ -1257,7 +1259,7 @@ impl One {
             // being carried out goes on), whatever the policy says.
             if !spot_mode && (self.slots[s].shoot.is_some() || (a == 9 && !self.shooting(s) && self.home_live(s))) {
                 if let Some(c) = self.continue_shooting(s) {
-                    cmds.push((P1, c));
+                    cmds.push((me(), c));
                 }
                 continue;
             }
@@ -1267,7 +1269,7 @@ impl One {
                 if self.push_live(s) {
                     a = 12;
                 } else if let Some(id) = self.slots[s].vil {
-                    cmds.push((P1, Command::Stop { units: vec![id] }));
+                    cmds.push((me(), Command::Stop { units: vec![id] }));
                     continue;
                 }
             }
@@ -1299,7 +1301,7 @@ impl One {
                         self.slots[s].back_from = None;
                         self.slots[s].picked_at = None;
                         self.slots[s].hold = false;
-                        cmds.push((P1, Command::Gather { units: vec![self.slots[s].vil.unwrap()], target: self.slots[s].target.unwrap() }));
+                        cmds.push((me(), Command::Gather { units: vec![self.slots[s].vil.unwrap()], target: self.slots[s].target.unwrap() }));
                         continue;
                     }
                 } else if is_home(&self.world, t) {
@@ -1312,7 +1314,7 @@ impl One {
                     self.slots[s].hold = false;
                     debug_log(|| format!("t{} slot{s} push ends: home, shooting", self.t));
                     if let Some(c) = self.start_shooting(s) {
-                        cmds.push((P1, c));
+                        cmds.push((me(), c));
                     }
                     continue;
                 }
@@ -1346,7 +1348,7 @@ impl One {
                         sl.hold = false;
                         if sl.no_gain >= 2 {
                             if let Some(c) = self.cornered(s, "twice no nearer home after a way or a wait") {
-                                cmds.push((P1, c));
+                                cmds.push((me(), c));
                             }
                             continue;
                         }
@@ -1356,7 +1358,7 @@ impl One {
                             // home: cornered now.
                             if !nearer && t == sl.gz_last {
                                 if let Some(c) = self.cornered(s, "the gazelle stands and no way of pushing gets it nearer home") {
-                                    cmds.push((P1, c));
+                                    cmds.push((me(), c));
                                 }
                                 continue;
                             }
@@ -1444,7 +1446,7 @@ impl One {
                 if a == 9 && !self.shooting(s) {
                     self.count_shot(s);
                 }
-                cmds.push((P1, c));
+                cmds.push((me(), c));
             }
             if let Some(i) = self.target_idx(s) {
                 self.slots[s].last_pos = self.world.entities[i].pos;
@@ -1486,7 +1488,7 @@ impl One {
                 continue;
             }
             let sl_target = self.target_idx(s);
-            let seen = sl_target.is_some_and(|i| self.world.shown_to(P1, i));
+            let seen = sl_target.is_some_and(|i| self.world.shown_to(me(), i));
             if let Some(i) = sl_target
                 && seen
             {
@@ -1592,7 +1594,7 @@ pub struct HuntCtl {
 
 impl HuntCtl {
     pub fn new(w: &World) -> Self {
-        let tc = w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::TownCenter).map_or(Vec2::ZERO, |e| e.pos);
+        let tc = w.entities.iter().find(|e| e.owner == me() && e.kind == UnitKind::TownCenter).map_or(Vec2::ZERO, |e| e.pos);
         let one = One { world: w.clone(), slots: vec![Slot::default(); SLOTS], tc, t: 0, ret: 0.0, rng: Rng::new(0), oc: GroupOutcome::default(), stops: Vec::new() };
         Self { one, frame: 0, pending: None, fresh: false }
     }
@@ -1660,7 +1662,7 @@ impl HuntCtl {
                 *th = t;
             }
             if !stop.is_empty() {
-                out.push((P1, Command::Stop { units: stop }));
+                out.push((me(), Command::Stop { units: stop }));
             }
         }
         if self.frame % FRAME_SKIP == 0 {
@@ -1674,7 +1676,7 @@ impl HuntCtl {
                     }
                 }
                 if !self.one.stops.is_empty() {
-                    out.push((P1, Command::Stop { units: std::mem::take(&mut self.one.stops) }));
+                    out.push((me(), Command::Stop { units: std::mem::take(&mut self.one.stops) }));
                 }
             }
             if self.fresh {
@@ -1813,7 +1815,7 @@ fn gazelle_route(w: &World, from: Vec2) -> Option<Vec<Vec2>> {
     let drops: Vec<(Vec2, f32)> = w
         .entities
         .iter()
-        .filter(|e| e.owner == P1 && matches!(e.kind, UnitKind::TownCenter | UnitKind::StoragePit) && e.is_completed() && !e.is_dying())
+        .filter(|e| e.owner == me() && matches!(e.kind, UnitKind::TownCenter | UnitKind::StoragePit) && e.is_completed() && !e.is_dying())
         .map(|e| (e.pos, e.kind.footprint().0 as f32 * 0.5 + 1.0))
         .collect();
     if drops.is_empty() {
@@ -2055,7 +2057,7 @@ fn push_move(w: &World, vid: EntityId, gid: EntityId, plan: &mut Plan) -> Option
 fn home_gap(w: &World, p: Vec2) -> f32 {
     w.entities
         .iter()
-        .filter(|e| e.owner == P1 && matches!(e.kind, UnitKind::TownCenter | UnitKind::StoragePit) && e.is_completed() && !e.is_dying())
+        .filter(|e| e.owner == me() && matches!(e.kind, UnitKind::TownCenter | UnitKind::StoragePit) && e.is_completed() && !e.is_dying())
         .map(|e| {
             let (fw, fh) = e.kind.footprint();
             let half = Vec2::new(fw as f32, fh as f32) * 0.5;
@@ -2073,7 +2075,7 @@ fn home_dist(w: &World, p: Vec2) -> Option<f32> {
     let edge = |q: Vec2| {
         w.entities
             .iter()
-            .filter(|e| e.owner == P1 && matches!(e.kind, UnitKind::TownCenter | UnitKind::StoragePit) && e.is_completed() && !e.is_dying())
+            .filter(|e| e.owner == me() && matches!(e.kind, UnitKind::TownCenter | UnitKind::StoragePit) && e.is_completed() && !e.is_dying())
             .map(|e| {
                 let (fw, fh) = e.kind.footprint();
                 let half = Vec2::new(fw as f32, fh as f32) * 0.5;

@@ -260,6 +260,10 @@ pub struct GameConfig {
     /// empties a farm unless it is stopped (`RGE_Action_Make` timer); set false for that.
     #[serde(default = "default_true")]
     pub infinite_farms: bool,
+    /// Training option (not in the original): no player may advance past this age. `None`
+    /// (the default) leaves ages open.
+    #[serde(default)]
+    pub max_age: Option<crate::types::Age>,
 }
 
 fn default_true() -> bool {
@@ -296,6 +300,7 @@ impl Default for GameConfig {
             sim: crate::sim::SimConfig::default(),
             cheats: false,
             infinite_farms: true,
+            max_age: None,
         }
     }
 }

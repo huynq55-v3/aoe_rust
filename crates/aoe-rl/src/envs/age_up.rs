@@ -9,6 +9,7 @@
 //!
 //! Default map is locked to [`MapType::HillCountry`] (zero water); override with `AGE_MAP`.
 
+use crate::envs::hunt::as_player;
 use crate::rng::Rng;
 pub use crate::skills::age::{
     AgeUp, GRID, GRID_C, GRID_CELLS, GRID_OBS, MASK_LEN, N_VERBS, SCALAR_OBS, SpatialAction, Verb, cell_center,
@@ -431,7 +432,7 @@ impl Game {
     }
 
     pub fn from_world(w: World, seed: u64, n: usize, base: [Option<f32>; SIDES]) -> Self {
-        let sides = (0..SIDES).map(|s| Side::new(&w, s, n, base[s])).collect();
+        let sides = (0..SIDES).map(|s| as_player(side_player(s), || Side::new(&w, s, n, base[s]))).collect();
         let mut g = Game {
             w,
             seed,
@@ -473,12 +474,11 @@ impl Game {
             return;
         }
         let side = &self.sides[0];
-        let script = Some(side.script_pick(&self.w).verb);
+        let (script, mask) = as_player(side.player, || (Some(side.script_pick(&self.w).verb), side.cur_mask(&self.w)[..N_VERBS].to_vec()));
         let cell = Verb::from_index(a.verb)
             .is_spatial()
             .then(|| cell_center(self.w.map.width, self.w.map.height, a.cell))
             .map(|p| (p.x, p.y));
-        let mask = side.cur_mask(&self.w)[..N_VERBS].to_vec();
         self.last_decision = Some(DecisionInfo {
             t: (self.w.tick / 30) as u32,
             act: a.verb,
@@ -496,13 +496,20 @@ impl Game {
         loop {
             for s in 0..SIDES {
                 let side = &mut self.sides[s];
-                if side.done {
-                    while side.running && side.find_question(&self.w) {
-                        let a = side.script_pick(&self.w);
-                        side.answer(&self.w, a);
+                let w = &self.w;
+                let asked = as_player(side.player, || {
+                    if side.done {
+                        while side.running && side.find_question(w) {
+                            let a = side.script_pick(w);
+                            side.answer(w, a);
+                        }
+                        side.clear_question();
+                        false
+                    } else {
+                        side.find_question(w)
                     }
-                    side.clear_question();
-                } else if side.find_question(&self.w) {
+                });
+                if asked {
                     self.cur = s;
                     return;
                 }
@@ -518,41 +525,8 @@ impl Game {
                 if !side.running {
                     continue;
                 }
-                side.belief.update(&self.w);
-                let mut ctx = Ctx::new(&mut self.w, side.player, &mut side.cmds, &mut side.emit_stats);
-                let st = side.sk.step(&mut ctx, &side.belief);
-                if side.done {
-                    side.running = st == Status::Running;
-                    continue;
-                }
-                if side.bg_term.is_none() {
-                    side.bg_term = side.first_granary_term();
-                }
-                if self.w.tick % 10 == 0 {
-                    side.note_dropoffs(&self.w);
-                }
-                // Free villagers (no job, or Wait) are idle.
-                side.idle += side.sk.free.len() as u64;
-                if let Some(c) = side.sk.clicked_at {
-                    // The episode ends at the click: Tool Age time = click + research time (the
-                    // TC researches without a break), food = stock at the click.
-                    let research = self.w.age_advance_cost(side.player).map_or(0.0, |(_, t)| t);
-                    side.tool = Some(c as f32 / 30.0 + research);
-                    side.food = side.belief.resources_stock.food;
-                    side.done = true;
-                } else if st == Status::Done {
-                    side.tool = side.sk.tool_at.map(|t| t as f32 / 30.0);
-                    side.food = side.belief.resources_stock.food;
-                    side.done = true;
-                    side.running = false;
-                } else if st == Status::Failed || st == Status::Cancelled || self.w.tick >= side.cap() {
-                    side.done = true;
-                    side.running = false;
-                }
-                if side.done {
-                    side.clear_question();
-                    self.ended.push(s);
-                }
+                let (w, ended) = (&mut self.w, &mut self.ended);
+                as_player(side.player, || Self::step_side(w, side, s, ended));
             }
             if self.track_deaths && self.w.tick % 10 == 0 {
                 self.check_deaths();
@@ -573,9 +547,48 @@ impl Game {
             }
             for side in &mut self.sides {
                 if side.running {
-                    side.schedule(&self.w);
+                    as_player(side.player, || side.schedule(&self.w));
                 }
             }
+        }
+    }
+
+    /// After a world step: side `s`'s belief and skill, then its end checks.
+    fn step_side(w: &mut World, side: &mut Side, s: usize, ended: &mut Vec<usize>) {
+        side.belief.update(w);
+        let mut ctx = Ctx::new(w, side.player, &mut side.cmds, &mut side.emit_stats);
+        let st = side.sk.step(&mut ctx, &side.belief);
+        if side.done {
+            side.running = st == Status::Running;
+            return;
+        }
+        if side.bg_term.is_none() {
+            side.bg_term = side.first_granary_term();
+        }
+        if w.tick % 10 == 0 {
+            side.note_dropoffs(w);
+        }
+        // Free villagers (no job, or Wait) are idle.
+        side.idle += side.sk.free.len() as u64;
+        if let Some(c) = side.sk.clicked_at {
+            // The episode ends at the click: Tool Age time = click + research time (the
+            // TC researches without a break), food = stock at the click.
+            let research = w.age_advance_cost(side.player).map_or(0.0, |(_, t)| t);
+            side.tool = Some(c as f32 / 30.0 + research);
+            side.food = side.belief.resources_stock.food;
+            side.done = true;
+        } else if st == Status::Done {
+            side.tool = side.sk.tool_at.map(|t| t as f32 / 30.0);
+            side.food = side.belief.resources_stock.food;
+            side.done = true;
+            side.running = false;
+        } else if st == Status::Failed || st == Status::Cancelled || w.tick >= side.cap() {
+            side.done = true;
+            side.running = false;
+        }
+        if side.done {
+            side.clear_question();
+            ended.push(s);
         }
     }
 
@@ -621,13 +634,16 @@ impl Game {
     /// Observation and mask of the open question (side `cur`'s view).
     pub fn obs(&self, o: &mut [f32], m: &mut [bool]) {
         let side = &self.sides[self.cur];
-        side.sk.write_obs(&self.w, &side.belief, side.build_only, o);
-        m.copy_from_slice(&side.cur_mask(&self.w));
+        as_player(side.player, || {
+            side.sk.write_obs(&self.w, &side.belief, side.build_only, o);
+            m.copy_from_slice(&side.cur_mask(&self.w));
+        });
     }
 
     /// The mask of the open question.
     pub fn cur_mask(&self) -> [bool; MASK_LEN] {
-        self.sides[self.cur].cur_mask(&self.w)
+        let side = &self.sides[self.cur];
+        as_player(side.player, || side.cur_mask(&self.w))
     }
 
     /// True when the open question is a re-ask after a drop-off.
@@ -637,13 +653,14 @@ impl Game {
 
     /// The script's action for the open question.
     pub fn script_pick(&self) -> SpatialAction {
-        self.sides[self.cur].script_pick(&self.w)
+        let side = &self.sides[self.cur];
+        as_player(side.player, || side.script_pick(&self.w))
     }
 
     /// Applies decision `a` to the open question, then advances to the next one.
     pub fn act(&mut self, a: SpatialAction) {
-        let s = self.cur;
-        self.sides[s].answer(&self.w, a);
+        let side = &mut self.sides[self.cur];
+        as_player(side.player, || side.answer(&self.w, a));
         self.run();
     }
 

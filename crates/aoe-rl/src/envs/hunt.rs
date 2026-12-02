@@ -41,7 +41,23 @@ const FRAME_SKIP: u32 = 30;
 pub const MAX_DECISIONS: u32 = 960;
 pub(crate) const STEP_TILES: f32 = 2.0;
 pub(crate) const DIRS: [(f32, f32); 8] = [(1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (-1.0, 1.0), (-1.0, 0.0), (-1.0, -1.0), (0.0, -1.0), (1.0, -1.0)];
-const P1: PlayerId = PlayerId(1);
+thread_local! {
+    static ME: std::cell::Cell<PlayerId> = const { std::cell::Cell::new(PlayerId(1)) };
+}
+
+/// The player the hunt code (this module, `hunt_one`, `hunt_group`) acts and sees for: P1
+/// unless set by [`as_player`]. The hunt envs are P1-only; a two-side game sets each side.
+pub fn me() -> PlayerId {
+    ME.with(|c| c.get())
+}
+
+/// Runs `f` with the hunt code acting for `p` (restored after, so calls can nest).
+pub fn as_player<R>(p: PlayerId, f: impl FnOnce() -> R) -> R {
+    let old = ME.with(|c| c.replace(p));
+    let r = f();
+    ME.with(|c| c.set(old));
+    r
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Prey {
@@ -71,7 +87,7 @@ impl Prey {
 /// mines block tiles from map generation on, so reading `is_walkable` under fog would
 /// reveal them.
 pub fn walk_obs(w: &World, x: i32, y: i32) -> f32 {
-    if w.view_state(P1, x, y) == aoe_core::FogState::Unexplored {
+    if w.view_state(me(), x, y) == aoe_core::FogState::Unexplored {
         0.5
     } else {
         w.map.is_walkable(x, y) as u8 as f32
@@ -82,7 +98,7 @@ pub fn walk_obs(w: &World, x: i32, y: i32) -> f32 {
 pub fn walk_mask(w: &World, q: Vec2) -> bool {
     let (x, y) = (q.x.floor() as i32, q.y.floor() as i32);
     let inside = x >= 0 && y >= 0 && (x as usize) < w.map.width && (y as usize) < w.map.height;
-    inside && (w.view_state(P1, x, y) == aoe_core::FogState::Unexplored || w.map.is_walkable(x, y))
+    inside && (w.view_state(me(), x, y) == aoe_core::FogState::Unexplored || w.map.is_walkable(x, y))
 }
 
 pub fn template(seed: u64, dat: Option<&DatFile>) -> World {
@@ -133,7 +149,7 @@ pub struct HuntOutcome {
 impl One {
     fn reset(&mut self, templates: &[World]) {
         let mut w = templates[self.rng.below(templates.len())].clone();
-        self.tc = w.entities.iter().find(|e| e.owner == P1 && e.kind == UnitKind::TownCenter).map_or(Vec2::ZERO, |e| e.pos);
+        self.tc = w.entities.iter().find(|e| e.owner == me() && e.kind == UnitKind::TownCenter).map_or(Vec2::ZERO, |e| e.pos);
         let ((nmin, nmax), (dmin, dmax)) = self.prey.setup();
         let (mw, mh) = (w.map.width as f32, w.map.height as f32);
         let ang = self.rng.range(0.0, std::f32::consts::TAU);
@@ -153,17 +169,17 @@ impl One {
         if self.rng.below(2) == 0 {
             let a = self.rng.range(0.0, std::f32::consts::TAU);
             let spot = self.herd + Vec2::new(a.cos(), a.sin()) * self.rng.range(3.0, 12.0);
-            if let Some(tile) = w.find_build_spot_near(P1, UnitKind::StoragePit, spot, 0, 4) {
+            if let Some(tile) = w.find_build_spot_near(me(), UnitKind::StoragePit, spot, 0, 4) {
                 let (fw, fh) = UnitKind::StoragePit.footprint();
                 w.map.set_building_footprint(tile, (fw, fh), UnitKind::StoragePit, true);
                 let pos = Vec2::new(tile.0 as f32 + fw as f32 * 0.5, tile.1 as f32 + fh as f32 * 0.5);
-                w.spawn_entity(P1, UnitKind::StoragePit, pos, 0, 1.0, tile);
+                w.spawn_entity(me(), UnitKind::StoragePit, pos, 0, 1.0, tile);
                 pit = true;
             }
         }
-        let mut vils = w.entities.iter().filter(|e| e.owner == P1 && e.kind == UnitKind::Villager).map(|e| e.id);
+        let mut vils = w.entities.iter().filter(|e| e.owner == me() && e.kind == UnitKind::Villager).map(|e| e.id);
         self.slots = [vils.next(), vils.next(), vils.next()];
-        self.food0 = w.player(P1).stats.gathered.food;
+        self.food0 = w.player(me()).stats.gathered.food;
         self.world = w;
         self.dead = 0;
         self.t = 0;
@@ -188,7 +204,7 @@ impl One {
         self.world
             .entities
             .iter()
-            .filter(|e| e.owner == P1 && matches!(e.kind, UnitKind::TownCenter | UnitKind::StoragePit) && e.is_completed() && !e.is_dying())
+            .filter(|e| e.owner == me() && matches!(e.kind, UnitKind::TownCenter | UnitKind::StoragePit) && e.is_completed() && !e.is_dying())
             .map(|e| (e.id, e.pos))
             .min_by(|a, b| a.1.distance(p).total_cmp(&b.1.distance(p)))
     }
@@ -199,7 +215,7 @@ impl One {
         let mut v: Vec<usize> = (0..w.entities.len())
             .filter(|&i| {
                 let e = &w.entities[i];
-                e.kind == self.prey.kind() && !(e.is_dying() && !e.is_carcass) && w.shown_to(P1, i)
+                e.kind == self.prey.kind() && !(e.is_dying() && !e.is_carcass) && w.shown_to(me(), i)
                     && (!e.is_carcass || e.resource_left > 0.0)
             })
             .collect();
@@ -253,7 +269,7 @@ impl One {
                 None => false,
                 // DropOff has no mask in the engine; `command` already required a load and a site.
                 Some(Command::DropOff { .. }) => true,
-                Some(c) => self.world.check_command(P1, &c).is_some_and(|k| k.allowed()),
+                Some(c) => self.world.check_command(me(), &c).is_some_and(|k| k.allowed()),
             },
         }
     }
@@ -300,7 +316,7 @@ impl One {
             k += 3;
         }
         debug_assert_eq!(k, 19);
-        obs[19] = (w.player(P1).resources.wood >= 120.0) as u8 as f32;
+        obs[19] = (w.player(me()).resources.wood >= 120.0) as u8 as f32;
         let mut j = 20;
         for &i in self.animals(p).iter().take(N_ANIM) {
             let a = &w.entities[i];
@@ -333,14 +349,14 @@ impl One {
                 if let Command::Build { .. } = c {
                     unreachable!("the skill does not build");
                 }
-                cmds.push((P1, c));
+                cmds.push((me(), c));
             }
         }
         for k in 0..FRAME_SKIP {
             self.world.step(if k == 0 { &cmds } else { &[] });
         }
         self.t += 1;
-        let food = self.world.player(P1).stats.gathered.food;
+        let food = self.world.player(me()).stats.gathered.food;
         let mut r = (food - self.food0) / 10.0;
         self.food0 = food;
         match self.t {
@@ -350,7 +366,7 @@ impl One {
         }
         for s in 0..SLOTS {
             if let Some(id) = self.slots[s]
-                && self.world.entity(id).is_none_or(|e| e.is_dying() || e.owner != P1)
+                && self.world.entity(id).is_none_or(|e| e.is_dying() || e.owner != me())
             {
                 self.slots[s] = None;
                 self.dead += 1;
@@ -367,7 +383,7 @@ impl One {
 
     fn outcome(&self) -> HuntOutcome {
         HuntOutcome {
-            food: self.world.player(P1).stats.gathered.food,
+            food: self.world.player(me()).stats.gathered.food,
             food4: self.food4,
             food8: self.food8,
             villagers_lost: self.dead,
@@ -449,7 +465,7 @@ impl Hunt {
         let v: Vec<_> = e.slots.iter().flatten().filter_map(|id| w.entity(*id)).map(|x| (x.pos, format!("{:?}", x.state), x.carry_amount)).collect();
         let a: Vec<_> = (0..w.entities.len())
             .filter(|&k| w.entities[k].kind == e.prey.kind())
-            .map(|k| { let x = &w.entities[k]; (x.pos, x.hp, x.is_carcass, x.resource_left, w.shown_to(P1, k)) })
+            .map(|k| { let x = &w.entities[k]; (x.pos, x.hp, x.is_carcass, x.resource_left, w.shown_to(me(), k)) })
             .collect();
         format!("t{} herd {:?} tc {:?}\n  vils {v:?}\n  prey {a:?}", e.t, e.herd, e.tc)
     }

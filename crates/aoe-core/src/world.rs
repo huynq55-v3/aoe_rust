@@ -1486,6 +1486,11 @@ impl World {
         if self.tech_state(player, tech) != crate::tech::tech_state::AVAILABLE {
             return Some("Not available");
         }
+        if let Some(m) = self.config.max_age
+            && [Age::Tool, Age::Bronze, Age::Iron].into_iter().any(|a| a > m && self.age_tech_id(player, a) == Some(tech))
+        {
+            return Some("Age locked");
+        }
         // `do_command_research`: a building researching is busy; its unit queue is not (it is
         // cancelled when the research starts).
         if b.train_queue.iter().any(|j| !matches!(j.kind, TrainJobKind::Unit(_))) {
@@ -2139,6 +2144,9 @@ impl World {
         let Some(next_age) = p.age.next() else {
             return Err("Already at maximum age");
         };
+        if self.config.max_age.is_some_and(|m| next_age > m) {
+            return Err("Age locked");
+        }
         if p.researching_age.is_some() {
             return Err("Age advance already in progress");
         }
