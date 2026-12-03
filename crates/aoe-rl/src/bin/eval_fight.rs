@@ -72,7 +72,7 @@ fn main() {
         // More than one: a summary line each, as `all`.
         let all = all || lessons.len() > 1;
         let greedy_cells = !args.iter().any(|a| a == "--sample");
-        println!("{n} ván mỗi bài, lệnh bốc như lúc train, ô xây {}", if greedy_cells { "chọn ô tốt nhất" } else { "cũng bốc theo xác suất" });
+        println!("{n} ván mỗi bài, lệnh bốc như lúc train, ô xây {}, ô đi bốc theo xác suất", if greedy_cells { "chọn ô tốt nhất" } else { "cũng bốc theo xác suất" });
         for lesson in lessons {
             let e = aoe_rl::envs::lesson_eval::eval_lesson(lesson, n, maps, &model, dat.as_ref(), greedy_cells);
             if all {

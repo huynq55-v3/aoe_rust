@@ -168,9 +168,11 @@ pub struct EntityPpo {
     /// Epsilon exploration on the verb head: the policy is `(1 − ε)·π + ε·uniform` over the
     /// legal verbs, in sampling and in the PPO ratio alike (so it stays on-policy).
     pub eps: f32,
-    /// `act_probs` takes the most likely cell even when it samples the verb (evaluating
-    /// placement: a rare verb such as a build is never the most likely one).
-    pub greedy_cells: bool,
+    /// Spatial heads for which `act_probs` takes the most likely cell even when it samples
+    /// the verb (evaluating build placement: a rare verb such as a build is never the most
+    /// likely one). Empty: none. A walk keeps its sampled cell (always the same most likely
+    /// cell makes a scout or a hunter walk to the same spot over and over).
+    pub greedy_cells: Vec<bool>,
 }
 
 struct Batch {
@@ -195,7 +197,7 @@ impl EntityPpo {
             .with_grad_clipping(Some(burn::optim::grad_clipping::GradientClippingConfig::Norm(cfg.max_grad_norm)))
             .init();
         let rng = Rng::new(cfg.seed);
-        Self { cfg, dims, heads, model: Some(model), optim, dev: ad, plain: dev, rng, eps: 0.0, greedy_cells: false }
+        Self { cfg, dims, heads, model: Some(model), optim, dev: ad, plain: dev, rng, eps: 0.0, greedy_cells: Vec::new() }
     }
 
     pub fn model(&self) -> &EntityPolicy {
@@ -304,7 +306,7 @@ impl EntityPpo {
             }
             if let Some(s) = self.heads.cell[verb] {
                 let cr = &c_lp[(i * dm.nsp + s) * cells..(i * dm.nsp + s + 1) * cells];
-                a.cell = self.pick(cr, greedy || self.greedy_cells);
+                a.cell = self.pick(cr, greedy || self.greedy_cells.get(s).copied().unwrap_or(false));
                 lp += cr[a.cell];
             }
             acts.push(a);

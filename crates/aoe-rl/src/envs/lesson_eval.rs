@@ -2,12 +2,12 @@
 //! the drop site went (berries, Granary, wood, Storage Pit), the tiles found (scouting), the
 //! hunt (gazelles), the Tool Age (age lessons), what the economy holds (economy), plus the
 //! verbs each side used most. The build cell is the most likely one (training samples it),
-//! the rest of the actions are sampled as in training (a rare verb such as a build is never
-//! the most likely one). Used by `eval_fight --lesson` and, every few minutes, by
+//! the rest of the actions, walks included, are sampled as in training (a rare verb such as a
+//! build is never the most likely one; a walk always to its most likely cell goes nowhere). Used by `eval_fight --lesson` and, every few minutes, by
 //! `train_fight`.
 
 use crate::entity_ppo::EntityPpo;
-use crate::envs::fight::{DIMS, Game, MASK, N_VERBS, OBS, Opponent, heads, start, verb_name};
+use crate::envs::fight::{DIMS, Game, MASK, N_SPATIAL, N_VERBS, OBS, Opponent, heads, start, verb_name};
 use crate::envs::lessons::{HERD, Lesson, SCOUT_TILES};
 use crate::ppo::PpoConfig;
 use aoe_core::{PlayerId, UnitKind, World};
@@ -139,7 +139,8 @@ pub fn eval_lesson(lesson: Lesson, n: usize, maps: u64, model: &str, dat: Option
             let cfg = PpoConfig { hidden: 128, ..Default::default() };
             let mut ppo = EntityPpo::new(cfg, DIMS, heads(), Device::flex());
             ppo.eps = 0.0;
-            ppo.greedy_cells = greedy_cells;
+            // Build cells only: the Move head (spatial 0) keeps sampling.
+            ppo.greedy_cells = (0..N_SPATIAL).map(|s| greedy_cells && s > 0).collect();
             let m = ppo.model().clone().load_file(model.trim_end_matches(".bpk"));
             ppo.set_model(m);
             let mut w = start(seed, dat);

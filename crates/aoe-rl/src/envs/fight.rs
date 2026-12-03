@@ -146,7 +146,7 @@ pub const TRAIN_BASE: usize = BUILD_BASE + BUILD_KINDS.len();
 pub const RESEARCH_BASE: usize = TRAIN_BASE + TRAIN_KINDS.len();
 pub const N_VERBS: usize = RESEARCH_BASE + TECHS.len();
 /// Spatial verbs: Move, then one per building of `BUILD_KINDS` (cell-head order).
-const N_SPATIAL: usize = 1 + BUILD_KINDS.len();
+pub const N_SPATIAL: usize = 1 + BUILD_KINDS.len();
 
 pub fn train_verb(k: UnitKind) -> usize {
     TRAIN_BASE + TRAIN_KINDS.iter().position(|&x| x == k).expect("not a trained kind")
