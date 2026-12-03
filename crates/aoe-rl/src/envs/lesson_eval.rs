@@ -206,6 +206,7 @@ pub fn eval_lesson(lesson: Lesson, n: usize, maps: u64, model: &str, dat: Option
                             metrics.push(("dân lúc lên", v as f32));
                         }
                         metrics.push(("dân cuối", villagers(w, p) as f32));
+                        metrics.push(("nhà dân", w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::House).count() as f32));
                     }
                     Lesson::Economy | Lesson::Full => {
                         let houses = w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::House && !e.is_dying()).count();

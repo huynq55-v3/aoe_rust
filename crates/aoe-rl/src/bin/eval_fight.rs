@@ -4,7 +4,8 @@
 //!   PLAN_NET=target/plan_net.bpk PLAN_TOPK=5 cargo run --release -p aoe-rl --bin eval_fight -- \
 //!       [--n 6] [--maps 64] [--model target/fight_model.bpk] [--eps 0] [--max-min 60] [--res low]
 //!
-//! `--lesson all` plays every lesson (one summary line each); `--lesson berries|bg|...` plays that lesson instead (`envs::lessons`): actions sampled as
+//! `--lesson all` plays every lesson (one summary line each), `--lesson age_easy,age` those
+//! lessons; `--lesson berries|bg|...` plays that lesson instead (`envs::lessons`): actions sampled as
 //! in training but the build cell the most likely one (`--sample`: the cell sampled too), and
 //! tells per side where the Granary went and the score.
 
@@ -63,8 +64,13 @@ fn main() {
         let lessons: Vec<Lesson> = if all {
             aoe_rl::envs::lessons::LESSONS.iter().copied().filter(|&l| l != Lesson::Full).collect()
         } else {
-            vec![Lesson::parse(&args[i + 1]).expect("--lesson: all, berries, bg, scout, wood, bs, hunt, age_easy, age, eco")]
+            args[i + 1]
+                .split(',')
+                .map(|l| Lesson::parse(l.trim()).unwrap_or_else(|| panic!("--lesson {l}: all, or some of berries, bg, scout, wood, bs, hunt, age_easy, age, eco")))
+                .collect()
         };
+        // More than one: a summary line each, as `all`.
+        let all = all || lessons.len() > 1;
         let greedy_cells = !args.iter().any(|a| a == "--sample");
         println!("{n} ván mỗi bài, lệnh bốc như lúc train, ô xây {}", if greedy_cells { "chọn ô tốt nhất" } else { "cũng bốc theo xác suất" });
         for lesson in lessons {

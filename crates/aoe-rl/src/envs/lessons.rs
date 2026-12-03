@@ -43,7 +43,7 @@ pub enum Lesson {
     /// many villagers: `0.25 + 0.75·(1 − minutes / 15) + 0.03·villagers` then; short of it after
     /// 15 minutes, up to 0.2 for the way there (food toward the 500, the two buildings).
     Age,
-    /// The normal start with 400 food and 250 wood, no unit trained (the food stays for the
+    /// The normal start with 500 food (the age's cost) and 250 wood, no unit trained (the food stays for the
     /// age), no building but the Granary, Storage Pit and Barracks (the wood stays for the
     /// two the age needs): reach the Tool Age in 4 minutes, `0.25 + 0.75·(1 − minutes / 4)`, else up to 0.2 for the way there.
     AgeEasy,
@@ -296,7 +296,7 @@ impl Lesson {
             }
             Lesson::AgeEasy => {
                 for &(p, _) in &tcs {
-                    w.player_mut(p).resources = aoe_core::Resources { food: 400.0, wood: 250.0, gold: 0.0, stone: 0.0 };
+                    w.player_mut(p).resources = aoe_core::Resources { food: 500.0, wood: 250.0, gold: 0.0, stone: 0.0 };
                 }
             }
             Lesson::Age | Lesson::Economy | Lesson::Full => {}
@@ -728,14 +728,14 @@ mod tests {
         let mut w = crate::envs::fight::start(5, None);
         Lesson::AgeEasy.setup(&mut w, &mut Rng::new(5));
         let p = PlayerId(1);
-        assert_eq!(w.player(p).resources.food, 400.0);
+        assert_eq!(w.player(p).resources.food, 500.0);
         assert!(!Lesson::AgeEasy.allows_train(UnitKind::Villager) && Lesson::Age.allows_train(UnitKind::Villager));
         assert!(!Lesson::Age.allows_train(UnitKind::Clubman));
         assert!(!Lesson::AgeEasy.allows_build(UnitKind::House) && Lesson::AgeEasy.allows_build(UnitKind::Granary));
         let mut t = Track::default();
         Lesson::AgeEasy.track(&w, p, &mut t);
         let before = Lesson::AgeEasy.score(&w, p, &t).unwrap();
-        assert!((before - 0.08).abs() < 1e-4, "400 of 500 food: {before}");
+        assert!((before - 0.1).abs() < 1e-4, "all 500 food: {before}");
         w.player_mut(p).age = aoe_core::Age::Tool;
         Lesson::AgeEasy.track(&w, p, &mut t);
         let after = Lesson::AgeEasy.score(&w, p, &t).unwrap();
