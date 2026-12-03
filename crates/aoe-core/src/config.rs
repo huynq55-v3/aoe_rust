@@ -264,6 +264,32 @@ pub struct GameConfig {
     /// (the default) leaves ages open.
     #[serde(default)]
     pub max_age: Option<crate::types::Age>,
+    /// Starting stock (`TRIBE_Game::ResourceLevel`, `tworld.cpp:806-831`): `None` keeps the
+    /// default; see [`ResourceLevel`].
+    #[serde(default)]
+    pub resource_level: Option<ResourceLevel>,
+}
+
+/// The game setup's starting resources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResourceLevel {
+    /// 200 food, 200 wood, 0 gold, 100 stone.
+    Low,
+    /// 500 food, 500 wood, 0 gold, 250 stone.
+    Medium,
+    /// 1000 food, 1000 wood, 0 gold, 750 stone.
+    High,
+}
+
+impl ResourceLevel {
+    pub fn stock(self) -> crate::types::Resources {
+        let (food, wood, stone) = match self {
+            ResourceLevel::Low => (200.0, 200.0, 100.0),
+            ResourceLevel::Medium => (500.0, 500.0, 250.0),
+            ResourceLevel::High => (1000.0, 1000.0, 750.0),
+        };
+        crate::types::Resources { food, wood, gold: 0.0, stone }
+    }
 }
 
 fn default_true() -> bool {
@@ -301,6 +327,7 @@ impl Default for GameConfig {
             cheats: false,
             infinite_farms: true,
             max_age: None,
+            resource_level: None,
         }
     }
 }

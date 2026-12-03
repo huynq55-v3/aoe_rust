@@ -17,7 +17,7 @@ pub use ai::ScriptedAi;
 pub use replay::Replay;
 pub use command::{Command, Observation, ObservedEntity};
 pub use config::{
-    CivChoice, CivId, GameConfig, MapSize, MapType, PlayerSlot, RevealMode,
+    CivChoice, CivId, GameConfig, MapSize, MapType, PlayerSlot, ResourceLevel, RevealMode,
 };
 pub use fog::{FogOfWar, FogState};
 pub use map::{TerrainKind, TileMap};

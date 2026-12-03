@@ -1,4 +1,5 @@
-//! `ĐánhNhau1`: two Shang sides on a Tiny map, every age open, play until one side has
+//! `ĐánhNhau1`: two Shang sides under the standard solo rules (Large Hill Country, up to the
+//! Bronze Age, no walls or towers, Medium resources), play until one side has
 //! nothing left (the engine's standard defeat: no finished building or unit) or the cap
 //! (a draw, only with `--cap-min`). Reward: a win pays +1 plus a fast-win bonus
 //! ([`win_reward`]), −1 loss, 0 draw, plus potential shaping on the
@@ -64,7 +65,7 @@ pub const SCORE_SHAPE: f32 = 0.3;
 pub const K: usize = 64;
 /// Per-entity features: 17 numbers, a one-hot over `UnitKind::ALL`, a carcass flag.
 pub const F: usize = 17 + UnitKind::ALL.len() + 1;
-pub const G: usize = 16;
+pub const G: usize = 32;
 pub const CELLS: usize = G * G;
 pub const GC: usize = 8;
 /// Scalars: 24 base, the age (one-hot), the techs of `TECHS` done.
@@ -236,13 +237,56 @@ const BUILD_MASK_EVERY: u64 = 60;
 /// Gazelles hunted only within this many tiles of a meat drop.
 const GAZELLE_FAR: f32 = 32.0;
 
+/// Starting resources of every game: 0 the engine default, 1 low, 2 medium, 3 high
+/// (`train_fight --res low|medium|high|default`).
+pub static RES_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// Parses `--res`.
+pub fn parse_res(s: &str) -> u8 {
+    match s {
+        "low" => 1,
+        "medium" => 2,
+        "high" => 3,
+        "default" => 0,
+        _ => panic!("--res: low, medium, high or default"),
+    }
+}
+
 pub fn start(seed: u64, dat: Option<&aoe_assets::DatFile>) -> World {
-    let mut cfg = aoe_env::scenario::two_side_config(MapSize::Tiny, 1, 1, seed);
-    cfg.max_age = None;
+    // The standard solo rules ("Đời 3 Không Thành"): Large Hill Country, up to the Bronze Age,
+    // no walls or towers.
+    let mut cfg = aoe_env::scenario::two_side_config(MapSize::Large, 1, 1, seed);
+    cfg.map_type = aoe_core::MapType::HillCountry;
+    cfg.max_age = Some(aoe_core::Age::Bronze);
+    cfg.no_walls_or_towers = true;
+    cfg.resource_level = match RES_LEVEL.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(aoe_core::ResourceLevel::Low),
+        2 => Some(aoe_core::ResourceLevel::Medium),
+        3 => Some(aoe_core::ResourceLevel::High),
+        _ => None,
+    };
     for s in &mut cfg.players {
         s.civ = CivChoice::Fixed(CivId::Shang);
     }
     World::new(cfg, dat)
+}
+
+/// The centre of grid cell `c` (a `G`×`G` grid over the map).
+fn cell_center(mw: usize, mh: usize, c: usize) -> Vec2 {
+    let (gx, gy) = (c % G, c / G);
+    Vec2::new((gx as f32 + 0.5) * mw as f32 / G as f32, (gy as f32 + 0.5) * mh as f32 / G as f32)
+}
+
+/// How far (tiles) a build spot may lie from the centre of the cell picked.
+fn cell_reach(mw: usize, mh: usize) -> i32 {
+    (((mw.max(mh) as f32 / G as f32) * 0.5).ceil() as i32 + 1).max(3)
+}
+
+/// The cell holding world position `p`.
+fn world_to_cell(mw: usize, mh: usize, p: Vec2) -> usize {
+    let gx = ((p.x / mw as f32 * G as f32) as usize).min(G - 1);
+    let gy = ((p.y / mh as f32 * G as f32) as usize).min(G - 1);
+    gy * G + gx
 }
 
 fn side_player(s: usize) -> PlayerId {
@@ -435,7 +479,7 @@ impl Side {
         self.build_masks_at = Some(w.tick);
         let count = |k: UnitKind| self.belief.own_buildings().filter(|e| e.kind == k).count();
         let (mw, mh) = (self.belief.width, self.belief.height);
-        let reach = crate::skills::age::cell_reach(mw, mh);
+        let reach = cell_reach(mw, mh);
         for (i, &kind) in BUILD_KINDS.iter().enumerate() {
             let afford = self.belief.resources_stock.can_afford(w.unit_cost(self.player, kind));
             let m = &mut self.build_masks[i];
@@ -448,7 +492,7 @@ impl Side {
                 let (gx, gy) = (c % G, c / G);
                 let (x0, x1, y0, y1) = (gx * mw / G, (gx + 1) * mw / G, gy * mh / G, (gy + 1) * mh / G);
                 let explored = (y0..y1).any(|y| (x0..x1).any(|x| self.belief.fog[y * mw + x] != FogState::Unexplored));
-                if explored && has_spot_for_building(w, &self.belief, kind, crate::skills::age::cell_center(mw, mh, c), reach) {
+                if explored && has_spot_for_building(w, &self.belief, kind, cell_center(mw, mh, c), reach) {
                     m[c] = true;
                 }
             }
@@ -661,7 +705,7 @@ impl Side {
         }
         // Grid: own units, own buildings, enemy units, enemy buildings, trees, food, explored, me.
         let g0 = S + P + K * F;
-        let cell = |p: Vec2| crate::skills::age::world_to_cell(w.map.width, w.map.height, p);
+        let cell = |p: Vec2| world_to_cell(w.map.width, w.map.height, p);
         let mut put = |ch: usize, p: Vec2, v: f32| {
             let i = g0 + ch * CELLS + cell(p);
             o[i] = (o[i] + v).min(1.0);
@@ -702,7 +746,7 @@ impl Side {
         self.steps += 1;
         self.verb_hist[a.verb] += 1;
         let pl = self.player;
-        let at = |c: usize| crate::skills::age::cell_center(w.map.width, w.map.height, c);
+        let at = |c: usize| cell_center(w.map.width, w.map.height, c);
         let cmd = if a.verb >= RESEARCH_BASE {
             Some(Command::Research { building: me, tech: TECHS[a.verb - RESEARCH_BASE] })
         } else if a.verb >= TRAIN_BASE {
@@ -710,7 +754,7 @@ impl Side {
         } else if a.verb >= BUILD_BASE {
             let kind = BUILD_KINDS[a.verb - BUILD_BASE];
             let from = self.belief.own_entity(me).map_or(Vec2::ZERO, |e| e.pos);
-            let reach = crate::skills::age::cell_reach(w.map.width, w.map.height);
+            let reach = cell_reach(w.map.width, w.map.height);
             // The cell's mask may be up to BUILD_MASK_EVERY frames old: re-check placement.
             self.build_masks_at = None;
             spot_for_building(w, &self.belief, kind, at(a.cell), reach, from, true).map(|tile| Command::Build { builders: vec![me], kind, tile })
@@ -723,7 +767,7 @@ impl Side {
     }
 
     fn core_answer(&mut self, w: &World, me: EntityId, slots: &[Slot], a: UnitAction) -> Option<Command> {
-        let at = |c: usize| crate::skills::age::cell_center(w.map.width, w.map.height, c);
+        let at = |c: usize| cell_center(w.map.width, w.map.height, c);
         let verb = [Verb::Hold, Verb::Move, Verb::Click, Verb::Gazelle, Verb::Keep][a.verb];
         match verb {
             Verb::Hold => {
@@ -1305,10 +1349,9 @@ mod tests {
     fn a_rich_side_ages_up_and_researches() {
         let Some(dat) = test_dat() else { return };
         let mut w = start(5, Some(&dat));
-        for p in [side_player(0), side_player(1)] {
-            let r = &mut w.player_mut(p).resources;
-            (r.food, r.wood, r.gold, r.stone) = (3000.0, 3000.0, 3000.0, 3000.0);
-        }
+        // Only the asked side is rich: a rich bot razes it before the Tool Age on a Large map.
+        let r = &mut w.player_mut(side_player(0)).resources;
+        (r.food, r.wood, r.gold, r.stone) = (3000.0, 3000.0, 3000.0, 3000.0);
         let mut g = Game::new(w, 5, Opponent::Bot);
         let (mut o, mut m) = (vec![0.0; OBS], vec![false; MASK]);
         let ages = research_verb(101);
@@ -1317,9 +1360,14 @@ mod tests {
         while g.w.tick < 30 * 60 * 12 && !g.done {
             g.obs(&mut o, &mut m);
             let have = |k: UnitKind| g.sides[0].belief.own_buildings().any(|e| e.kind == k);
+            // The legal cell nearest the town center (a Large map: the first one may be far).
+            let tc = g.sides[0].belief.own_buildings().find(|e| e.kind == UnitKind::TownCenter).map_or(Vec2::ZERO, |e| e.pos);
+            let (mw, mh) = (g.w.map.width, g.w.map.height);
             let first_cell = |v: usize, m: &[bool]| {
                 let off = N_VERBS + K + (1 + v - BUILD_BASE) * CELLS;
-                (0..CELLS).find(|&c| m[off + c]).unwrap_or(0)
+                (0..CELLS).filter(|&c| m[off + c]).min_by(|&a, &b| {
+                    cell_center(mw, mh, a).distance(tc).total_cmp(&cell_center(mw, mh, b).distance(tc))
+                }).unwrap_or(0)
             };
             let a = if m[ages] {
                 UnitAction { verb: ages, ..Default::default() }
@@ -1346,8 +1394,10 @@ mod tests {
         let sc = &g.w.player(side_player(0)).score;
         let groups: Vec<i32> = (0..5).map(|k| sc.group(k)).collect();
         eprintln!("score {} by group {groups:?}", sc.total);
-        // Two techs at 2 points each, plus the most techs (50): the other side researched nothing.
-        assert!(sc.group(aoe_core::score::TECHNOLOGY) >= 54, "technology score {}", sc.group(aoe_core::score::TECHNOLOGY));
+        // 2 points per tech done (the bot researches too, so "most techs" is not a given).
+        let done = g.w.tech[side_player(0).0 as usize].attribute(21) as i32; // the DAT's tech count
+        assert!(done >= 3, "techs counted {done}");
+        assert_eq!(sc.id(17), 2 * done, "technology score");
         assert_eq!(st(101), aoe_core::tech::tech_state::DONE, "no Tool Age");
         assert!(researched >= 2, "researched {researched} Tool Age techs");
     }

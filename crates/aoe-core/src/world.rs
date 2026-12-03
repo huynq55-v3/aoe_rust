@@ -751,6 +751,11 @@ impl World {
         for pi in 0..world.players.len() {
             world.refresh_player_masters(PlayerId(pi as u8));
         }
+        if let Some(level) = world.config.resource_level {
+            for p in world.players.iter_mut().skip(1) {
+                p.resources = level.stock();
+            }
+        }
         world.recompute_pop_and_caps();
         world.update_sight();
         world.reveal_start_to_allies();

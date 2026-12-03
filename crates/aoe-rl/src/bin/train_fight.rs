@@ -5,6 +5,8 @@
 //! - `--load PATH`: start from a saved model (`.bpk`).
 //! - `--fast-bonus B --fast-min M`: a win pays `1 + B·max(0, 1 − minutes/M)` (default 0.5, 60);
 //!   a loss stays −1.
+//! - `--res low|medium|high|default`: starting resources (default medium: 500 food, 500 wood,
+//!   250 stone, as the original's Medium setting).
 //! - `--eps E`: epsilon exploration on the verb head (default 0.05): a share E of the choice is
 //!   uniform over the legal verbs.
 //! - `--stream PORT`: live page on http://127.0.0.1:PORT/ (8 games, P1's view).
@@ -33,6 +35,9 @@ fn main() {
     let seed: u64 = arg(&args, "--seed", 1);
     let cap_min: f32 = arg(&args, "--cap-min", 0.0);
     aoe_rl::envs::fight::CAP.store((cap_min * 60.0 * 30.0) as u64, std::sync::atomic::Ordering::Relaxed);
+    let res: String = arg(&args, "--res", "medium".to_string());
+    aoe_rl::envs::fight::RES_LEVEL.store(aoe_rl::envs::fight::parse_res(&res), std::sync::atomic::Ordering::Relaxed);
+    println!("starting resources: {res}");
     let fast_bonus: f32 = arg(&args, "--fast-bonus", 0.5);
     let fast_min: f32 = arg(&args, "--fast-min", 60.0);
     aoe_rl::envs::fight::FAST_BONUS.store(fast_bonus.to_bits(), std::sync::atomic::Ordering::Relaxed);
