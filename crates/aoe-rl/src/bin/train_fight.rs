@@ -7,7 +7,7 @@
 //!   a loss stays −1.
 //! - `--res low|medium|high|default`: starting resources (default low: 200 food, 200 wood,
 //!   100 stone, as the original's Low setting).
-//! - `--lessons berries,granary,scout,wood,bs,hunt_easy,hunt,elephant,farm,farm_age,farm_full,eco,full`: the curriculum (`envs::lessons`, this by default; the age lessons `age_easy,age_mid,age`, which pay for the age itself, are left out);
+//! - `--lessons berries,granary,scout,wood,bs,herd,hunt_easy,hunt,elephant,farm,farm_age,farm_full,eco,full`: the curriculum (`envs::lessons`, this by default; the age lessons `age_easy,age_mid,age`, which pay for the age itself, are left out);
 //!   `--full F` the share of full games (default 0.3), the other lessons split the rest, a
 //!   lesson done well less often. `--lessons full` is the full game only.
 //! - `--eval-every MIN` (default 10, 0 = off), `--eval-n N` (default 20): every MIN minutes,
@@ -16,6 +16,10 @@
 //!   `<csv-out>_eval.csv`.
 //! - `--eps E`: epsilon exploration on the verb head (default 0.05): a share E of the choice is
 //!   uniform over the legal verbs.
+//! - `--demos DIR`: first learn by imitation from the games a person played in the client
+//!   (`demo_starts`, then `aoe-client --play`; `DIR` default there `demos/played`), `--bc-epochs N`
+//!   passes over them (default 5; 0: only list what each game teaches and stop); `--bc-only`:
+//!   save the model after it (to `--model-out`) and stop.
 //! - `--stream PORT`: live page on http://127.0.0.1:PORT/ (8 games, P1's view).
 //! Writes the model after every update (`--model-out`, default `target/fight_model`) and a
 //! CSV log (`--csv-out`, default `target/train_fight.csv`).
@@ -77,6 +81,29 @@ fn main() {
         aoe_rl::envs::fight::load_model(&mut ppo, &p);
         println!("loaded {p}");
     }
+    if let Some(i) = args.iter().position(|a| a == "--demos") {
+        let dir = args.get(i + 1).cloned().unwrap_or_else(|| "demos/played".to_string());
+        let bc_epochs: usize = arg(&args, "--bc-epochs", 5);
+        println!("học bắt chước từ {dir}:");
+        let d = aoe_rl::envs::fight::load_demos(&dir, dat.as_ref());
+        let kinds: Vec<String> = d.kinds.iter().map(|(k, n)| format!("{k} {n}")).collect();
+        println!("tổng {} mẫu | {}", d.act.len(), kinds.join(", "));
+        // `--bc-epochs 0`: only what the games teach, nothing learnt or saved.
+        if bc_epochs == 0 {
+            return;
+        }
+        if !d.act.is_empty() {
+            for e in 0..bc_epochs {
+                let acc = ppo.bc_update(&d.obs, &d.mask, &d.act, &d.ret, 1);
+                println!("  lượt {}: đoán đúng lệnh {:.0}%", e + 1, acc * 100.0);
+            }
+        }
+        if args.iter().any(|a| a == "--bc-only") {
+            ppo.model().clone().save_file(&model_out).expect("cannot save the model");
+            println!("đã lưu {model_out}");
+            return;
+        }
+    }
     let min_batch: usize = arg(&args, "--min-batch", (n_envs / 2).clamp(1, 8));
     let wait_us: u64 = arg(&args, "--batch-wait-us", 1500);
     let stream = args.iter().position(|a| a == "--stream").map(|i| {
@@ -86,7 +113,7 @@ fn main() {
         println!("live page: http://127.0.0.1:{}/", hub.port());
         hub
     });
-    let lessons: String = arg(&args, "--lessons", "berries,granary,scout,wood,bs,hunt_easy,hunt,elephant,farm,farm_age,farm_full,eco,full".to_string());
+    let lessons: String = arg(&args, "--lessons", "berries,granary,scout,wood,bs,herd,hunt_easy,hunt,elephant,farm,farm_age,farm_full,eco,full".to_string());
     let mut on = [false; N_LESSONS];
     for l in lessons.split(',') {
         on[Lesson::parse(l.trim()).unwrap_or_else(|| panic!("--lessons: berries, granary, scout, wood, bs, hunt_easy, hunt, elephant, age_easy, age_mid, age, farm, farm_age, farm_full, eco, full")).index()] = true;

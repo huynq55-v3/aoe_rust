@@ -216,6 +216,21 @@ pub fn eval_lesson(lesson: Lesson, n: usize, maps: u64, model: &str, dat: Option
                         metrics.push(("ô mới", score * SCOUT_TILES));
                         metrics.push(("dân đi xa nhất", watch[s].far));
                     }
+                    Lesson::Herd => {
+                        let home_now = |t: &crate::envs::lessons::Track| t.herd_d.iter().filter(|s| s.0 != 0 && s.2 <= crate::envs::lessons::HERD_HOME).count();
+                        let start_d = |t: &crate::envs::lessons::Track| {
+                            let v: Vec<f32> = t.herd_d.iter().filter(|s| s.0 != 0).map(|s| s.1).collect();
+                            v.iter().sum::<f32>() / v.len().max(1) as f32
+                        };
+                        let end_d = |t: &crate::envs::lessons::Track| {
+                            let v: Vec<f32> = t.herd_d.iter().filter(|s| s.0 != 0).map(|s| s.2).collect();
+                            v.iter().sum::<f32>() / v.len().max(1) as f32
+                        };
+                        let t = &g.sides[s].track;
+                        metrics.push(("con về nhà", home_now(t) as f32));
+                        metrics.push(("cách nhà lúc đầu", start_d(t)));
+                        metrics.push(("cách nhà lúc cuối", end_d(t)));
+                    }
                     Lesson::Hunt | Lesson::HuntEasy | Lesson::Elephant => {
                         let (kind, vils0) = lesson.prey().unwrap();
                         let n = herd0[s];

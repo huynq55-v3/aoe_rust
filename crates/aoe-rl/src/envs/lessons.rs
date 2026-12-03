@@ -45,6 +45,13 @@ pub enum Lesson {
     /// herd's meat is all delivered, or until the 5 minutes are up (then the food delivered
     /// so far).
     Hunt,
+    /// `Hunt` without the kill: 5 villagers at home, a herd of 5 gazelles as the generator
+    /// places them, nothing may be clicked (a gazelle runs from a unit that comes within its
+    /// sight, so it is pushed by walking at it from the far side). Scored by how much of the
+    /// way home the herd came: per gazelle `(start − now) / (start − HERD_HOME)` of its
+    /// distance to the drop, between −1 and 1, the mean; over once every gazelle is within
+    /// `HERD_HOME` tiles of the drop, or after 3 minutes.
+    Herd,
     /// `Hunt` with its villagers standing behind the herd (on its far side from the meat's
     /// drop): a gazelle hit flees from the hitter, so from there it runs home. The first step
     /// of luring: the value of standing behind the herd, learnt here, then pulls the
@@ -85,12 +92,13 @@ pub enum Lesson {
     Full,
 }
 
-pub const LESSONS: [Lesson; 16] = [
+pub const LESSONS: [Lesson; 17] = [
     Lesson::Berries,
     Lesson::Granary,
     Lesson::Scout,
     Lesson::Wood,
     Lesson::StoragePit,
+    Lesson::Herd,
     Lesson::HuntEasy,
     Lesson::Hunt,
     Lesson::Elephant,
@@ -118,6 +126,7 @@ impl Lesson {
             Lesson::Wood => "chặt gỗ",
             Lesson::StoragePit => "đặt BS",
             Lesson::Hunt => "lùa hươu",
+            Lesson::Herd => "đẩy hươu",
             Lesson::HuntEasy => "lùa hươu dễ",
             Lesson::Elephant => "câu voi",
             Lesson::Age => "lên đời",
@@ -131,6 +140,54 @@ impl Lesson {
         }
     }
 
+    /// The name `parse` takes (files, flags).
+    pub fn tag(self) -> &'static str {
+        match self {
+            Lesson::Berries => "berries",
+            Lesson::Granary => "granary",
+            Lesson::Scout => "scout",
+            Lesson::Wood => "wood",
+            Lesson::StoragePit => "bs",
+            Lesson::Herd => "herd",
+            Lesson::HuntEasy => "hunt_easy",
+            Lesson::Hunt => "hunt",
+            Lesson::Elephant => "elephant",
+            Lesson::AgeEasy => "age_easy",
+            Lesson::AgeMid => "age_mid",
+            Lesson::Age => "age",
+            Lesson::Farm => "farm",
+            Lesson::FarmAge => "farm_age",
+            Lesson::FarmFull => "farm_full",
+            Lesson::Economy => "eco",
+            Lesson::Full => "full",
+        }
+    }
+
+    /// What to do and what is not allowed, for a person playing the lesson as a demonstration
+    /// (the game client does not hold them to the rules: orders the lesson forbids are left
+    /// out of what the policy learns).
+    pub fn brief(self) -> &'static str {
+        match self {
+            Lesson::Berries => "Hái quả: đặt 1 BG cạnh bụi quả, cho dân hái và mang về. Chỉ xây BG, không ra dân.",
+            Lesson::Granary => "Đặt BG: đặt BG sát bụi quả trong phút đầu rồi hái (chấm 2 phút sau khi BG xong). Chỉ xây BG, không ra dân.",
+            Lesson::Scout => "Trinh sát: 1 dân đi mở bản đồ càng nhiều càng tốt trong 3 phút. Không click vào cây/quả/mỏ/thú.",
+            Lesson::Wood => "Chặt gỗ: đặt BS sát rừng, chặt và mang gỗ về. Chỉ xây BS, không ra dân.",
+            Lesson::StoragePit => "Đặt BS: đặt BS sát rừng trong phút đầu rồi chặt (chấm 2 phút sau khi BS xong). Chỉ xây BS, không ra dân.",
+            Lesson::Herd => "Đẩy hươu: KHÔNG click vào hươu. Đi vòng ra sau bầy, bước tới để hươu chạy về TC/BS.",
+            Lesson::HuntEasy => "Lùa hươu dễ: dân đứng sau bầy; bắn hươu để nó chạy về nhà, giết gần nhà, mang thịt về.",
+            Lesson::Hunt => "Lùa hươu: đi vòng ra sau bầy, bắn để hươu chạy về nhà, giết gần nhà, mang thịt về. Chỉ click hươu.",
+            Lesson::Elephant => "Câu voi: bắn voi để nó đuổi về gần nhà, cả nhóm cùng đánh, mang thịt về. Chỉ click voi.",
+            Lesson::AgeEasy => "Lên đời dễ: có sẵn 500 thịt, xây 2 trong BG/BS/Nhà lính rồi bấm lên Đời Công Cụ ở TC. Không ra dân.",
+            Lesson::AgeMid => "Lên đời vừa: ra dân, kiếm 500 thịt, xây 2 trong BG/BS/Nhà lính (mỗi loại 1, tối đa 4 nhà dân), lên Đời Công Cụ thật nhanh.",
+            Lesson::Age => "Lên đời: từ đầu ván, lên Đời Công Cụ thật nhanh với nhiều dân. Chỉ ra dân.",
+            Lesson::Farm => "Làm ruộng: đã ở Đời Công Cụ, có Chợ; xây ruộng và cho dân làm ruộng. Chỉ xây ruộng, không ra dân, không nghiên cứu.",
+            Lesson::FarmAge => "Lên đời làm ruộng: có sẵn BG, BS, 500 thịt; lên Đời Công Cụ, xây Chợ, rồi xây ruộng và làm ruộng. Không ra dân.",
+            Lesson::FarmFull => "Ruộng từ đầu: xây 2 trong BG/BS/Nhà lính (mở đời), lên đời, xây Chợ, rồi làm ruộng. Không ra dân.",
+            Lesson::Economy => "Kinh tế: làm giàu nhất có thể trong 8 phút (tài nguyên + 50 mỗi dân).",
+            Lesson::Full => "Ván đầy đủ: đánh thắng máy. [F9] lưu khi xong.",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "berries" => Some(Lesson::Berries),
@@ -140,6 +197,7 @@ impl Lesson {
             "bs" | "pit" | "storagepit" => Some(Lesson::StoragePit),
             "hunt" | "gazelle" => Some(Lesson::Hunt),
             "hunt_easy" | "hunteasy" => Some(Lesson::HuntEasy),
+            "herd" | "push" => Some(Lesson::Herd),
             "elephant" => Some(Lesson::Elephant),
             "age" => Some(Lesson::Age),
             "age_easy" | "ageeasy" => Some(Lesson::AgeEasy),
@@ -161,6 +219,7 @@ impl Lesson {
             Lesson::Granary | Lesson::StoragePit => 4 * 60 * 30,
             Lesson::Scout => 3 * 60 * 30,
             Lesson::Hunt | Lesson::HuntEasy | Lesson::Elephant => 5 * 60 * 30,
+            Lesson::Herd => 3 * 60 * 30,
             Lesson::Age | Lesson::AgeMid => 15 * 60 * 30,
             Lesson::AgeEasy => 4 * 60 * 30,
             Lesson::Wood => 5 * 60 * 30,
@@ -195,6 +254,8 @@ impl Lesson {
                 (Some(s0), None) => hunt_rate(w, p, s0),
                 _ => 0.0,
             } / 75.0),
+            // 1 = every gazelle brought home.
+            Lesson::Herd => Some(t.end.unwrap_or_else(|| herd_pull(t))),
             Lesson::Age | Lesson::AgeMid | Lesson::AgeEasy => Some(t.end.unwrap_or_else(|| age_progress(w, p))),
             // 1 = 75 wood a minute over the lesson.
             Lesson::Wood => Some(g.wood / (75.0 * 5.0)),
@@ -211,7 +272,7 @@ impl Lesson {
         match self {
             Lesson::Berries | Lesson::Granary => k == UnitKind::Granary,
             Lesson::Wood | Lesson::StoragePit => k == UnitKind::StoragePit,
-            Lesson::Scout | Lesson::Hunt | Lesson::HuntEasy | Lesson::Elephant => false,
+            Lesson::Scout | Lesson::Hunt | Lesson::HuntEasy | Lesson::Herd | Lesson::Elephant => false,
             // The wood is just enough for the two buildings that open the age.
             Lesson::AgeEasy => matches!(k, UnitKind::Granary | UnitKind::StoragePit | UnitKind::Barracks),
             Lesson::AgeMid => matches!(k, UnitKind::Granary | UnitKind::StoragePit | UnitKind::Barracks | UnitKind::House),
@@ -239,6 +300,10 @@ impl Lesson {
     /// its change, so it sums to nothing; Ng et al. 1999: the best play stays the same) to
     /// give a signal on the way: `HuntEasy`, the herd brought nearer the meat's drop.
     pub fn shaping(self, t: &Track) -> f32 {
+        if self == Lesson::Herd {
+            // The villagers drawn round to the herd's far side, where they push it home.
+            return HERD_GUIDE * t.guide;
+        }
         if self != Lesson::HuntEasy {
             return 0.0;
         }
@@ -249,7 +314,7 @@ impl Lesson {
     /// The hunting lessons: the prey and the villagers.
     pub fn prey(self) -> Option<(UnitKind, usize)> {
         match self {
-            Lesson::Hunt | Lesson::HuntEasy => Some((UnitKind::Gazelle, 5)),
+            Lesson::Hunt | Lesson::HuntEasy | Lesson::Herd => Some((UnitKind::Gazelle, 5)),
             Lesson::Elephant => Some((UnitKind::Elephant, 6)),
             _ => None,
         }
@@ -261,7 +326,8 @@ impl Lesson {
     /// The hunting lessons: only the prey; trees, berries and mines are only in the way.
     pub fn allows_gather(self, k: UnitKind) -> bool {
         match self {
-            Lesson::Scout => false,
+            // `Herd`: the gazelles are pushed, never clicked.
+            Lesson::Scout | Lesson::Herd => false,
             Lesson::Hunt | Lesson::HuntEasy | Lesson::Elephant => matches!(k, UnitKind::Gazelle | UnitKind::Elephant),
             _ => true,
         }
@@ -277,6 +343,7 @@ impl Lesson {
             | Lesson::StoragePit
             | Lesson::Hunt
             | Lesson::HuntEasy
+            | Lesson::Herd
             | Lesson::Elephant
             | Lesson::AgeEasy
             | Lesson::Farm
@@ -322,7 +389,7 @@ impl Lesson {
             t.start = Some((w.tick, economy_value(w, p)));
         }
         if let Some((kind, _)) = self.prey() {
-            track_hunt(w, p, kind, t);
+            track_hunt(w, p, kind, self == Lesson::Herd, t);
             return;
         }
         if matches!(self, Lesson::Age | Lesson::AgeMid | Lesson::AgeEasy) {
@@ -405,8 +472,9 @@ impl Lesson {
                     w.fog.unexplore(area);
                 }
             }
-            Lesson::Hunt | Lesson::HuntEasy | Lesson::Elephant => {
+            Lesson::Hunt | Lesson::HuntEasy | Lesson::Herd | Lesson::Elephant => {
                 let (kind, want) = self.prey().unwrap();
+                let size = (self == Lesson::Herd).then_some(HERD_PUSHED);
                 // The generator's map stays (obstacles) but for its lions and its own herds.
                 w.retain_entities(|e| !e.owner.is_gaia() || !matches!(e.kind, UnitKind::Lion | UnitKind::Gazelle | UnitKind::Elephant));
                 // Half the games: a Storage Pit takes the meat, no TC.
@@ -416,7 +484,7 @@ impl Lesson {
                     let drop = if pit { place_pit(w, p, tc, rng) } else { None }.unwrap_or(tc);
                     // `HuntEasy`: a herd with room behind it for the villagers.
                     let behind = (self == Lesson::HuntEasy).then_some((drop, want));
-                    let herd = place_herd(w, p, tc, kind, behind, rng);
+                    let herd = place_herd(w, p, tc, kind, size, behind, rng);
                     match (herd, behind) {
                         (Some(c), Some(_)) => stand_behind(w, p, c, drop, want),
                         _ => {
@@ -477,8 +545,9 @@ fn explored(w: &World, p: PlayerId) -> f32 {
 /// What a lesson keeps track of for one side.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Track {
-    /// `HuntEasy`: the herd's animals (id, distance from the meat's drop at the start, last
-    /// known distance; id 0 = none), for the shaping in [`Lesson::shaping`].
+    /// `HuntEasy`, `Herd`: the herd's animals (id, distance from the meat's drop at the start,
+    /// last known distance; id 0 = none), for the shaping in [`Lesson::shaping`] and the
+    /// score of `Herd`.
     pub herd_d: [(u32, f32, f32); HERD_MAX],
     /// `Granary`: the frame the Granary was finished and the food gathered by then.
     /// `Scout`: the first frame and the tiles explored then.
@@ -489,6 +558,9 @@ pub struct Track {
     pub end: Option<f32>,
     /// `Hunt`: gazelles of the side's herd at the start.
     pub herd: usize,
+    /// `Herd`: how near the villagers are to the spot behind the herd (0–1, the mean; see
+    /// [`herd_guide`]).
+    pub guide: f32,
 }
 
 /// `Economy`: stock plus 50 a villager.
@@ -536,7 +608,7 @@ fn hunt_rate(w: &World, p: PlayerId, (t0, f0): (u64, f32)) -> f32 {
     (w.player(p).stats.gathered.food - f0) / min
 }
 
-fn track_hunt(w: &World, p: PlayerId, kind: UnitKind, t: &mut Track) {
+fn track_hunt(w: &World, p: PlayerId, kind: UnitKind, push: bool, t: &mut Track) {
     if t.end.is_some() {
         return;
     }
@@ -558,6 +630,14 @@ fn track_hunt(w: &World, p: PlayerId, kind: UnitKind, t: &mut Track) {
                 slot.2 = e.pos.distance(tc);
             }
         }
+    }
+    if push {
+        t.guide = herd_guide(w, p, tc, t);
+        // `Herd`: over once every gazelle is home.
+        if t.herd_d.iter().filter(|s| s.0 != 0).all(|s| s.2 <= HERD_HOME) && t.herd_d[0].0 != 0 {
+            t.end = Some(herd_pull(t));
+        }
+        return;
     }
     match t.start {
         None => {
@@ -585,6 +665,43 @@ pub const HERD_MAX: usize = 8;
 /// `HuntEasy`: shaping weight of the herd brought home (all of it from where it stood to the
 /// drop: this much).
 pub const HERD_PULL: f32 = 0.5;
+/// `Herd`: the gazelles pushed, and how near the drop (tiles) a gazelle counts as home.
+pub const HERD_PUSHED: usize = 5;
+pub const HERD_HOME: f32 = 5.0;
+
+/// `Herd`: how much of the way home the herd came, the mean over its gazelles of
+/// `(start − now) / (start − HERD_HOME)`, each between −1 and 1.
+pub fn herd_pull(t: &Track) -> f32 {
+    let pulls: Vec<f32> =
+        t.herd_d.iter().filter(|s| s.0 != 0).map(|s| ((s.1 - s.2) / (s.1 - HERD_HOME).max(1.0)).clamp(-1.0, 1.0)).collect();
+    if pulls.is_empty() { 0.0 } else { pulls.iter().sum::<f32>() / pulls.len() as f32 }
+}
+
+/// `Herd`: weight of the shaping that draws the villagers behind the herd; the spot is this
+/// many tiles past the herd's middle on its far side from the drop (a gazelle runs from a
+/// unit within 3 tiles), and the pull reaches this far.
+pub const HERD_GUIDE: f32 = 0.3;
+pub const GUIDE_BEHIND: f32 = 4.0;
+pub const GUIDE_REACH: f32 = 30.0;
+
+/// `Herd`: per villager `1 − distance to the spot behind the herd / GUIDE_REACH` (at least 0),
+/// the mean. The spot moves with the herd, so it stays behind it on the way home.
+fn herd_guide(w: &World, p: PlayerId, home: Vec2, t: &Track) -> f32 {
+    let live: Vec<Vec2> = t.herd_d.iter().filter(|s| s.0 != 0).filter_map(|s| w.entity(aoe_core::EntityId(s.0))).map(|e| e.pos).collect();
+    if live.is_empty() {
+        return 0.0;
+    }
+    let mid = live.iter().copied().sum::<Vec2>() / live.len() as f32;
+    let spot = mid + (mid - home).normalize_or_zero() * GUIDE_BEHIND;
+    let near: Vec<f32> = w
+        .entities
+        .iter()
+        .filter(|e| e.owner == p && e.kind == UnitKind::Villager && !e.is_dying())
+        .map(|e| (1.0 - e.pos.distance(spot) / GUIDE_REACH).max(0.0))
+        .collect();
+    if near.is_empty() { 0.0 } else { near.iter().sum::<f32>() / near.len() as f32 }
+}
+
 /// The ground seen for good around the herd (tiles past its area).
 pub const HERD_SEEN: i32 = 4;
 
@@ -596,8 +713,9 @@ fn herd_size(kind: UnitKind, rng: &mut Rng) -> usize {
 /// Hunting lessons: a herd of `kind` for `p` as the map generator makes it, the ground
 /// around it seen for good (the herd is known from the start).
 /// `behind`: the drop and a number of villagers that must find room on the herd's far side.
-fn place_herd(w: &mut World, p: PlayerId, tc: Vec2, kind: UnitKind, behind: Option<(Vec2, usize)>, rng: &mut Rng) -> Option<Vec2> {
-    let n = herd_size(kind, rng);
+/// `size`: so many animals instead of the generator's number.
+fn place_herd(w: &mut World, p: PlayerId, tc: Vec2, kind: UnitKind, size: Option<usize>, behind: Option<(Vec2, usize)>, rng: &mut Rng) -> Option<Vec2> {
+    let n = size.unwrap_or_else(|| herd_size(kind, rng));
     for _ in 0..500 {
         let a = rng.range(0.0, std::f32::consts::TAU);
         let c = tc + Vec2::new(a.cos(), a.sin()) * rng.range(HERD_RANGE.0, HERD_RANGE.1);
@@ -963,6 +1081,46 @@ mod tests {
                     assert!(known >= 10, "map {seed}: {known} trees known near the TC");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_herd_lesson_scores_the_gazelles_brought_home() {
+        for seed in 1..=8 {
+            let mut w = crate::envs::fight::start(seed, None);
+            Lesson::Herd.setup(&mut w, &mut Rng::new(seed.wrapping_mul(0x2545_F491_4F6C_DD1D)));
+            assert!(!Lesson::Herd.allows_gather(UnitKind::Gazelle), "the gazelles are pushed, not clicked");
+            let p = PlayerId(1);
+            let tc = home(&w, p).unwrap();
+            let herd: Vec<_> = w.entities.iter().filter(|e| e.kind == UnitKind::Gazelle && e.pos.distance(tc) < HERD_NEAR).map(|e| e.id).collect();
+            assert_eq!(herd.len(), HERD_PUSHED, "map {seed}");
+            assert_eq!(w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::Villager).count(), 5);
+            let mut t = Track::default();
+            Lesson::Herd.track(&w, p, &mut t);
+            assert_eq!(Lesson::Herd.score(&w, p, &t), Some(0.0));
+            // Villagers walked behind the herd: the guide goes up, the score does not.
+            let mid = herd.iter().map(|&id| w.entity(id).unwrap().pos).sum::<Vec2>() / herd.len() as f32;
+            let g0 = Lesson::Herd.shaping(&t);
+            let spot = mid + (mid - tc).normalize() * GUIDE_BEHIND;
+            let v = w.entities.iter().position(|e| e.owner == p && e.kind == UnitKind::Villager).unwrap();
+            w.entities[v].pos = spot;
+            Lesson::Herd.track(&w, p, &mut t);
+            assert!(Lesson::Herd.shaping(&t) > g0, "map {seed}: behind the herd pays on the way");
+            assert_eq!(Lesson::Herd.score(&w, p, &t), Some(0.0));
+            // One home: a fifth of the way; all home: 1 and over.
+            let i = w.entity_index(herd[0]).unwrap();
+            w.entities[i].pos = tc + Vec2::new(3.0, 0.0);
+            Lesson::Herd.track(&w, p, &mut t);
+            let one = Lesson::Herd.score(&w, p, &t).unwrap();
+            assert!((one - 0.2).abs() < 1e-3, "map {seed}: {one}");
+            assert!(!Lesson::Herd.finished(&w, [t].iter()));
+            for &id in &herd {
+                let i = w.entity_index(id).unwrap();
+                w.entities[i].pos = tc + Vec2::new(0.0, 3.0);
+            }
+            Lesson::Herd.track(&w, p, &mut t);
+            assert_eq!(Lesson::Herd.score(&w, p, &t), Some(1.0));
+            assert!(Lesson::Herd.finished(&w, [t].iter()));
         }
     }
 

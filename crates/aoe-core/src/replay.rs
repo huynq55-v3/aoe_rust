@@ -27,6 +27,10 @@ pub struct Replay {
     /// that starts as its config makes it).
     #[serde(default)]
     pub setup: Option<WorldSetup>,
+    /// The lesson this game is (its name as `aoe-rl` parses it; empty: none said), e.g. for
+    /// a demonstration played in the game client.
+    #[serde(default)]
+    pub lesson: String,
 }
 
 /// What was done to a fresh world before its first tick: entities removed and added, the
@@ -63,7 +67,7 @@ pub const DIGEST_EVERY: u64 = 300;
 
 impl Replay {
     pub fn new(game_id: u64, config: GameConfig) -> Self {
-        Replay { game_id, config, ticks: 0, cmds: Vec::new(), digests: Vec::new(), note: String::new(), setup: None }
+        Replay { game_id, config, ticks: 0, cmds: Vec::new(), digests: Vec::new(), note: String::new(), setup: None, lesson: String::new() }
     }
 
     /// Records the commands of one `World::step` on `w` (call before the step).

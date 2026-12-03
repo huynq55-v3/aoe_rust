@@ -4,6 +4,7 @@ mod director;
 mod icons;
 mod iso;
 mod renderer;
+mod record;
 mod watch;
 
 use aoe_assets::AoeAssets;
@@ -22,6 +23,7 @@ struct CliArgs {
     verify_assets: bool,
     windowed: bool,
     watch: Option<watch::WatchCfg>,
+    play: Option<record::PlayCfg>,
 }
 
 fn parse_args() -> CliArgs {
@@ -41,6 +43,7 @@ fn parse_args() -> CliArgs {
         verify_assets: false,
         windowed: false,
         watch: None,
+        play: None,
     };
 
     let mut it = std::env::args().skip(1).peekable();
@@ -90,6 +93,30 @@ fn parse_args() -> CliArgs {
                     };
                     files.sort();
                     args.watch = Some(watch::WatchCfg { addr: String::new(), env: 0, files });
+                }
+            }
+            "--play" => {
+                // A start from `demo_starts`, or a folder of them: played and recorded.
+                if let Some(v) = it.next() {
+                    let p = PathBuf::from(v);
+                    let mut files: Vec<PathBuf> = if p.is_dir() {
+                        std::fs::read_dir(&p)
+                            .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).filter(|f| f.extension().is_some_and(|x| x == "json")).collect())
+                            .unwrap_or_default()
+                    } else {
+                        vec![p]
+                    };
+                    files.sort();
+                    let out = args.play.take().map_or_else(|| PathBuf::from("demos/played"), |c| c.out);
+                    args.play = Some(record::PlayCfg { files, out });
+                }
+            }
+            "--out" => {
+                if let Some(v) = it.next() {
+                    match &mut args.play {
+                        Some(c) => c.out = PathBuf::from(v),
+                        None => args.play = Some(record::PlayCfg { files: Vec::new(), out: PathBuf::from(v) }),
+                    }
                 }
             }
             "--env" => {
@@ -358,8 +385,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Until the first game arrives: a small map.
         config.map_size = MapSize::Tiny;
     }
-    let quick_start = args.quick_start || args.watch.is_some();
+    if let Some(p) = &args.play {
+        println!("chơi mẫu: {} ván, lưu vào {}", p.files.len(), p.out.display());
+        config.map_size = MapSize::Tiny;
+    }
+    let quick_start = args.quick_start || args.watch.is_some() || args.play.is_some();
     let watch = args.watch;
+    let play = args.play;
     eframe::run_native(
         "Age of Empires I: Rise of Rome (Rust)",
         native_options,
@@ -371,6 +403,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 quick_start,
                 start_fullscreen,
                 watch,
+                play,
             )))
         }),
     )?;

@@ -115,6 +115,8 @@ pub struct AoeApp {
     /// `--replay`: the files' games, played in turn (empty when watching the trainer), the
     /// one playing, and a counter that gives each load a new id.
     watch_files: Vec<aoe_core::Replay>,
+    /// `--play`: lessons played and recorded as demonstrations.
+    play: Option<crate::record::Play>,
     watch_pos: usize,
     watch_loads: u64,
     /// Watching: the camera follows each order before it is played (`V`).
@@ -129,6 +131,7 @@ impl AoeApp {
         quick_start: bool,
         start_fullscreen: bool,
         watch: Option<crate::watch::WatchCfg>,
+        play: Option<crate::record::PlayCfg>,
     ) -> Self {
         if let Some(render_state) = &cc.wgpu_render_state {
             let renderer =
@@ -209,7 +212,79 @@ impl AoeApp {
             watch_pos: 0,
             watch_loads: 0,
             director: crate::director::Director::new(watch.is_some()),
+            play: play.map(crate::record::Play::new),
         }
+    }
+
+    /// `--play`: opens the next start when none is playing; F9 saves the game and goes on,
+    /// F8 leaves it unsaved; its time up, it is saved.
+    fn play_poll(&mut self, ctx: &egui::Context) {
+        let Some(play) = &mut self.play else { return };
+        let (f8, f9) = ctx.input(|i| (i.key_pressed(egui::Key::F8), i.key_pressed(egui::Key::F9)));
+        if let Some(c) = &play.cur {
+            if f9 || (c.start.ticks > 0 && self.world.tick >= c.start.ticks) {
+                play.save();
+            } else if f8 {
+                play.skip();
+            } else {
+                return;
+            }
+        }
+        if play.done {
+            return;
+        }
+        let Some(c) = play.next_start() else {
+            play.done = true;
+            let saved = play.saved;
+            self.paused = true;
+            self.set_notice(format!("Đã chơi hết các ván mẫu ({saved} ván lưu lần này)."));
+            return;
+        };
+        let (cfg, setup, full) = (c.start.config.clone(), c.start.setup.clone(), c.start.lesson == "full");
+        play.cur = Some(c);
+        self.start_match_from_config(cfg);
+        if let Some(s) = &setup {
+            self.world.apply_setup(s);
+            self.minimap_dirty_counter = 0;
+        }
+        // A lesson has no opponent playing (the full game has the engine's AI).
+        if !full {
+            self.ais.clear();
+        }
+        // Paused until the person has read what to do.
+        self.paused = true;
+    }
+
+    fn draw_play_overlay(&self, ctx: &egui::Context) {
+        let Some(play) = &self.play else { return };
+        let text = match &play.cur {
+            None => "Hết ván mẫu để chơi.".to_string(),
+            Some(c) => {
+                let (t, end) = (self.world.tick / 30, c.start.ticks / 30);
+                let mut s = format!(
+                    "GHI MẪU · {} (còn {} ván) · {}:{:02} / {}:{:02}\n{}\n[F9] lưu & ván tiếp · [F8] bỏ ván này",
+                    c.name,
+                    play.left(),
+                    t / 60,
+                    t % 60,
+                    end / 60,
+                    end % 60,
+                    c.start.note
+                );
+                if self.paused {
+                    s += " · [Space] bắt đầu / tạm dừng";
+                }
+                s
+            }
+        };
+        egui::Area::new(egui::Id::new("play_overlay"))
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 36.0])
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 190))
+                    .inner_margin(8.0)
+                    .show(ui, |ui| ui.label(egui::RichText::new(text).size(15.0).color(Color32::from_rgb(134, 239, 172))));
+            });
     }
 
     /// Loads the newest game when none is playing, or a while after the current one ended.
@@ -3140,7 +3215,21 @@ impl AoeApp {
                 for ai in &mut self.ais {
                     cmds.extend(ai.decide(&self.world));
                 }
+                // `--play`: the orders are recorded; the game stops where its time is up.
+                let rec = self.play.as_mut().and_then(|p| p.cur.as_mut()).filter(|c| c.start.ticks == 0 || self.world.tick < c.start.ticks);
+                let Some(c) = rec else {
+                    if self.play.as_ref().is_some_and(|p| p.cur.is_some()) {
+                        break;
+                    }
+                    self.world.step(&cmds);
+                    self.sim_accumulator -= tick_dt;
+                    self.tps_counter += 1;
+                    steps += 1;
+                    continue;
+                };
+                c.rec.record(&self.world, &cmds);
                 self.world.step(&cmds);
+                c.rec.after_step(&self.world);
                 self.sim_accumulator -= tick_dt;
                 self.tps_counter += 1;
                 steps += 1;
@@ -3192,11 +3281,13 @@ impl eframe::App for AoeApp {
         self.target_flashes.retain(|f| f.ttl > 0.0);
 
         self.watch_poll(ctx, raw_dt);
+        self.play_poll(ctx);
         self.direct(ctx, raw_dt);
         self.handle_keyboard(ctx, raw_dt);
 
         self.draw_top_bar(ctx);
         self.draw_watch_overlay(ctx);
+        self.draw_play_overlay(ctx);
 
         let avail = ctx.available_rect();
         let est_viewport = Rect::from_min_max(

@@ -396,6 +396,9 @@ pub struct Side {
     pub verb_hist: [u32; N_VERBS],
     /// Units that took a step and are asked again as soon as they stand.
     stepped: HashSet<EntityId>,
+    /// A person's game played back: a unit on a long walk is asked at each new tile (the
+    /// policy walks a tile an answer), with the tile it was last asked on.
+    demo_walk: Option<HashMap<EntityId, (i32, i32)>>,
     /// Questions opened per reason (idle, re-ask, production) and dropped for lack of choice.
     pub why_hist: [u32; 4],
 }
@@ -424,6 +427,7 @@ impl Side {
             steps: 0,
             verb_hist: [0; N_VERBS],
             stepped: HashSet::new(),
+            demo_walk: None,
             why_hist: [0; 4],
         }
     }
@@ -453,6 +457,16 @@ impl Side {
                         continue;
                     }
                     let idle = matches!(e.state, EntityState::Idle);
+                    if let Some(walk) = &mut self.demo_walk
+                        && matches!(e.state, EntityState::Move(_) | EntityState::AttackMove(_))
+                    {
+                        let tile = (e.pos.x.floor() as i32, e.pos.y.floor() as i32);
+                        // Asked as after a step of its own (idle, nothing to keep).
+                        if walk.insert(e.id, tile) != Some(tile) {
+                            ask.push((e.id, Why::Idle));
+                            continue;
+                        }
+                    }
                     let carry = e.carry_amount;
                     let dropped = self.last_carry.insert(e.id, carry).is_some_and(|c| c > 0.0 && carry <= 0.0);
                     let hit = self.last_hp.insert(e.id, e.hp).is_some_and(|h| e.hp < h - 0.5);
@@ -943,6 +957,133 @@ pub struct Game {
     log: Vec<String>,
     /// The game so far, for `aoe-client --watch` (streamed games only).
     rec: Option<aoe_core::Replay>,
+    /// A person's game played back (`demo_samples`): its orders move the world, the sides'
+    /// answers are only read.
+    demo: Option<Demo>,
+}
+
+/// A demonstration played back: the replay, the first command not played yet, the first
+/// tick the world differed from the recording.
+struct Demo {
+    rep: aoe_core::Replay,
+    next: usize,
+    diverged: Option<u64>,
+}
+
+/// What a person's game teaches: the policy's questions on the way, the answer the person
+/// gave each (by what they ordered next), the return from there.
+#[derive(Default)]
+pub struct DemoSet {
+    pub obs: Vec<f32>,
+    pub mask: Vec<bool>,
+    pub act: Vec<UnitAction>,
+    pub ret: Vec<f32>,
+    /// Questions per answer kind (taken, or left out and why).
+    pub kinds: std::collections::BTreeMap<&'static str, usize>,
+    pub diverged: Option<u64>,
+    pub result: f32,
+}
+
+/// Every demonstration (`*.json`) in `dir`, read back (`demo_samples`) and put together;
+/// a line per file of what was taken.
+pub fn load_demos(dir: &str, dat: Option<&aoe_assets::DatFile>) -> DemoSet {
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).filter(|f| f.extension().is_some_and(|x| x == "json")).collect())
+        .unwrap_or_default();
+    files.sort();
+    let sets: Vec<(String, Result<DemoSet, String>)> = files
+        .par_iter()
+        .map(|f| {
+            let name = f.file_name().unwrap().to_string_lossy().to_string();
+            let set = std::fs::read_to_string(f)
+                .map_err(|e| e.to_string())
+                .and_then(|t| serde_json::from_str::<aoe_core::Replay>(&t).map_err(|e| e.to_string()))
+                .and_then(|r| demo_samples(&r, dat));
+            (name, set)
+        })
+        .collect();
+    let mut all = DemoSet::default();
+    for (name, set) in sets {
+        match set {
+            Ok(s) => {
+                let kinds: Vec<String> = s.kinds.iter().map(|(k, n)| format!("{k} {n}")).collect();
+                let lech = s.diverged.map_or(String::new(), |t| format!(" · LỆCH từ phút {:.1} (engine đã đổi: chỉ lấy phần trước)", t as f32 / 1800.0));
+                println!("  {name}: {} mẫu, điểm {:.2}{lech} | {}", s.act.len(), s.result, kinds.join(", "));
+                for (k, n) in s.kinds {
+                    *all.kinds.entry(k).or_insert(0) += n;
+                }
+                all.obs.extend(s.obs);
+                all.mask.extend(s.mask);
+                all.act.extend(s.act);
+                all.ret.extend(s.ret);
+            }
+            Err(e) => println!("  {name}: {e}"),
+        }
+    }
+    all
+}
+
+/// The units and buildings command `c` is about.
+fn demo_named(c: &Command) -> Vec<EntityId> {
+    match c {
+        Command::Move { units, .. }
+        | Command::AttackMove { units, .. }
+        | Command::AttackUnit { units, .. }
+        | Command::Gather { units, .. }
+        | Command::DropOff { units, .. }
+        | Command::Stop { units }
+        | Command::Heal { units, .. }
+        | Command::AttackGround { units, .. } => units.clone(),
+        Command::Build { builders, .. } | Command::RepairOrBuild { builders, .. } | Command::BuildWall { builders, .. } => builders.clone(),
+        Command::Train { building, .. } | Command::Research { building, .. } | Command::Untrain { building, .. } | Command::SetRally { building, .. } => vec![*building],
+        Command::AdvanceAge { town_center } => vec![*town_center],
+        _ => Vec::new(),
+    }
+}
+
+/// A re-asked unit's answer is the order the person gave it within this many frames.
+const DEMO_REASK_WINDOW: u64 = 90;
+
+/// Plays back a person's game of a lesson (`aoe-client --play`, P1 the person) and reads
+/// from it what the policy should have answered at each of its questions: a walk becomes
+/// one-tile steps toward where the unit was sent, a right-click on a listed target a click
+/// on its slot, a build its verb and cell, a busy unit given nothing new keeps at its work.
+/// Questions the person did not answer (an idle unit left idle) and answers the lesson
+/// forbids are left out.
+pub fn demo_samples(rep: &aoe_core::Replay, dat: Option<&aoe_assets::DatFile>) -> Result<DemoSet, String> {
+    let lesson = Lesson::parse(&rep.lesson).ok_or_else(|| format!("no lesson {:?}", rep.lesson))?;
+    let mut w = World::new(rep.config.clone(), dat);
+    if let Some(s) = &rep.setup {
+        w.apply_setup(s);
+    }
+    let mut g = Game::demo(w, lesson, rep.clone());
+    let mut out = DemoSet::default();
+    let (mut o, mut m) = (vec![0.0; OBS], vec![false; MASK]);
+    let mut phis = Vec::new();
+    let hold = UnitAction { verb: Verb::Hold as usize, slot: 0, cell: 0 };
+    while !g.done {
+        // The world no longer as recorded (the engine changed since): what came before stays.
+        if g.demo.as_ref().is_some_and(|d| d.diverged.is_some()) {
+            break;
+        }
+        g.obs(&mut o, &mut m);
+        let (a, kind) = g.demo_label(&m);
+        *out.kinds.entry(kind).or_insert(0) += 1;
+        match a {
+            Some(a) => {
+                out.obs.extend_from_slice(&o);
+                out.mask.extend_from_slice(&m);
+                out.act.push(a);
+                phis.push(g.sides[0].phi(&g.w));
+                g.act(a);
+            }
+            None => g.act(hold),
+        }
+    }
+    out.result = g.sides[0].result.unwrap_or_else(|| g.sides[0].phi(&g.w));
+    out.ret = phis.iter().map(|p| out.result - p).collect();
+    out.diverged = g.demo.as_ref().and_then(|d| d.diverged);
+    Ok(out)
 }
 
 /// What a unit of side 1 is doing, for the live page.
@@ -985,10 +1126,100 @@ impl Game {
             })
             .collect();
         let bot = (opp == Opponent::Bot).then(|| ScriptedAi::new(side_player(1)));
-        let mut g = Game { w, seed, sides, bot, cur: 0, done: false, lesson, prof: [0.0; 7], stream: None, log: Vec::new(), rec: None };
+        let mut g = Game { w, seed, sides, bot, cur: 0, done: false, lesson, prof: [0.0; 7], stream: None, log: Vec::new(), rec: None, demo: None };
         g.rec = Some(aoe_core::Replay::new(0, g.w.config.clone()));
         g.run();
         g
+    }
+
+    /// A person's game of `lesson` played back from `rep` (P1 asked, nothing ordered).
+    fn demo(w: World, lesson: Lesson, rep: aoe_core::Replay) -> Self {
+        let mut side = as_player(side_player(0), || Side::new(&w, 0));
+        side.lesson = lesson;
+        side.demo_walk = Some(HashMap::new());
+        let demo = Some(Demo { rep, next: 0, diverged: None });
+        let mut g = Game { w, seed: 0, sides: vec![side], bot: None, cur: 0, done: false, lesson, prof: [0.0; 7], stream: None, log: Vec::new(), rec: None, demo };
+        g.run();
+        g
+    }
+
+    /// The person's answer to P1's open question (`demo_samples`), and what kind it is.
+    fn demo_label(&self, m: &[bool]) -> (Option<UnitAction>, &'static str) {
+        let (side, w) = (&self.sides[0], &self.w);
+        let (Some((me, why, slots, _)), Some(d)) = (&side.q, &self.demo) else { return (None, "bỏ: không câu hỏi") };
+        let me = *me;
+        let Some(e) = w.entity(me) else { return (None, "bỏ: không câu hỏi") };
+        let window = match why {
+            Why::Idle => IDLE_AGAIN,
+            Why::Reask => DEMO_REASK_WINDOW,
+            Why::Prod => PROD_AGAIN,
+        };
+        let involves = |c: &Command| demo_named(c).contains(&me);
+        let next = d.rep.cmds[d.next..].iter().take_while(|c| c.0 <= w.tick + window).find(|c| c.1 == side.player && involves(&c.2)).map(|c| &c.2);
+        // The legal step most toward `to`.
+        let step_to = |to: Vec2| -> Option<UnitAction> {
+            let dir = to - e.pos;
+            if dir.length() < 0.7 {
+                return None;
+            }
+            let dir = dir.normalize();
+            (0..STEPS.len())
+                .filter(|&i| m[STEP_BASE + i])
+                .map(|i| (i, Vec2::new(STEPS[i].0 as f32, STEPS[i].1 as f32).normalize().dot(dir)))
+                .filter(|&(_, d)| d > 0.0)
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| UnitAction { verb: STEP_BASE + i, slot: 0, cell: 0 })
+        };
+        let verb = |v: usize| UnitAction { verb: v, slot: 0, cell: 0 };
+        let legal = |a: &UnitAction| {
+            m[a.verb]
+                && (a.verb != Verb::Click as usize || m[N_VERBS + a.slot])
+                && (!(BUILD_BASE..TRAIN_BASE).contains(&a.verb) || m[N_VERBS + K + (1 + a.verb - BUILD_BASE) * CELLS + a.cell])
+        };
+        let (a, kind) = match next {
+            None => match (why, &e.state) {
+                // A long walk the person gave goes on: the next step of it.
+                (Why::Reask | Why::Idle, EntityState::Move(goal) | EntityState::AttackMove(goal)) => (step_to(*goal), "bước (đang đi)"),
+                (Why::Reask, _) => (Some(verb(Verb::Keep as usize)), "giữ việc"),
+                _ => (None, "bỏ: rảnh, không lệnh"),
+            },
+            Some(c) => match c {
+                Command::Move { target, .. } | Command::AttackMove { target, .. } => (step_to(*target), "bước"),
+                Command::Gather { target, .. } | Command::AttackUnit { target, .. } | Command::RepairOrBuild { target, .. } => {
+                    match slots.iter().position(|s| s.id == *target) {
+                        Some(j) if m[N_VERBS + j] => (Some(UnitAction { verb: Verb::Click as usize, slot: j, cell: 0 }), "click"),
+                        // Not in the list (too far): walk toward it.
+                        None => (w.entity(*target).and_then(|t| step_to(t.pos)), "bước tới đích"),
+                        Some(_) => (None, "bỏ: lệnh bị cấm"),
+                    }
+                }
+                Command::Build { kind, tile, .. } => match BUILD_KINDS.iter().position(|k| k == kind) {
+                    Some(i) => {
+                        let at = Vec2::new(tile.0 as f32 + 1.0, tile.1 as f32 + 1.0);
+                        (Some(UnitAction { verb: BUILD_BASE + i, slot: 0, cell: world_to_cell(w.map.width, w.map.height, at) }), "xây")
+                    }
+                    None => (None, "bỏ: lệnh khác"),
+                },
+                Command::Train { kind, .. } => (TRAIN_KINDS.iter().position(|k| k == kind).map(|i| verb(TRAIN_BASE + i)), "ra quân"),
+                Command::Research { tech, .. } => (TECHS.iter().position(|t| t == tech).map(|i| verb(RESEARCH_BASE + i)), "nghiên cứu"),
+                Command::AdvanceAge { .. } => {
+                    let tech = match w.player(side.player).age {
+                        aoe_core::Age::Stone => 101,
+                        aoe_core::Age::Tool => 102,
+                        _ => 103,
+                    };
+                    (Some(research_verb(tech)).map(verb), "lên đời")
+                }
+                Command::Stop { .. } => (Some(verb(Verb::Hold as usize)), "dừng"),
+                _ => (None, "bỏ: lệnh khác"),
+            },
+        };
+        match a {
+            Some(a) if legal(&a) => (Some(a), kind),
+            Some(_) => (None, "bỏ: lệnh bị cấm"),
+            None if kind.starts_with("bỏ") => (None, kind),
+            None => (None, "bỏ: không bước được"),
+        }
     }
 
     /// Records that the world was edited before the first tick (a lesson's setup, from
@@ -1048,12 +1279,27 @@ impl Game {
                 now.extend(b.decide(&self.w));
             }
             let t = Instant::now();
-            if let Some(r) = &mut self.rec {
-                r.record(&self.w, &now);
-            }
-            self.w.step(&now);
-            if let Some(r) = &mut self.rec {
-                r.after_step(&self.w);
+            if let Some(d) = &mut self.demo {
+                // A person's game: their orders, not the sides'.
+                if let Err(t) = d.rep.step(&mut self.w, &mut d.next) {
+                    d.diverged.get_or_insert(t);
+                }
+                // A unit or building the person orders now is asked first (a busy one would
+                // not be asked, and the order would teach nothing).
+                let (now, p) = (self.w.tick, self.sides[0].player);
+                let named: Vec<EntityId> = d.rep.cmds[d.next..].iter().take_while(|c| c.0 == now).filter(|c| c.1 == p).flat_map(|c| demo_named(&c.2)).collect();
+                for id in named {
+                    let why = if self.w.entity(id).is_some_and(|e| e.kind.is_building()) { Why::Prod } else { Why::Reask };
+                    self.sides[0].push(id, why);
+                }
+            } else {
+                if let Some(r) = &mut self.rec {
+                    r.record(&self.w, &now);
+                }
+                self.w.step(&now);
+                if let Some(r) = &mut self.rec {
+                    r.after_step(&self.w);
+                }
             }
             self.prof[1] += t.elapsed().as_secs_f64();
             for side in &mut self.sides {
@@ -1096,7 +1342,8 @@ impl Game {
                     self.lesson.track(&self.w, side.player, &mut side.track);
                 }
             }
-            let over = if lesson_len > 0 {
+            let demo_over = self.demo.as_ref().is_some_and(|d| self.w.tick >= d.rep.ticks);
+            let over = demo_over || if lesson_len > 0 {
                 self.w.tick >= lesson_len || self.lesson.finished(&self.w, self.sides.iter().map(|s| &s.track))
             } else {
                 self.w.winner.is_some() || capped(self.w.tick)
@@ -1710,6 +1957,53 @@ mod tests {
         }
         let now = g.w.entity(vil).unwrap().pos;
         assert!(now.distance(at) > 8.0, "villager at {now} (from {at}) after {asked} steps");
+    }
+
+    /// A person's berries game (a long walk, then a right-click on a bush) is read back as
+    /// steps toward where the villager was sent and a click on the bush's slot, every one
+    /// allowed by its question's mask.
+    #[test]
+    fn a_demonstration_reads_as_steps_and_clicks() {
+        let base = start(5, None);
+        let mut w = base.clone();
+        let lesson = crate::envs::lessons::Lesson::Berries;
+        lesson.setup(&mut w, &mut Rng::new(5));
+        let p1 = side_player(0);
+        let tc = w.entities.iter().find(|e| e.owner == p1 && e.kind == UnitKind::TownCenter).unwrap().pos;
+        let vils: Vec<EntityId> = w.entities.iter().filter(|e| e.owner == p1 && e.kind == UnitKind::Villager).map(|e| e.id).collect();
+        let bush = w.entities.iter().filter(|e| e.kind == UnitKind::BerryBush).min_by(|a, b| a.pos.distance(tc).total_cmp(&b.pos.distance(tc))).unwrap();
+        let (bush, bush_at) = (bush.id, bush.pos);
+        let mut r = aoe_core::Replay::new(0, w.config.clone());
+        r.setup = Some(w.setup_since(&base));
+        r.lesson = lesson.tag().to_string();
+        while w.tick < 60 * 30 {
+            let cmds: Vec<(PlayerId, Command)> = match w.tick {
+                // The first villager walks out the other way, the others to the bushes (not
+                // seen from the TC), then they pick the one they see.
+                5 => vec![
+                    (p1, Command::Move { units: vec![vils[0]], target: tc + (tc - bush_at).normalize() * 10.0 }),
+                    (p1, Command::Move { units: vils[1..].to_vec(), target: bush_at + (tc - bush_at).normalize() * 2.0 }),
+                ],
+                700 => vec![(p1, Command::Gather { units: vils[1..].to_vec(), target: bush })],
+                _ => Vec::new(),
+            };
+            r.record(&w, &cmds);
+            w.step(&cmds);
+            r.after_step(&w);
+        }
+        let d = demo_samples(&r, None).unwrap();
+        assert_eq!(d.diverged, None);
+        eprintln!("{:?}", d.kinds);
+        assert!(d.act.iter().any(|a| a.verb == Verb::Click as usize), "a click");
+        assert!(d.act.iter().any(|a| a.verb >= STEP_BASE), "a step");
+        for (i, a) in d.act.iter().enumerate() {
+            let m = &d.mask[i * MASK..(i + 1) * MASK];
+            assert!(m[a.verb], "{} not allowed", verb_name(a.verb));
+            if a.verb == Verb::Click as usize {
+                assert!(m[N_VERBS + a.slot]);
+            }
+        }
+        assert_eq!(d.ret.len(), d.act.len());
     }
 
     #[test]
