@@ -23,15 +23,49 @@ pub enum Lesson {
     /// minute in the 2 minutes after the Granary is finished (0 with no Granary placed within
     /// the first minute). Gives a Granary placement every ~3 minutes, against 5 for `Berries`.
     Granary,
-    /// No trees within 12 tiles of the TC: wood gathered in 4 minutes.
+    /// The normal map with a TC and a single villager per side, nothing to build, train or
+    /// gather: new tiles explored in 3 minutes.
+    Scout,
+    /// 5 villagers, no tree within 12 tiles of the TC, nothing else of Gaia's on the map; the
+    /// ground within 24 tiles explored; just the wood for one Storage Pit, no food; no building
+    /// but a Storage Pit, no unit trained: wood gathered per minute over 5 minutes.
     Wood,
-    /// The normal start: food + wood + gold + stone gathered in 8 minutes.
+    /// The wood lesson's start, scored by how well the Storage Pit serves: wood gathered per
+    /// minute in the 2 minutes after the Storage Pit is finished (0 with none placed within
+    /// the first minute), as `Granary` for the Granary.
+    StoragePit,
+    /// 5 villagers and a herd of 4 gazelles near the TC (in sight); no other food, no wood, no
+    /// building, no unit trained; half the games have a finished Storage Pit besides the TC.
+    /// Food gathered per minute from the first gazelle's death until the herd's meat is all
+    /// delivered, or until the 5 minutes are up (then the food delivered so far).
+    Hunt,
+    /// The normal start, no soldier trained: reach the Tool Age (research done) fast and with
+    /// many villagers: `0.25 + 0.75·(1 − minutes / 15) + 0.03·villagers` then; short of it after
+    /// 15 minutes, up to 0.2 for the way there (food toward the 500, the two buildings).
+    Age,
+    /// The normal start with 400 food and 250 wood, no unit trained but villagers: reach the
+    /// Tool Age in 4 minutes, `0.25 + 0.75·(1 − minutes / 4)`, else up to 0.2 for the way there.
+    AgeEasy,
+    /// The normal start: what the economy holds after 8 minutes, stock plus 50 a villager,
+    /// against the start (spending on what brings nothing back, such as houses nobody needs,
+    /// is a loss; a house that lets a villager come pays).
     Economy,
     /// The real game (`fight::start`), won by beating the other side.
     Full,
 }
 
-pub const LESSONS: [Lesson; 5] = [Lesson::Berries, Lesson::Granary, Lesson::Wood, Lesson::Economy, Lesson::Full];
+pub const LESSONS: [Lesson; 10] = [
+    Lesson::Berries,
+    Lesson::Granary,
+    Lesson::Scout,
+    Lesson::Wood,
+    Lesson::StoragePit,
+    Lesson::Hunt,
+    Lesson::AgeEasy,
+    Lesson::Age,
+    Lesson::Economy,
+    Lesson::Full,
+];
 pub const N_LESSONS: usize = LESSONS.len();
 
 impl Lesson {
@@ -43,7 +77,12 @@ impl Lesson {
         match self {
             Lesson::Berries => "hái quả",
             Lesson::Granary => "đặt BG",
+            Lesson::Scout => "trinh sát",
             Lesson::Wood => "chặt gỗ",
+            Lesson::StoragePit => "đặt BS",
+            Lesson::Hunt => "lùa hươu",
+            Lesson::Age => "lên đời",
+            Lesson::AgeEasy => "lên đời dễ",
             Lesson::Economy => "kinh tế",
             Lesson::Full => "ván đầy đủ",
         }
@@ -53,7 +92,12 @@ impl Lesson {
         match s {
             "berries" => Some(Lesson::Berries),
             "granary" | "bg" => Some(Lesson::Granary),
+            "scout" => Some(Lesson::Scout),
             "wood" => Some(Lesson::Wood),
+            "bs" | "pit" | "storagepit" => Some(Lesson::StoragePit),
+            "hunt" | "gazelle" => Some(Lesson::Hunt),
+            "age" => Some(Lesson::Age),
+            "age_easy" | "ageeasy" => Some(Lesson::AgeEasy),
             "eco" | "economy" => Some(Lesson::Economy),
             "full" => Some(Lesson::Full),
             _ => None,
@@ -65,8 +109,12 @@ impl Lesson {
         match self {
             Lesson::Berries => 5 * 60 * 30,
             // A cap: it ends earlier once every side's 2 minutes are measured.
-            Lesson::Granary => 4 * 60 * 30,
-            Lesson::Wood => 4 * 60 * 30,
+            Lesson::Granary | Lesson::StoragePit => 4 * 60 * 30,
+            Lesson::Scout => 3 * 60 * 30,
+            Lesson::Hunt => 5 * 60 * 30,
+            Lesson::Age => 15 * 60 * 30,
+            Lesson::AgeEasy => 4 * 60 * 30,
+            Lesson::Wood => 5 * 60 * 30,
             Lesson::Economy => 8 * 60 * 30,
             Lesson::Full => 0,
         }
@@ -79,13 +127,27 @@ impl Lesson {
         match self {
             // 1 = 75 food a minute over the lesson.
             Lesson::Berries => Some(g.food / (75.0 * 5.0)),
-            Lesson::Granary => Some(match (t.start, t.end) {
-                (_, Some(f)) => f,
-                (Some((_, f0)), None) => g.food - f0,
+            Lesson::Granary | Lesson::StoragePit => {
+                let (_, res) = self.drop_site().unwrap();
+                Some(match (t.start, t.end) {
+                    (_, Some(f)) => f,
+                    (Some((_, f0)), None) => res(g) - f0,
+                    _ => 0.0,
+                } / (75.0 * GRANARY_WINDOW_MIN))
+            }
+            // 1 = 1500 new tiles (about 7% of a Large map).
+            Lesson::Scout => Some(t.start.map_or(0.0, |(_, e0)| (explored(w, p) - e0) / SCOUT_TILES)),
+            // 1 = 75 food a minute over the hunt.
+            Lesson::Hunt => Some(match (t.start, t.end) {
+                (_, Some(rate)) => rate,
+                (Some(s0), None) => hunt_rate(w, p, s0),
                 _ => 0.0,
-            } / (75.0 * GRANARY_WINDOW_MIN)),
-            Lesson::Wood => Some(g.wood / 300.0),
-            Lesson::Economy => Some((g.food + g.wood + g.gold + g.stone) / 1500.0),
+            } / 75.0),
+            Lesson::Age | Lesson::AgeEasy => Some(t.end.unwrap_or_else(|| age_progress(w, p))),
+            // 1 = 75 wood a minute over the lesson.
+            Lesson::Wood => Some(g.wood / (75.0 * 5.0)),
+            // 1 = 1000 more than at the start.
+            Lesson::Economy => Some(t.start.map_or(0.0, |(_, v0)| (economy_value(w, p) - v0) / 1000.0)),
             Lesson::Full => None,
         }
     }
@@ -94,27 +156,69 @@ impl Lesson {
     pub fn allows_build(self, k: UnitKind) -> bool {
         match self {
             Lesson::Berries | Lesson::Granary => k == UnitKind::Granary,
+            Lesson::Wood | Lesson::StoragePit => k == UnitKind::StoragePit,
+            Lesson::Scout | Lesson::Hunt => false,
             _ => true,
         }
     }
 
-    /// Whether the lesson lets buildings train units.
-    pub fn allows_train(self) -> bool {
-        !matches!(self, Lesson::Berries | Lesson::Granary)
+    /// Whether units may right-click Gaia's objects (gather, hunt): not while scouting, so
+    /// the villager walks instead of cutting the nearest tree.
+    pub fn allows_gather(self) -> bool {
+        self != Lesson::Scout
+    }
+
+    /// Whether the lesson lets buildings train unit `u`.
+    pub fn allows_train(self, u: UnitKind) -> bool {
+        match self {
+            Lesson::Berries | Lesson::Granary | Lesson::Scout | Lesson::Wood | Lesson::StoragePit | Lesson::Hunt => false,
+            Lesson::Age | Lesson::AgeEasy => u == UnitKind::Villager,
+            _ => true,
+        }
+    }
+
+    /// The placement lessons: the drop site measured and the resource it takes.
+    pub fn drop_site(self) -> Option<(UnitKind, fn(aoe_core::Resources) -> f32)> {
+        match self {
+            Lesson::Granary => Some((UnitKind::Granary, |r| r.food)),
+            Lesson::StoragePit => Some((UnitKind::StoragePit, |r| r.wood)),
+            _ => None,
+        }
     }
 
     /// Updates what the lesson keeps track of for `p` (every frame).
     pub fn track(self, w: &World, p: PlayerId, t: &mut Track) {
-        if self != Lesson::Granary || t.end.is_some() {
+        if self == Lesson::Scout && t.start.is_none() {
+            t.start = Some((w.tick, explored(w, p)));
+        }
+        if self == Lesson::Economy && t.start.is_none() {
+            t.start = Some((w.tick, economy_value(w, p)));
+        }
+        if self == Lesson::Hunt {
+            track_hunt(w, p, t);
             return;
         }
-        let food = w.player(p).stats.gathered.food;
+        if matches!(self, Lesson::Age | Lesson::AgeEasy) {
+            if t.end.is_none() && w.player(p).age >= aoe_core::Age::Tool {
+                let min = w.tick as f32 / (60.0 * 30.0);
+                let cap = self.ticks() as f32 / (60.0 * 30.0);
+                let vils = w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::Villager && !e.is_dying()).count() as f32;
+                let per_vil = if self == Lesson::Age { AGE_PER_VILLAGER } else { 0.0 };
+                t.end = Some(0.25 + 0.75 * (1.0 - min / cap).max(0.0) + per_vil * vils);
+            }
+            return;
+        }
+        let Some((site, res)) = self.drop_site() else { return };
+        if t.end.is_some() {
+            return;
+        }
+        let food = res(w.player(p).stats.gathered);
         match t.start {
             None => {
-                if own_granary(w, p, true) {
+                if own_building(w, p, site, true) {
                     t.start = Some((w.tick, food));
-                } else if w.tick >= GRANARY_PLACE_BY && !own_granary(w, p, false) {
-                    // No Granary placed in time: scored 0.
+                } else if w.tick >= GRANARY_PLACE_BY && !own_building(w, p, site, false) {
+                    // No drop site placed in time: scored 0.
                     t.end = Some(0.0);
                 }
             }
@@ -128,7 +232,7 @@ impl Lesson {
 
     /// Whether every side's outcome is known before the time cap.
     pub fn finished<'a>(self, _w: &World, mut tracks: impl Iterator<Item = &'a Track>) -> bool {
-        self == Lesson::Granary && tracks.all(|t| t.end.is_some())
+        (self.drop_site().is_some() || matches!(self, Lesson::Hunt | Lesson::Age | Lesson::AgeEasy)) && tracks.all(|t| t.end.is_some())
     }
 
     /// Turns the full-game start into this lesson's start.
@@ -148,31 +252,188 @@ impl Lesson {
                 // Rebuilds the obstruction map with the new bushes in it.
                 w.retain_entities(|_| true);
             }
-            Lesson::Wood => {
-                w.retain_entities(|e| !(e.owner.is_gaia() && e.kind == UnitKind::Tree && tcs.iter().any(|t| t.1.distance(e.pos) < 12.0)));
+            Lesson::Scout => {
+                // One villager per side: the one nearest the TC stays.
+                let keep: Vec<aoe_core::EntityId> = tcs
+                    .iter()
+                    .filter_map(|&(p, tc)| {
+                        w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::Villager).min_by(|a, b| a.pos.distance(tc).total_cmp(&b.pos.distance(tc))).map(|e| e.id)
+                    })
+                    .collect();
+                w.retain_entities(|e| e.kind != UnitKind::Villager || keep.contains(&e.id));
+                for &(p, _) in &tcs {
+                    w.player_mut(p).resources = aoe_core::Resources::default();
+                }
             }
-            Lesson::Economy | Lesson::Full => {}
+            Lesson::Wood | Lesson::StoragePit => {
+                w.retain_entities(|e| !e.owner.is_gaia() || (e.kind == UnitKind::Tree && tcs.iter().all(|t| t.1.distance(e.pos) >= WOOD_CLEAR)));
+                for &(p, tc) in &tcs {
+                    let vils = w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::Villager).count();
+                    add_villagers(w, p, tc, BERRY_VILS.saturating_sub(vils));
+                    let wood = w.unit_cost(p, UnitKind::StoragePit).wood;
+                    w.player_mut(p).resources = aoe_core::Resources { food: 0.0, wood, gold: 0.0, stone: 0.0 };
+                    let (x, y, r) = (tc.x as i32, tc.y as i32, WOOD_SEEN);
+                    let area = aoe_core::fog::SightArea::Rect { player: p.0, x1: x - r, y1: y - r, x2: x + r, y2: y + r };
+                    w.fog.explore(area);
+                    w.fog.unexplore(area);
+                }
+            }
+            Lesson::Hunt => {
+                w.retain_entities(|e| !e.owner.is_gaia() || e.kind == UnitKind::Tree);
+                let pit = rng.f32() < 0.5;
+                for &(p, tc) in &tcs {
+                    let vils = w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::Villager).count();
+                    add_villagers(w, p, tc, BERRY_VILS.saturating_sub(vils));
+                    w.player_mut(p).resources = aoe_core::Resources::default();
+                    place_herd(w, p, tc, rng);
+                    if pit {
+                        place_pit(w, p, tc, rng);
+                    }
+                }
+            }
+            Lesson::AgeEasy => {
+                for &(p, _) in &tcs {
+                    w.player_mut(p).resources = aoe_core::Resources { food: 400.0, wood: 250.0, gold: 0.0, stone: 0.0 };
+                }
+            }
+            Lesson::Age | Lesson::Economy | Lesson::Full => {}
         }
     }
+}
+
+/// `Scout`: new tiles for a score of 1.
+pub const SCOUT_TILES: f32 = 1500.0;
+/// `Wood`: no tree this close (tiles) to a TC.
+pub const WOOD_CLEAR: f32 = 12.0;
+/// `Wood`: ground explored at the start within this many tiles of the TC.
+pub const WOOD_SEEN: i32 = 24;
+
+/// Tiles `p` has explored.
+fn explored(w: &World, p: PlayerId) -> f32 {
+    w.fog.grid(p).iter().filter(|&&f| f != aoe_core::FogState::Unexplored).count() as f32
 }
 
 /// What a lesson keeps track of for one side.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Track {
     /// `Granary`: the frame the Granary was finished and the food gathered by then.
+    /// `Scout`: the first frame and the tiles explored then.
+    /// `Hunt`: the frame the first gazelle died and the food gathered by then.
+    /// `Economy`: the first frame and [`economy_value`] then.
     pub start: Option<(u64, f32)>,
     /// `Granary`: the food gathered in the window after it (0 with no Granary placed in time).
     pub end: Option<f32>,
+    /// `Hunt`: gazelles of the side's herd at the start.
+    pub herd: usize,
 }
 
-/// `Granary`: minutes measured after the Granary is finished.
+/// `Economy`: stock plus 50 a villager.
+pub fn economy_value(w: &World, p: PlayerId) -> f32 {
+    let r = w.player(p).resources;
+    let vils = w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::Villager && !e.is_dying()).count();
+    r.food + r.wood + r.gold + r.stone + 50.0 * vils as f32
+}
+
+/// `Age`: score per villager alive when the Tool Age is reached.
+pub const AGE_PER_VILLAGER: f32 = 0.03;
+
+/// `Age`, `AgeEasy` short of the Tool Age: up to 0.1 for food toward the 500 (all of it while
+/// the age is being researched) and 0.05 for each of two buildings that open it.
+fn age_progress(w: &World, p: PlayerId) -> f32 {
+    let pl = w.player(p);
+    let food = if pl.researching_age.is_some() { 1.0 } else { (pl.resources.food / 500.0).min(1.0) };
+    // The engine has no Dock: Granary, Storage Pit, Barracks.
+    let opens = [UnitKind::Granary, UnitKind::StoragePit, UnitKind::Barracks]
+        .iter()
+        .filter(|&&k| w.entities.iter().any(|e| e.owner == p && e.kind == k && e.is_completed() && !e.is_dying()))
+        .count()
+        .min(2);
+    0.1 * food + 0.05 * opens as f32
+}
+
+/// `Hunt`: gazelles in each side's herd.
+pub const HERD: usize = 4;
+/// `Hunt`: the herd's gazelles are the ones within this many tiles of the side's TC.
+const HERD_NEAR: f32 = 40.0;
+
+fn own_tc(w: &World, p: PlayerId) -> Option<Vec2> {
+    w.entities.iter().find(|e| e.owner == p && e.kind == UnitKind::TownCenter).map(|e| e.pos)
+}
+
+/// `Hunt`: food a minute since the first death `(frame, food then)`; at least a minute counted.
+fn hunt_rate(w: &World, p: PlayerId, (t0, f0): (u64, f32)) -> f32 {
+    let min = ((w.tick - t0) as f32 / (60.0 * 30.0)).max(1.0);
+    (w.player(p).stats.gathered.food - f0) / min
+}
+
+fn track_hunt(w: &World, p: PlayerId, t: &mut Track) {
+    if t.end.is_some() {
+        return;
+    }
+    let Some(tc) = own_tc(w, p) else { return };
+    let herd = || w.entities.iter().filter(|e| e.kind == UnitKind::Gazelle && e.pos.distance(tc) < HERD_NEAR);
+    let alive = herd().filter(|e| !e.is_dying() && !e.is_carcass).count();
+    if w.tick == 0 || t.herd == 0 {
+        t.herd = t.herd.max(alive);
+    }
+    match t.start {
+        None => {
+            if alive < t.herd {
+                t.start = Some((w.tick, w.player(p).stats.gathered.food));
+            }
+        }
+        Some(s0) => {
+            let meat: f32 = herd().map(|e| e.resource_left.max(0.0)).sum();
+            let carrying = w.entities.iter().any(|e| e.owner == p && e.kind == UnitKind::Villager && e.carry_amount > 0.0 && e.carry_type == Some(aoe_core::ResourceType::Food));
+            if meat <= 0.0 && !carrying {
+                t.end = Some(hunt_rate(w, p, s0));
+            }
+        }
+    }
+}
+
+/// `Hunt`: `HERD` gazelles 6–9 tiles from `tc`, on tiles `p` sees.
+fn place_herd(w: &mut World, p: PlayerId, tc: Vec2, rng: &mut Rng) {
+    for _ in 0..500 {
+        let a = rng.range(0.0, std::f32::consts::TAU);
+        let c = tc + Vec2::new(a.cos(), a.sin()) * rng.range(6.0, 9.0);
+        let spots: Vec<Vec2> = (0..HERD).map(|i| c + Vec2::new((i % 2) as f32 * 1.5, (i / 2) as f32 * 1.5)).collect();
+        let ok = spots.iter().all(|s| w.map.is_walkable(s.x as i32, s.y as i32) && w.fog.state_at(p, s.x as i32, s.y as i32) == aoe_core::FogState::Visible);
+        if !ok {
+            continue;
+        }
+        for s in spots {
+            w.spawn_entity(PlayerId::GAIA, UnitKind::Gazelle, s, 0, 1.0, (s.x as i32, s.y as i32));
+        }
+        return;
+    }
+}
+
+/// `Hunt`: a finished Storage Pit of `p` 5–8 tiles from `tc`.
+fn place_pit(w: &mut World, p: PlayerId, tc: Vec2, rng: &mut Rng) {
+    let (fw, fh) = UnitKind::StoragePit.footprint();
+    for _ in 0..500 {
+        let a = rng.range(0.0, std::f32::consts::TAU);
+        let c = tc + Vec2::new(a.cos(), a.sin()) * rng.range(5.0, 8.0);
+        let tl = (c.x as i32 - fw / 2, c.y as i32 - fh / 2);
+        let free = (tl.1 - 1..=tl.1 + fh).all(|y| (tl.0 - 1..=tl.0 + fw).all(|x| w.map.is_walkable(x, y)));
+        if !free || w.check_build_placement(p, UnitKind::StoragePit, tl) != 0 {
+            continue;
+        }
+        let pos = Vec2::new(tl.0 as f32 + fw as f32 * 0.5, tl.1 as f32 + fh as f32 * 0.5);
+        w.spawn_entity(p, UnitKind::StoragePit, pos, 0, 1.0, tl);
+        return;
+    }
+}
+
+/// `Granary`, `StoragePit`: minutes measured after the drop site is finished.
 pub const GRANARY_WINDOW_MIN: f32 = 2.0;
-/// `Granary`: a Granary must be placed (a foundation) by this frame.
+/// `Granary`, `StoragePit`: the drop site must be placed (a foundation) by this frame.
 pub const GRANARY_PLACE_BY: u64 = 60 * 30;
 
-/// Whether `p` has a Granary (`done`: a finished one; else a foundation is enough).
-fn own_granary(w: &World, p: PlayerId, done: bool) -> bool {
-    w.entities.iter().any(|e| e.owner == p && e.kind == UnitKind::Granary && !e.is_dying() && (!done || e.is_completed()))
+/// Whether `p` has a `kind` building (`done`: a finished one; else a foundation is enough).
+fn own_building(w: &World, p: PlayerId, kind: UnitKind, done: bool) -> bool {
+    w.entities.iter().any(|e| e.owner == p && e.kind == kind && !e.is_dying() && (!done || e.is_completed()))
 }
 
 /// Villagers, and berry bushes, of each side in the berries lesson.
@@ -378,6 +639,103 @@ mod tests {
         assert_eq!(tr[1].end, Some(0.0), "P2 placed no Granary");
         assert_eq!(ended, Some(t0 + (GRANARY_WINDOW_MIN * 60.0 * 30.0) as u64), "ends when P1's window closes");
         assert_eq!(Lesson::Granary.score(&w, p2, &tr[1]), Some(0.0));
+    }
+
+    #[test]
+    fn scout_lesson_has_one_villager_and_counts_new_tiles() {
+        let mut w = crate::envs::fight::start(4, None);
+        Lesson::Scout.setup(&mut w, &mut Rng::new(4));
+        let p = PlayerId(1);
+        let vils: Vec<_> = w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::Villager).map(|e| (e.id, e.pos)).collect();
+        assert_eq!(vils.len(), 1);
+        let mut t = Track::default();
+        Lesson::Scout.track(&w, p, &mut t);
+        assert_eq!(Lesson::Scout.score(&w, p, &t), Some(0.0));
+        let goal = (vils[0].1 + Vec2::new(25.0, 0.0)).min(Vec2::splat(w.map.width as f32 - 2.0));
+        let cmd = vec![(p, aoe_core::Command::Move { units: vec![vils[0].0], target: goal })];
+        w.step(&cmd);
+        for _ in 0..900 {
+            w.step(&[]);
+        }
+        assert!(Lesson::Scout.score(&w, p, &t).unwrap() > 0.03, "walking explores new tiles");
+    }
+
+    #[test]
+    fn wood_lesson_has_trees_only_away_from_the_tc_and_they_are_known() {
+        let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("AOE1/data2/empires.dat");
+        let dat = path.exists().then(|| aoe_assets::DatFile::load_file(&path).unwrap());
+        for seed in 1..=8 {
+            let mut w = crate::envs::fight::start(seed, dat.as_ref());
+            Lesson::Wood.setup(&mut w, &mut Rng::new(seed));
+            assert!(w.entities.iter().all(|e| !e.owner.is_gaia() || e.kind == UnitKind::Tree), "only trees");
+            for (p, tc) in w.entities.iter().filter(|e| e.kind == UnitKind::TownCenter).map(|e| (e.owner, e.pos)).collect::<Vec<_>>() {
+                assert_eq!(w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::Villager).count(), BERRY_VILS);
+                assert_eq!(w.player(p).resources.wood, w.unit_cost(p, UnitKind::StoragePit).wood);
+                let belief = crate::envs::hunt::as_player(p, || {
+                    let mut b = crate::skills::Belief::new(&w, p);
+                    b.update(&w);
+                    b
+                });
+                assert!(belief.live_trees().all(|t| t.pos.distance(tc) >= WOOD_CLEAR));
+                if dat.is_some() {
+                    let known = belief.live_trees().filter(|t| t.pos.distance(tc) < WOOD_SEEN as f32).count();
+                    assert!(known >= 10, "map {seed}: {known} trees known near the TC");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hunt_lesson_has_a_herd_in_sight_and_times_the_hunt() {
+        let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("AOE1/data2/empires.dat");
+        let dat = path.exists().then(|| aoe_assets::DatFile::load_file(&path).unwrap());
+        let mut pits = 0;
+        for seed in 1..=8 {
+            let mut w = crate::envs::fight::start(seed, dat.as_ref());
+            Lesson::Hunt.setup(&mut w, &mut Rng::new(seed.wrapping_mul(0x2545_F491_4F6C_DD1D)));
+            assert!(w.entities.iter().all(|e| !e.owner.is_gaia() || matches!(e.kind, UnitKind::Tree | UnitKind::Gazelle)));
+            let p = PlayerId(1);
+            let tc = own_tc(&w, p).unwrap();
+            let herd: Vec<_> = w.entities.iter().filter(|e| e.kind == UnitKind::Gazelle && e.pos.distance(tc) < HERD_NEAR).map(|e| e.id).collect();
+            assert_eq!(herd.len(), HERD, "map {seed}");
+            assert_eq!(w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::Villager).count(), BERRY_VILS);
+            pits += w.entities.iter().any(|e| e.owner == p && e.kind == UnitKind::StoragePit && e.is_completed()) as usize;
+            if dat.is_some() {
+                let belief = crate::envs::hunt::as_player(p, || {
+                    let mut b = crate::skills::Belief::new(&w, p);
+                    b.update(&w);
+                    b
+                });
+                assert_eq!(belief.live_wildlife(UnitKind::Gazelle).count(), HERD, "map {seed}: the herd is in sight");
+            }
+            // The clock starts at the first death.
+            let mut t = Track::default();
+            Lesson::Hunt.track(&w, p, &mut t);
+            assert!(t.start.is_none());
+            let i = w.entity_index(herd[0]).unwrap();
+            w.entities[i].state = aoe_core::EntityState::Dying;
+            Lesson::Hunt.track(&w, p, &mut t);
+            assert!(t.start.is_some(), "map {seed}: a dead gazelle starts the clock");
+        }
+        assert!(pits > 0 && pits < 8, "some games have a Storage Pit, some not ({pits}/8)");
+    }
+
+    #[test]
+    fn age_lessons_pay_for_the_way_there_and_more_for_the_tool_age() {
+        let mut w = crate::envs::fight::start(5, None);
+        Lesson::AgeEasy.setup(&mut w, &mut Rng::new(5));
+        let p = PlayerId(1);
+        assert_eq!(w.player(p).resources.food, 400.0);
+        assert!(Lesson::AgeEasy.allows_train(UnitKind::Villager) && !Lesson::AgeEasy.allows_train(UnitKind::Clubman));
+        let mut t = Track::default();
+        Lesson::AgeEasy.track(&w, p, &mut t);
+        let before = Lesson::AgeEasy.score(&w, p, &t).unwrap();
+        assert!((before - 0.08).abs() < 1e-4, "400 of 500 food: {before}");
+        w.player_mut(p).age = aoe_core::Age::Tool;
+        Lesson::AgeEasy.track(&w, p, &mut t);
+        let after = Lesson::AgeEasy.score(&w, p, &t).unwrap();
+        assert!(after > 0.99, "the Tool Age at once pays about 1: {after}");
+        assert!(!Lesson::AgeEasy.finished(&w, [t, Track::default()].iter()));
     }
 
     #[test]

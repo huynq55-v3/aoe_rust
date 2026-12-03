@@ -58,7 +58,7 @@ fn main() {
     println!("model {model}, {n} games, eps {eps}, dat {}", dat.is_some());
 
     if let Some(i) = args.iter().position(|a| a == "--lesson") {
-        let lesson = Lesson::parse(&args[i + 1]).expect("--lesson: berries, bg, wood, eco");
+        let lesson = Lesson::parse(&args[i + 1]).expect("--lesson: berries, bg, wood, bs");
         let greedy_cells = !args.iter().any(|a| a == "--sample");
         let e = aoe_rl::envs::lesson_eval::eval_lesson(lesson, n, maps, &model, dat.as_ref(), greedy_cells);
         println!("bài {}, {} ván, lệnh bốc như lúc train, ô xây {}", lesson.name(), n, if greedy_cells { "chọn ô tốt nhất" } else { "cũng bốc theo xác suất" });

@@ -7,12 +7,12 @@
 //!   a loss stays −1.
 //! - `--res low|medium|high|default`: starting resources (default low: 200 food, 200 wood,
 //!   100 stone, as the original's Low setting).
-//! - `--lessons berries,granary,wood,eco,full`: the curriculum (`envs::lessons`, default all);
+//! - `--lessons berries,granary,scout,wood,bs,hunt,age_easy,age,eco,full`: the curriculum (`envs::lessons`, default all);
 //!   `--full F` the share of full games (default 0.3), the other lessons split the rest, a
 //!   lesson done well less often. `--lessons full` is the full game only.
 //! - `--eval-every MIN` (default 10, 0 = off), `--eval-n N` (default 20): every MIN minutes,
-//!   N games of the Granary lesson (else the berries lesson) with the build cell the most
-//!   likely one, on a thread of their own (`envs::lesson_eval`); printed and written to
+//!   N games of each placement lesson on (`bg`, `bs`) with the build cell the most likely
+//!   one, on a thread of their own (`envs::lesson_eval`); printed and written to
 //!   `<csv-out>_eval.csv`.
 //! - `--eps E`: epsilon exploration on the verb head (default 0.05): a share E of the choice is
 //!   uniform over the legal verbs.
@@ -87,10 +87,10 @@ fn main() {
         println!("live page: http://127.0.0.1:{}/", hub.port());
         hub
     });
-    let lessons: String = arg(&args, "--lessons", "berries,granary,wood,eco,full".to_string());
+    let lessons: String = arg(&args, "--lessons", "berries,granary,scout,wood,bs,hunt,age_easy,age,eco,full".to_string());
     let mut on = [false; N_LESSONS];
     for l in lessons.split(',') {
-        on[Lesson::parse(l.trim()).unwrap_or_else(|| panic!("--lessons: berries, granary, wood, eco, full")).index()] = true;
+        on[Lesson::parse(l.trim()).unwrap_or_else(|| panic!("--lessons: berries, granary, scout, wood, bs, hunt, age_easy, age, eco, full")).index()] = true;
     }
     let full_share: f32 = arg(&args, "--full", 0.3);
     let curriculum = Curriculum::new(on, full_share);
@@ -98,17 +98,18 @@ fn main() {
     let seeds: Vec<u64> = (1..=maps).collect();
     let eval_every: f64 = arg(&args, "--eval-every", 10.0);
     let eval_n: usize = arg(&args, "--eval-n", 20);
-    let eval_lesson = [Lesson::Granary, Lesson::Berries].into_iter().find(|l| on[l.index()]).filter(|_| eval_every > 0.0);
+    let eval_lessons: Vec<Lesson> = [Lesson::Granary, Lesson::StoragePit].into_iter().filter(|l| on[l.index()] && eval_every > 0.0).collect();
     let eval_dat = std::sync::Arc::new(dat.clone());
     let eval_model = format!("{model_out}_eval");
     let eval_csv_path = format!("{}_eval.csv", csv_out.trim_end_matches(".csv"));
-    let mut eval_csv = eval_lesson.map(|l| {
+    let mut eval_csv = (!eval_lessons.is_empty()).then(|| {
         let mut f = std::fs::File::create(&eval_csv_path).unwrap();
-        writeln!(f, "secs,samples,lesson,games,built,next_to,mean_dist,mean_score").unwrap();
-        println!("eval: {} every {eval_every} min, {eval_n} games -> {eval_csv_path}", l.name());
+        writeln!(f, "secs,samples,lesson,games,mean_score,summary").unwrap();
+        let names: Vec<&str> = eval_lessons.iter().map(|l| l.name()).collect();
+        println!("eval: {} every {eval_every} min, {eval_n} games each -> {eval_csv_path}", names.join(", "));
         f
     });
-    let mut eval_job: Option<(std::thread::JoinHandle<aoe_rl::envs::lesson_eval::LessonEval>, usize)> = None;
+    let mut eval_job: Option<(std::thread::JoinHandle<Vec<aoe_rl::envs::lesson_eval::LessonEval>>, usize)> = None;
     let mut next_eval = eval_every * 60.0;
     let mut env = AsyncFightEnv::with_curriculum(n_envs, seeds, bot, seed, dat, stream.clone(), curriculum);
     let target = n_envs * ppo.cfg.n_steps;
@@ -172,21 +173,26 @@ fn main() {
         }
         if eval_job.as_ref().is_some_and(|j| j.0.is_finished()) {
             let (job, at) = eval_job.take().unwrap();
-            if let (Ok(e), Some(l), Some(f)) = (job.join(), eval_lesson, eval_csv.as_mut()) {
-                println!("  >> eval {} ({at} samples): {}", l.name(), e.summary());
-                writeln!(f, "{:.0},{at},{:?},{},{},{},{:.2},{:.3}", t0.elapsed().as_secs_f64(), l, e.games.len(), e.built(), e.next_to(), e.mean_dist(), e.mean_score()).unwrap();
+            if let (Ok(evals), Some(f)) = (job.join(), eval_csv.as_mut()) {
+                for e in evals {
+                    let l = e.lesson;
+                    println!("  >> eval {} ({at} samples): {}", l.name(), e.summary());
+                    writeln!(f, "{:.0},{at},{:?},{},{:.3},\"{}\"", t0.elapsed().as_secs_f64(), l, e.games.len(), e.mean_score(), e.summary()).unwrap();
+                }
                 f.flush().ok();
             }
         }
-        if let Some(l) = eval_lesson
+        if !eval_lessons.is_empty()
             && eval_job.is_none()
             && t0.elapsed().as_secs_f64() >= next_eval
         {
             next_eval += eval_every * 60.0;
             // A snapshot of its own: the model file is rewritten after every update.
             if Module::save_file(ppo.model().clone(), &eval_model).is_ok() {
-                let (path, dat) = (eval_model.clone(), std::sync::Arc::clone(&eval_dat));
-                let job = std::thread::spawn(move || aoe_rl::envs::lesson_eval::eval_lesson(l, eval_n, maps, &path, dat.as_ref().as_ref(), true));
+                let (path, dat, ls) = (eval_model.clone(), std::sync::Arc::clone(&eval_dat), eval_lessons.clone());
+                let job = std::thread::spawn(move || {
+                    ls.iter().map(|&l| aoe_rl::envs::lesson_eval::eval_lesson(l, eval_n, maps, &path, dat.as_ref().as_ref(), true)).collect()
+                });
                 eval_job = Some((job, samples));
             }
         }

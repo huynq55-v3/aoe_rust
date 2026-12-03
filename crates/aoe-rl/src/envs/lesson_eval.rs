@@ -1,29 +1,43 @@
-//! Plays a lesson with a saved model and measures it: where each side put its Granary and
-//! the score. The build cell is the most likely one (training samples it), the rest of the
-//! actions are sampled as in training (a rare verb such as a build is never the most likely
-//! one). Used by `eval_fight --lesson` and, every few minutes, by `train_fight`.
+//! Plays a lesson with a saved model and measures it, each lesson by what it is about: where
+//! the drop site went (berries, Granary, wood, Storage Pit), the tiles found (scouting), the
+//! hunt (gazelles), the Tool Age (age lessons), what the economy holds (economy), plus the
+//! verbs each side used most. The build cell is the most likely one (training samples it),
+//! the rest of the actions are sampled as in training (a rare verb such as a build is never
+//! the most likely one). Used by `eval_fight --lesson` and, every few minutes, by
+//! `train_fight`.
 
 use crate::entity_ppo::EntityPpo;
-use crate::envs::fight::{DIMS, Game, MASK, OBS, Opponent, heads, start};
-use crate::envs::lessons::Lesson;
+use crate::envs::fight::{DIMS, Game, MASK, N_VERBS, OBS, Opponent, heads, start, verb_name};
+use crate::envs::lessons::{HERD, Lesson, SCOUT_TILES};
 use crate::ppo::PpoConfig;
-use aoe_core::{PlayerId, UnitKind};
+use aoe_core::{PlayerId, UnitKind, World};
 use burn::module::Module;
 use burn::tensor::Device;
 use glam::Vec2;
 use rayon::prelude::*;
 
-/// One side of one game.
+/// One side of one game: the score and the lesson's own measures `(name, value)`.
 pub struct SideEval {
-    /// Distance from the first Granary's centre to the nearest own berry bush.
-    pub granary: Option<f32>,
-    /// Distance from the TC to the nearest own berry bush.
-    pub tc: f32,
     pub score: f32,
+    pub metrics: Vec<(&'static str, f32)>,
+    /// The verbs used most, with their share.
+    pub verbs: String,
+}
+
+impl SideEval {
+    pub fn metric(&self, name: &str) -> Option<f32> {
+        self.metrics.iter().find(|m| m.0 == name).map(|m| m.1)
+    }
 }
 
 pub struct LessonEval {
+    pub lesson: Lesson,
     pub games: Vec<[SideEval; 2]>,
+}
+
+/// Measures named `"... (0/1)"` are counted (how many sides), the others averaged.
+fn is_count(name: &str) -> bool {
+    name.ends_with("(0/1)")
 }
 
 impl LessonEval {
@@ -31,30 +45,35 @@ impl LessonEval {
         self.games.iter().flatten()
     }
 
-    pub fn built(&self) -> usize {
-        self.sides().filter(|s| s.granary.is_some()).count()
-    }
-
-    /// Granaries within 3 tiles of a bush.
-    pub fn next_to(&self) -> usize {
-        self.sides().filter(|s| s.granary.is_some_and(|d| d <= 3.0)).count()
-    }
-
-    pub fn mean_dist(&self) -> f32 {
-        let d: Vec<f32> = self.sides().filter_map(|s| s.granary).collect();
-        d.iter().sum::<f32>() / d.len().max(1) as f32
-    }
-
     pub fn mean_score(&self) -> f32 {
         self.sides().map(|s| s.score).sum::<f32>() / (self.games.len() * 2).max(1) as f32
+    }
+
+    /// The mean of measure `name` over the sides that have it, and how many have it.
+    pub fn mean(&self, name: &str) -> (f32, usize) {
+        let v: Vec<f32> = self.sides().filter_map(|s| s.metric(name)).collect();
+        (v.iter().sum::<f32>() / v.len().max(1) as f32, v.len())
+    }
+
+    /// The measures' names, in order.
+    fn names(&self) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = Vec::new();
+        for s in self.sides() {
+            for m in &s.metrics {
+                if !out.contains(&m.0) {
+                    out.push(m.0);
+                }
+            }
+        }
+        out
     }
 
     pub fn rows_text(&self) -> String {
         let mut out = String::new();
         for (i, g) in self.games.iter().enumerate() {
             for (s, e) in g.iter().enumerate() {
-                let bg = e.granary.map_or("không xây BG".to_string(), |d| format!("BG cách bụi gần nhất {d:4.1} ô"));
-                out += &format!("  ván {:2} P{}: {bg} (TC cách {:4.1}) | điểm {:.2} = {:.0} thịt/phút\n", i + 1, s + 1, e.tc, e.score, e.score * 75.0);
+                let m: Vec<String> = e.metrics.iter().map(|(n, v)| format!("{n} {v:.1}")).collect();
+                out += &format!("  ván {:2} P{}: điểm {:.2} | {} | lệnh: {}\n", i + 1, s + 1, e.score, m.join(", "), e.verbs);
             }
         }
         out
@@ -62,15 +81,53 @@ impl LessonEval {
 
     pub fn summary(&self) -> String {
         let n = self.games.len() * 2;
-        format!(
-            "xây BG {}/{n} | BG sát bụi (≤ 3 ô) {}/{n} | khoảng cách TB {:.1} ô | điểm TB {:.2} ({:.0} thịt/phút)",
-            self.built(),
-            self.next_to(),
-            self.mean_dist(),
-            self.mean_score(),
-            self.mean_score() * 75.0
-        )
+        let mut parts = vec![format!("điểm TB {:.2}", self.mean_score())];
+        for name in self.names() {
+            let (mean, k) = self.mean(name);
+            if is_count(name) {
+                parts.push(format!("{} {}/{n}", name.trim_end_matches(" (0/1)"), (mean * k as f32).round()));
+            } else if k == n {
+                parts.push(format!("{name} TB {mean:.1}"));
+            } else {
+                parts.push(format!("{name} TB {mean:.1} ({k}/{n})"));
+            }
+        }
+        parts.join(" | ")
     }
+}
+
+/// What a side watched during the game.
+#[derive(Default, Clone, Copy)]
+struct Watch {
+    drop: Option<Vec2>,
+    /// Farthest a villager got from the TC.
+    far: f32,
+    /// Frame and villagers when the Tool Age was reached.
+    tool: Option<(u64, usize)>,
+}
+
+fn own_tc(w: &World, p: PlayerId) -> Vec2 {
+    w.entities.iter().find(|e| e.owner == p && e.kind == UnitKind::TownCenter).map_or(Vec2::ZERO, |e| e.pos)
+}
+
+fn villagers(w: &World, p: PlayerId) -> usize {
+    w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::Villager && !e.is_dying()).count()
+}
+
+/// The drop site a placement lesson measures, and its resource.
+fn drop_kinds(l: Lesson) -> Option<(UnitKind, UnitKind, &'static str)> {
+    match l {
+        Lesson::Berries | Lesson::Granary => Some((UnitKind::Granary, UnitKind::BerryBush, "BG cách bụi")),
+        Lesson::Wood | Lesson::StoragePit => Some((UnitKind::StoragePit, UnitKind::Tree, "BS cách cây")),
+        _ => None,
+    }
+}
+
+fn verb_mix(h: &[u32; N_VERBS]) -> String {
+    let tot = h.iter().sum::<u32>().max(1) as f32;
+    let mut v: Vec<(usize, u32)> = h.iter().copied().enumerate().filter(|x| x.1 > 0).collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1));
+    v.iter().take(4).map(|&(i, c)| format!("{} {:.0}%", verb_name(i), c as f32 / tot * 100.0)).collect::<Vec<_>>().join(", ")
 }
 
 /// Plays `n` games of `lesson` with the model at `model` (`.bpk`).
@@ -87,29 +144,85 @@ pub fn eval_lesson(lesson: Lesson, n: usize, maps: u64, model: &str, dat: Option
             ppo.set_model(m);
             let mut w = start(seed, dat);
             lesson.setup(&mut w, &mut crate::rng::Rng::new(seed ^ 0x5eed));
-            let bushes: Vec<Vec2> = w.entities.iter().filter(|e| e.kind == UnitKind::BerryBush).map(|e| e.pos).collect();
+            let res_pos: Vec<Vec2> = drop_kinds(lesson).map_or(Vec::new(), |(_, r, _)| w.entities.iter().filter(|e| e.kind == r).map(|e| e.pos).collect());
+            let start_value: [f32; 2] = std::array::from_fn(|s| economy_value(&w, PlayerId(s as u8 + 1)));
             let mut g = Game::with_lesson(w, seed, Opponent::Policy, lesson);
             let (mut o, mut mk) = (vec![0.0; OBS], vec![false; MASK]);
-            let mut first_bg: [Option<Vec2>; 2] = [None; 2];
+            let mut watch = [Watch::default(); 2];
             while !g.done {
                 g.ask_reward();
                 g.obs(&mut o, &mut mk);
                 let a = ppo.act_probs(&o, &mk, false).0[0];
                 g.act(a);
-                for (s, bg) in first_bg.iter_mut().enumerate() {
-                    if bg.is_none() {
-                        *bg = g.w.entities.iter().find(|e| e.owner == PlayerId(s as u8 + 1) && e.kind == UnitKind::Granary).map(|e| e.pos);
+                for (s, wa) in watch.iter_mut().enumerate() {
+                    let p = PlayerId(s as u8 + 1);
+                    if let Some((site, _, _)) = drop_kinds(lesson)
+                        && wa.drop.is_none()
+                    {
+                        wa.drop = g.w.entities.iter().find(|e| e.owner == p && e.kind == site).map(|e| e.pos);
+                    }
+                    if lesson == Lesson::Scout {
+                        let tc = own_tc(&g.w, p);
+                        let far = g.w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::Villager).map(|e| e.pos.distance(tc)).fold(0.0, f32::max);
+                        wa.far = wa.far.max(far);
+                    }
+                    if wa.tool.is_none() && g.w.player(p).age >= aoe_core::Age::Tool {
+                        wa.tool = Some((g.w.tick, villagers(&g.w, p)));
                     }
                 }
             }
             std::array::from_fn(|s| {
                 let p = PlayerId(s as u8 + 1);
-                let tc = g.w.entities.iter().find(|e| e.owner == p && e.kind == UnitKind::TownCenter).map_or(Vec2::ZERO, |e| e.pos);
-                let mine: Vec<Vec2> = bushes.iter().copied().filter(|b| b.distance(tc) < 20.0).collect();
-                let near = |x: Vec2| mine.iter().map(|b| b.distance(x)).fold(f32::MAX, f32::min);
-                SideEval { granary: first_bg[s].map(near), tc: near(tc), score: g.sides[s].result.unwrap_or(0.0) }
+                let w = &g.w;
+                let score = g.sides[s].result.unwrap_or(0.0);
+                let tc = own_tc(w, p);
+                let mut metrics: Vec<(&'static str, f32)> = Vec::new();
+                match lesson {
+                    Lesson::Berries | Lesson::Granary | Lesson::Wood | Lesson::StoragePit => {
+                        let (_, _, name) = drop_kinds(lesson).unwrap();
+                        let mine: Vec<Vec2> = res_pos.iter().copied().filter(|b| b.distance(tc) < 40.0).collect();
+                        let near = |x: Vec2| mine.iter().map(|b| b.distance(x)).fold(f32::MAX, f32::min);
+                        if let Some(d) = watch[s].drop.map(near) {
+                            metrics.push((name, d));
+                            metrics.push(("sát, ≤ 3 ô (0/1)", (d <= 3.0) as u8 as f32));
+                        }
+                        metrics.push(("TC cách", near(tc)));
+                        metrics.push(("tài nguyên/phút", score * 75.0));
+                    }
+                    Lesson::Scout => {
+                        metrics.push(("ô mới", score * SCOUT_TILES));
+                        metrics.push(("dân đi xa nhất", watch[s].far));
+                    }
+                    Lesson::Hunt => {
+                        let left = w.entities.iter().filter(|e| e.kind == UnitKind::Gazelle && !e.is_carcass && !e.is_dying() && e.pos.distance(tc) < 40.0).count();
+                        metrics.push(("thịt/phút", score * 75.0));
+                        metrics.push(("hươu giết", (HERD - left.min(HERD)) as f32));
+                        metrics.push(("thịt mang về", w.player(p).stats.gathered.food));
+                    }
+                    Lesson::Age | Lesson::AgeEasy => {
+                        metrics.push(("lên đời (0/1)", watch[s].tool.is_some() as u8 as f32));
+                        if let Some((t, v)) = watch[s].tool {
+                            metrics.push(("phút lên đời", t as f32 / 1800.0));
+                            metrics.push(("dân lúc lên", v as f32));
+                        }
+                        metrics.push(("dân cuối", villagers(w, p) as f32));
+                    }
+                    Lesson::Economy | Lesson::Full => {
+                        let houses = w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::House && !e.is_dying()).count();
+                        metrics.push(("dân", villagers(w, p) as f32));
+                        metrics.push(("nhà dân", houses as f32));
+                        metrics.push(("kho", { let r = w.player(p).resources; r.food + r.wood + r.gold + r.stone }));
+                        metrics.push(("tăng giá trị", economy_value(w, p) - start_value[s]));
+                    }
+                }
+                SideEval { score, metrics, verbs: verb_mix(&g.sides[s].verb_hist) }
             })
         })
         .collect();
-    LessonEval { games }
+    LessonEval { lesson, games }
+}
+
+/// Stock plus 50 a villager (the economy lesson's measure).
+pub fn economy_value(w: &World, p: PlayerId) -> f32 {
+    crate::envs::lessons::economy_value(w, p)
 }

@@ -580,7 +580,7 @@ impl Side {
                 for (j, s) in slots.iter().enumerate().skip(1) {
                     let ok = match s.owner {
                         1 => true,
-                        2 => s.live || vil && !matches!(s.kind, UnitKind::Gazelle | UnitKind::Elephant | UnitKind::Lion) || vil && s.carcass,
+                        2 => self.lesson.allows_gather() && (s.live || vil && !matches!(s.kind, UnitKind::Gazelle | UnitKind::Elephant | UnitKind::Lion) || vil && s.carcass),
                         // Own: a foundation or a damaged building to work on, a farm to tend.
                         _ => vil && s.kind.is_building() && (!s.completed || s.damaged || s.kind == UnitKind::Farm),
                     };
@@ -616,8 +616,10 @@ impl Side {
                 m[off..off + CELLS].iter_mut().for_each(|x| *x = false);
             }
         }
-        if !self.lesson.allows_train() {
-            m[TRAIN_BASE..TRAIN_BASE + TRAIN_KINDS.len()].iter_mut().for_each(|x| *x = false);
+        for (i, &u) in TRAIN_KINDS.iter().enumerate() {
+            if !self.lesson.allows_train(u) {
+                m[TRAIN_BASE + i] = false;
+            }
         }
         let choices = m[..N_VERBS].iter().filter(|&&x| x).count();
         (choices > 1).then_some(m)
