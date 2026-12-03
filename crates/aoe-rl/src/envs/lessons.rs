@@ -4,8 +4,9 @@
 //! time given), never by how it was done: a Storage Pit far from the berries brings less food
 //! in, and the network has to find that out by itself.
 //!
-//! The policy sees nothing that tells a lesson from a real game; the critic gets the lesson
-//! and the time left (privileged features), so its value is not mixed up between the two.
+//! The policy sees nothing that tells a lesson from a real game; the critic gets whether this
+//! is a lesson and the time left in it (privileged features), never which lesson, so adding
+//! one keeps the network's input (and saved models) as they are.
 
 use crate::rng::Rng;
 use aoe_core::{PlayerId, UnitKind, World};
@@ -18,6 +19,10 @@ pub enum Lesson {
     /// to cut; no building but a Granary, no unit trained: food gathered per minute over 5
     /// minutes.
     Berries,
+    /// The berries lesson's start, scored by how well the Granary serves: food gathered per
+    /// minute in the 2 minutes after the Granary is finished (0 with no Granary placed within
+    /// the first minute). Gives a Granary placement every ~3 minutes, against 5 for `Berries`.
+    Granary,
     /// No trees within 12 tiles of the TC: wood gathered in 4 minutes.
     Wood,
     /// The normal start: food + wood + gold + stone gathered in 8 minutes.
@@ -26,7 +31,7 @@ pub enum Lesson {
     Full,
 }
 
-pub const LESSONS: [Lesson; 4] = [Lesson::Berries, Lesson::Wood, Lesson::Economy, Lesson::Full];
+pub const LESSONS: [Lesson; 5] = [Lesson::Berries, Lesson::Granary, Lesson::Wood, Lesson::Economy, Lesson::Full];
 pub const N_LESSONS: usize = LESSONS.len();
 
 impl Lesson {
@@ -37,6 +42,7 @@ impl Lesson {
     pub fn name(self) -> &'static str {
         match self {
             Lesson::Berries => "hái quả",
+            Lesson::Granary => "đặt BG",
             Lesson::Wood => "chặt gỗ",
             Lesson::Economy => "kinh tế",
             Lesson::Full => "ván đầy đủ",
@@ -46,6 +52,7 @@ impl Lesson {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "berries" => Some(Lesson::Berries),
+            "granary" | "bg" => Some(Lesson::Granary),
             "wood" => Some(Lesson::Wood),
             "eco" | "economy" => Some(Lesson::Economy),
             "full" => Some(Lesson::Full),
@@ -57,6 +64,8 @@ impl Lesson {
     pub fn ticks(self) -> u64 {
         match self {
             Lesson::Berries => 5 * 60 * 30,
+            // A cap: it ends earlier once every side's 2 minutes are measured.
+            Lesson::Granary => 4 * 60 * 30,
             Lesson::Wood => 4 * 60 * 30,
             Lesson::Economy => 8 * 60 * 30,
             Lesson::Full => 0,
@@ -65,11 +74,16 @@ impl Lesson {
 
     /// The outcome so far, about 1 for a good result (`None` for the full game, which is
     /// scored by its winner).
-    pub fn score(self, w: &World, p: PlayerId) -> Option<f32> {
+    pub fn score(self, w: &World, p: PlayerId, t: &Track) -> Option<f32> {
         let g = w.player(p).stats.gathered;
         match self {
             // 1 = 75 food a minute over the lesson.
             Lesson::Berries => Some(g.food / (75.0 * 5.0)),
+            Lesson::Granary => Some(match (t.start, t.end) {
+                (_, Some(f)) => f,
+                (Some((_, f0)), None) => g.food - f0,
+                _ => 0.0,
+            } / (75.0 * GRANARY_WINDOW_MIN)),
             Lesson::Wood => Some(g.wood / 300.0),
             Lesson::Economy => Some((g.food + g.wood + g.gold + g.stone) / 1500.0),
             Lesson::Full => None,
@@ -79,14 +93,42 @@ impl Lesson {
     /// Buildings the lesson lets the policy place.
     pub fn allows_build(self, k: UnitKind) -> bool {
         match self {
-            Lesson::Berries => k == UnitKind::Granary,
+            Lesson::Berries | Lesson::Granary => k == UnitKind::Granary,
             _ => true,
         }
     }
 
     /// Whether the lesson lets buildings train units.
     pub fn allows_train(self) -> bool {
-        self != Lesson::Berries
+        !matches!(self, Lesson::Berries | Lesson::Granary)
+    }
+
+    /// Updates what the lesson keeps track of for `p` (every frame).
+    pub fn track(self, w: &World, p: PlayerId, t: &mut Track) {
+        if self != Lesson::Granary || t.end.is_some() {
+            return;
+        }
+        let food = w.player(p).stats.gathered.food;
+        match t.start {
+            None => {
+                if own_granary(w, p, true) {
+                    t.start = Some((w.tick, food));
+                } else if w.tick >= GRANARY_PLACE_BY && !own_granary(w, p, false) {
+                    // No Granary placed in time: scored 0.
+                    t.end = Some(0.0);
+                }
+            }
+            Some((t0, f0)) => {
+                if w.tick >= t0 + (GRANARY_WINDOW_MIN * 60.0 * 30.0) as u64 {
+                    t.end = Some(food - f0);
+                }
+            }
+        }
+    }
+
+    /// Whether every side's outcome is known before the time cap.
+    pub fn finished<'a>(self, _w: &World, mut tracks: impl Iterator<Item = &'a Track>) -> bool {
+        self == Lesson::Granary && tracks.all(|t| t.end.is_some())
     }
 
     /// Turns the full-game start into this lesson's start.
@@ -94,7 +136,7 @@ impl Lesson {
         let tcs: Vec<(PlayerId, Vec2)> =
             w.entities.iter().filter(|e| e.kind == UnitKind::TownCenter && !e.owner.is_gaia()).map(|e| (e.owner, e.pos)).collect();
         match self {
-            Lesson::Berries => {
+            Lesson::Berries | Lesson::Granary => {
                 w.retain_entities(|e| !e.owner.is_gaia());
                 for (p, tc) in tcs {
                     let vils = w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::Villager).count();
@@ -112,6 +154,25 @@ impl Lesson {
             Lesson::Economy | Lesson::Full => {}
         }
     }
+}
+
+/// What a lesson keeps track of for one side.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Track {
+    /// `Granary`: the frame the Granary was finished and the food gathered by then.
+    pub start: Option<(u64, f32)>,
+    /// `Granary`: the food gathered in the window after it (0 with no Granary placed in time).
+    pub end: Option<f32>,
+}
+
+/// `Granary`: minutes measured after the Granary is finished.
+pub const GRANARY_WINDOW_MIN: f32 = 2.0;
+/// `Granary`: a Granary must be placed (a foundation) by this frame.
+pub const GRANARY_PLACE_BY: u64 = 60 * 30;
+
+/// Whether `p` has a Granary (`done`: a finished one; else a foundation is enough).
+fn own_granary(w: &World, p: PlayerId, done: bool) -> bool {
+    w.entities.iter().any(|e| e.owner == p && e.kind == UnitKind::Granary && !e.is_dying() && (!done || e.is_completed()))
 }
 
 /// Villagers, and berry bushes, of each side in the berries lesson.
@@ -139,6 +200,9 @@ fn add_villagers(w: &mut World, p: PlayerId, tc: Vec2, n: usize) {
     }
 }
 
+/// Explored ground (tiles) around the berry patch at the start.
+pub const BERRY_SEEN_MARGIN: i32 = 5;
+
 /// Distance (tiles) of the berry patch from the TC centre: past the start's sight (about 9),
 /// so a Granary next to it pays; the patch is explored for its side so the villagers know it.
 pub const BERRY_DIST: (f32, f32) = (11.0, 14.0);
@@ -163,7 +227,10 @@ fn place_berries(w: &mut World, p: PlayerId, tc: Vec2, n: usize, rng: &mut Rng) 
             w.map.set_blocked(x, y, true);
         }
         // Seen once (explored, not in sight): the tiles stay explored after the viewer leaves.
-        let area = aoe_core::fog::SightArea::Rect { player: p.0, x1: x0 - 1, y1: y0 - 1, x2: x0 + cols, y2: y0 + rows };
+        // The ground around the patch too, or no building could be placed next to it (a
+        // building needs explored tiles).
+        let m = BERRY_SEEN_MARGIN;
+        let area = aoe_core::fog::SightArea::Rect { player: p.0, x1: x0 - m, y1: y0 - m, x2: x0 + cols - 1 + m, y2: y0 + rows - 1 + m };
         w.fog.explore(area);
         w.fog.unexplore(area);
         return;
@@ -269,8 +336,48 @@ mod tests {
                 if dat.is_some() {
                     assert_eq!(known, vils, "map {seed}: the side knows its bushes");
                 }
+                // A Granary fits right next to the patch.
+                let c = near.iter().fold(Vec2::ZERO, |a, b| a + **b) / near.len() as f32;
+                let spot = crate::skills::build::spot_for_building(&w, &belief, UnitKind::Granary, c, 5, c, true);
+                let at = spot.map(|t| Vec2::new(t.0 as f32 + 1.5, t.1 as f32 + 1.5)).expect("a Granary spot by the berries");
+                assert!(near.iter().any(|b| b.distance(at) < 3.5), "map {seed}: Granary at {at} is not next to the berries");
             }
         }
+    }
+
+    /// The Granary lesson measures from the Granary's completion for 2 minutes; a side with
+    /// no Granary placed in the first minute scores 0; the lesson ends once both are known.
+    #[test]
+    fn granary_lesson_measures_two_minutes_after_the_granary() {
+        let mut w = crate::envs::fight::start(2, None);
+        let mut rng = Rng::new(2);
+        Lesson::Granary.setup(&mut w, &mut rng);
+        let (p1, p2) = (PlayerId(1), PlayerId(2));
+        let tc = w.entities.iter().find(|e| e.owner == p1 && e.kind == UnitKind::TownCenter).unwrap().pos;
+        let bush = w.entities.iter().filter(|e| e.kind == UnitKind::BerryBush).min_by(|a, b| a.pos.distance(tc).total_cmp(&b.pos.distance(tc))).unwrap().pos;
+        let belief = crate::envs::hunt::as_player(p1, || {
+            let mut b = crate::skills::Belief::new(&w, p1);
+            b.update(&w);
+            b
+        });
+        let tile = crate::skills::build::spot_for_building(&w, &belief, UnitKind::Granary, bush, 5, bush, true).unwrap();
+        w.spawn_entity(p1, UnitKind::Granary, Vec2::new(tile.0 as f32 + 1.5, tile.1 as f32 + 1.5), 0, 1.0, tile);
+        let mut tr = [Track::default(); 2];
+        let mut ended = None;
+        while w.tick < Lesson::Granary.ticks() {
+            w.step(&[]);
+            for (t, p) in tr.iter_mut().zip([p1, p2]) {
+                Lesson::Granary.track(&w, p, t);
+            }
+            if Lesson::Granary.finished(&w, tr.iter()) {
+                ended = Some(w.tick);
+                break;
+            }
+        }
+        let (t0, _) = tr[0].start.expect("P1's Granary counted");
+        assert_eq!(tr[1].end, Some(0.0), "P2 placed no Granary");
+        assert_eq!(ended, Some(t0 + (GRANARY_WINDOW_MIN * 60.0 * 30.0) as u64), "ends when P1's window closes");
+        assert_eq!(Lesson::Granary.score(&w, p2, &tr[1]), Some(0.0));
     }
 
     #[test]

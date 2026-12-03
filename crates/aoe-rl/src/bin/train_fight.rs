@@ -7,7 +7,7 @@
 //!   a loss stays −1.
 //! - `--res low|medium|high|default`: starting resources (default low: 200 food, 200 wood,
 //!   100 stone, as the original's Low setting).
-//! - `--lessons berries,wood,eco,full`: the curriculum (`envs::lessons`, default all four);
+//! - `--lessons berries,granary,wood,eco,full`: the curriculum (`envs::lessons`, default all);
 //!   `--full F` the share of full games (default 0.3), the other lessons split the rest, a
 //!   lesson done well less often. `--lessons full` is the full game only.
 //! - `--eps E`: epsilon exploration on the verb head (default 0.05): a share E of the choice is
@@ -83,10 +83,10 @@ fn main() {
         println!("live page: http://127.0.0.1:{}/", hub.port());
         hub
     });
-    let lessons: String = arg(&args, "--lessons", "berries,wood,eco,full".to_string());
+    let lessons: String = arg(&args, "--lessons", "berries,granary,wood,eco,full".to_string());
     let mut on = [false; N_LESSONS];
     for l in lessons.split(',') {
-        on[Lesson::parse(l.trim()).unwrap_or_else(|| panic!("--lessons: berries, wood, eco, full")).index()] = true;
+        on[Lesson::parse(l.trim()).unwrap_or_else(|| panic!("--lessons: berries, granary, wood, eco, full")).index()] = true;
     }
     let full_share: f32 = arg(&args, "--full", 0.3);
     let curriculum = Curriculum::new(on, full_share);
@@ -95,7 +95,8 @@ fn main() {
     let mut env = AsyncFightEnv::with_curriculum(n_envs, seeds, bot, seed, dat, stream.clone(), curriculum);
     let target = n_envs * ppo.cfg.n_steps;
     let mut csv = std::fs::File::create(&csv_out).unwrap();
-    writeln!(csv, "update,samples,secs,games,win50,loss50,draw50,len50,entropy,approx_kl,clip_frac,explained_var,berries,wood,eco").unwrap();
+    let lesson_cols: Vec<String> = LESSONS.iter().filter(|l| **l != Lesson::Full).map(|l| format!("{l:?}").to_lowercase()).collect();
+    writeln!(csv, "update,samples,secs,games,win50,loss50,draw50,len50,entropy,approx_kl,clip_frac,explained_var,{}", lesson_cols.join(",")).unwrap();
     let mut eps: Vec<Episode> = Vec::new();
     let t0 = Instant::now();
     let (mut samples, mut upd) = (0usize, 0usize);
@@ -117,16 +118,14 @@ fn main() {
         };
         writeln!(
             csv,
-            "{upd},{samples},{:.0},{},{win:.3},{loss:.3},{draw:.3},{len:.2},{:.4},{:.5},{:.4},{:.4},{:.3},{:.3},{:.3}",
+            "{upd},{samples},{:.0},{},{win:.3},{loss:.3},{draw:.3},{len:.2},{:.4},{:.5},{:.4},{:.4},{}",
             t0.elapsed().as_secs_f64(),
             eps.len(),
             st.entropy,
             st.approx_kl,
             st.clip_frac,
             st.explained_var,
-            lesson_avg[0],
-            lesson_avg[1],
-            lesson_avg[2]
+            LESSONS.iter().filter(|l| **l != Lesson::Full).map(|l| format!("{:.3}", lesson_avg[l.index()])).collect::<Vec<_>>().join(",")
         )
         .unwrap();
         csv.flush().ok();

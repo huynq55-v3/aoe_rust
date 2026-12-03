@@ -16,7 +16,7 @@
 
 use crate::entity_ppo::{Dims, EntityPpo, EntityRollout, F_VALID, Heads, UnitAction};
 use crate::envs::hunt::as_player;
-use crate::envs::lessons::{Curriculum, Lesson, N_LESSONS};
+use crate::envs::lessons::{Curriculum, Lesson, N_LESSONS, Track};
 use crate::rng::Rng;
 use crate::skills::build::{has_spot_for_building, spot_for_building};
 use crate::skills::gazelle::{GazelleHunt, HuntWay, herd};
@@ -71,8 +71,9 @@ pub const CELLS: usize = G * G;
 pub const GC: usize = 8;
 /// Scalars: 24 base, the age (one-hot), the techs of `TECHS` done.
 pub const S: usize = 24 + 4 + TECHS.len();
-/// Privileged (critic only): networths, enemy army, the lesson and the time left in it.
-pub const P: usize = 4 + N_LESSONS + 1;
+/// Privileged (critic only): networths, enemy army, whether this is a lesson and the time
+/// left in it (the lesson itself is not named, so new lessons keep the input size).
+pub const P: usize = 4 + 2;
 
 /// The fixed verbs; builds, trains and researches follow at `BUILD_BASE`, `TRAIN_BASE`,
 /// `RESEARCH_BASE`.
@@ -366,6 +367,8 @@ pub struct Side {
     pub result: Option<f32>,
     /// What this game is (a lesson or the full game).
     pub lesson: Lesson,
+    /// What the lesson keeps track of for this side.
+    pub track: Track,
     pub steps: u32,
     pub verb_hist: [u32; N_VERBS],
     /// Questions opened per reason (idle, re-ask, production) and dropped for lack of choice.
@@ -392,6 +395,7 @@ impl Side {
             last: None,
             result: None,
             lesson: Lesson::Full,
+            track: Track::default(),
             steps: 0,
             verb_hist: [0; N_VERBS],
             why_hist: [0; 4],
@@ -684,10 +688,10 @@ impl Side {
         let (nw_me, nw_en) = (networth(w, self.player), networth(w, enemy));
         let army = w.entities.iter().filter(|e| e.owner == enemy && e.kind == UnitKind::Clubman && !e.is_dying()).count();
         o[S..S + 4].copy_from_slice(&[nw_me / 2000.0, nw_en / 2000.0, (nw_me - nw_en) / 2000.0, army as f32 / 30.0]);
-        o[S + 4 + self.lesson.index()] = 1.0;
         let len = self.lesson.ticks();
         if len > 0 {
-            o[S + 4 + N_LESSONS] = len.saturating_sub(w.tick) as f32 / len as f32;
+            o[S + 4] = 1.0;
+            o[S + 5] = len.saturating_sub(w.tick) as f32 / len as f32;
         }
         let (mw, mh) = (w.map.width as f32, w.map.height as f32);
         for (j, s) in slots.iter().enumerate() {
@@ -829,7 +833,7 @@ impl Side {
 
     fn phi(&self, w: &World) -> f32 {
         // A lesson pays its outcome as it comes in (the total is the final score).
-        if let Some(sc) = self.lesson.score(w, self.player) {
+        if let Some(sc) = self.lesson.score(w, self.player, &self.track) {
             return sc;
         }
         let enemy = side_player(1 - (self.player.0 as usize - 1));
@@ -1011,10 +1015,20 @@ impl Game {
                     _ => {}
                 }
             }
-            let over = if lesson_len > 0 { self.w.tick >= lesson_len } else { self.w.winner.is_some() || capped(self.w.tick) };
+            if lesson_len > 0 {
+                for side in &mut self.sides {
+                    self.lesson.track(&self.w, side.player, &mut side.track);
+                }
+            }
+            let over = if lesson_len > 0 {
+                self.w.tick >= lesson_len || self.lesson.finished(&self.w, self.sides.iter().map(|s| &s.track))
+            } else {
+                self.w.winner.is_some() || capped(self.w.tick)
+            };
             if self.stream.is_some() && (self.w.tick % 30 == 0 || over) {
                 if over && lesson_len > 0 {
-                    let sc: Vec<String> = (0..SIDES).filter_map(|s| self.lesson.score(&self.w, side_player(s))).map(|x| format!("{x:.2}")).collect();
+                    let sc: Vec<String> =
+                        self.sides.iter().filter_map(|s| self.lesson.score(&self.w, s.player, &s.track)).map(|x| format!("{x:.2}")).collect();
                     self.log.push(format!("hết bài {}: điểm {}", self.lesson.name(), sc.join(" / ")));
                 } else if over {
                     let t = self.w.tick / 30;
@@ -1037,7 +1051,7 @@ impl Game {
             }
             if over {
                 for side in &mut self.sides {
-                    if let Some(sc) = self.lesson.score(&self.w, side.player) {
+                    if let Some(sc) = self.lesson.score(&self.w, side.player, &side.track) {
                         side.result = Some(sc);
                         side.q = None;
                         continue;
@@ -1499,6 +1513,43 @@ mod tests {
         assert!((win_reward(min(30)) - 1.25).abs() < 1e-6);
         assert!((win_reward(min(60)) - 1.0).abs() < 1e-6);
         assert!((win_reward(min(90)) - 1.0).abs() < 1e-6);
+    }
+
+    /// In the Granary lesson, the cell holding the berry patch is open to a Granary, and
+    /// picking it puts the Granary right next to the bushes.
+    #[test]
+    fn the_berry_cell_puts_a_granary_next_to_the_bushes() {
+        let dat = test_dat();
+        let mut w = start(2, dat.as_ref());
+        crate::envs::lessons::Lesson::Granary.setup(&mut w, &mut Rng::new(2));
+        let mut g = Game::with_lesson(w, 2, Opponent::Policy, crate::envs::lessons::Lesson::Granary);
+        let p = side_player(g.cur);
+        let tc = g.w.entities.iter().find(|e| e.owner == p && e.kind == UnitKind::TownCenter).unwrap().pos;
+        let bushes: Vec<Vec2> = g.w.entities.iter().filter(|e| e.kind == UnitKind::BerryBush && e.pos.distance(tc) < 20.0).map(|e| e.pos).collect();
+        let c = bushes.iter().fold(Vec2::ZERO, |a, b| a + *b) / bushes.len() as f32;
+        let cell = world_to_cell(g.w.map.width, g.w.map.height, c);
+        let verb = build_verb(UnitKind::Granary);
+        let (mut o, mut m) = (vec![0.0; OBS], vec![false; MASK]);
+        g.obs(&mut o, &mut m);
+        assert!(m[verb], "a Granary can be built");
+        let off = N_VERBS + K + (1 + verb - BUILD_BASE) * CELLS;
+        let open: Vec<usize> = (0..CELLS).filter(|&i| m[off + i]).collect();
+        let d = |i: usize| cell_center(g.w.map.width, g.w.map.height, i).distance(c);
+        println!("berry cell {cell} open {}, open cells near the patch: {:?}", m[off + cell], open.iter().filter(|&&i| d(i) < 10.0).map(|&i| (i, d(i))).collect::<Vec<_>>());
+        assert!(m[off + cell], "the berry cell is open");
+        g.act(UnitAction { verb, slot: 0, cell });
+        // The other questions answered `Hold` until the foundation shows.
+        let pos = (0..200).find_map(|_| {
+            let found = g.w.entities.iter().find(|e| e.owner == p && e.kind == UnitKind::Granary).map(|e| e.pos);
+            if found.is_none() && !g.done {
+                g.obs(&mut o, &mut m);
+                g.act(UnitAction { verb: Verb::Hold as usize, slot: 0, cell: 0 });
+            }
+            found
+        });
+        let pos = pos.expect("a Granary placed");
+        let near = bushes.iter().map(|b| b.distance(pos)).fold(f32::MAX, f32::min);
+        assert!(near <= 3.0, "Granary at {pos}, {near:.1} tiles from the nearest bush");
     }
 
     #[test]

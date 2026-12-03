@@ -168,6 +168,9 @@ pub struct EntityPpo {
     /// Epsilon exploration on the verb head: the policy is `(1 − ε)·π + ε·uniform` over the
     /// legal verbs, in sampling and in the PPO ratio alike (so it stays on-policy).
     pub eps: f32,
+    /// `act_probs` takes the most likely cell even when it samples the verb (evaluating
+    /// placement: a rare verb such as a build is never the most likely one).
+    pub greedy_cells: bool,
 }
 
 struct Batch {
@@ -192,7 +195,7 @@ impl EntityPpo {
             .with_grad_clipping(Some(burn::optim::grad_clipping::GradientClippingConfig::Norm(cfg.max_grad_norm)))
             .init();
         let rng = Rng::new(cfg.seed);
-        Self { cfg, dims, heads, model: Some(model), optim, dev: ad, plain: dev, rng, eps: 0.0 }
+        Self { cfg, dims, heads, model: Some(model), optim, dev: ad, plain: dev, rng, eps: 0.0, greedy_cells: false }
     }
 
     pub fn model(&self) -> &EntityPolicy {
@@ -301,7 +304,7 @@ impl EntityPpo {
             }
             if let Some(s) = self.heads.cell[verb] {
                 let cr = &c_lp[(i * dm.nsp + s) * cells..(i * dm.nsp + s + 1) * cells];
-                a.cell = self.pick(cr, greedy);
+                a.cell = self.pick(cr, greedy || self.greedy_cells);
                 lp += cr[a.cell];
             }
             acts.push(a);
