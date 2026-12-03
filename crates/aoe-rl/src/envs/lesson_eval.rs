@@ -8,7 +8,7 @@
 
 use crate::entity_ppo::EntityPpo;
 use crate::envs::fight::{DIMS, Game, MASK, N_SPATIAL, N_VERBS, OBS, Opponent, heads, start, verb_name};
-use crate::envs::lessons::{HERD, Lesson, SCOUT_TILES};
+use crate::envs::lessons::{Lesson, SCOUT_TILES};
 use crate::ppo::PpoConfig;
 use aoe_core::{PlayerId, UnitKind, World};
 use burn::module::Module;
@@ -194,13 +194,15 @@ pub fn eval_lesson(lesson: Lesson, n: usize, maps: u64, model: &str, dat: Option
                         metrics.push(("ô mới", score * SCOUT_TILES));
                         metrics.push(("dân đi xa nhất", watch[s].far));
                     }
-                    Lesson::Hunt => {
-                        let left = w.entities.iter().filter(|e| e.kind == UnitKind::Gazelle && !e.is_carcass && !e.is_dying() && e.pos.distance(tc) < 40.0).count();
+                    Lesson::Hunt | Lesson::Elephant => {
+                        let (kind, n, vils0) = lesson.prey().unwrap();
+                        let left = w.entities.iter().filter(|e| e.kind == kind && !e.is_carcass && !e.is_dying() && e.pos.distance(tc) < 40.0).count();
                         metrics.push(("thịt/phút", score * 75.0));
-                        metrics.push(("hươu giết", (HERD - left.min(HERD)) as f32));
+                        metrics.push(("con giết", (n - left.min(n)) as f32));
+                        metrics.push(("dân chết", vils0.saturating_sub(villagers(w, p)) as f32));
                         metrics.push(("thịt mang về", w.player(p).stats.gathered.food));
                     }
-                    Lesson::Age | Lesson::AgeEasy => {
+                    Lesson::Age | Lesson::AgeMid | Lesson::AgeEasy => {
                         metrics.push(("lên đời (0/1)", watch[s].tool.is_some() as u8 as f32));
                         if let Some((t, v)) = watch[s].tool {
                             metrics.push(("phút lên đời", t as f32 / 1800.0));

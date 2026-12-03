@@ -7,7 +7,7 @@
 //!   a loss stays −1.
 //! - `--res low|medium|high|default`: starting resources (default low: 200 food, 200 wood,
 //!   100 stone, as the original's Low setting).
-//! - `--lessons berries,granary,scout,wood,bs,hunt,age_easy,age,eco,full`: the curriculum (`envs::lessons`, default all);
+//! - `--lessons berries,granary,scout,wood,bs,hunt,elephant,age_easy,age_mid,age,eco,full`: the curriculum (`envs::lessons`, default all);
 //!   `--full F` the share of full games (default 0.3), the other lessons split the rest, a
 //!   lesson done well less often. `--lessons full` is the full game only.
 //! - `--eval-every MIN` (default 10, 0 = off), `--eval-n N` (default 20): every MIN minutes,
@@ -87,10 +87,10 @@ fn main() {
         println!("live page: http://127.0.0.1:{}/", hub.port());
         hub
     });
-    let lessons: String = arg(&args, "--lessons", "berries,granary,scout,wood,bs,hunt,age_easy,age,eco,full".to_string());
+    let lessons: String = arg(&args, "--lessons", "berries,granary,scout,wood,bs,hunt,elephant,age_easy,age_mid,age,eco,full".to_string());
     let mut on = [false; N_LESSONS];
     for l in lessons.split(',') {
-        on[Lesson::parse(l.trim()).unwrap_or_else(|| panic!("--lessons: berries, granary, scout, wood, bs, hunt, age_easy, age, eco, full")).index()] = true;
+        on[Lesson::parse(l.trim()).unwrap_or_else(|| panic!("--lessons: berries, granary, scout, wood, bs, hunt, elephant, age_easy, age_mid, age, eco, full")).index()] = true;
     }
     let full_share: f32 = arg(&args, "--full", 0.3);
     let curriculum = Curriculum::new(on, full_share);

@@ -66,7 +66,7 @@ fn main() {
         } else {
             args[i + 1]
                 .split(',')
-                .map(|l| Lesson::parse(l.trim()).unwrap_or_else(|| panic!("--lesson {l}: all, or some of berries, bg, scout, wood, bs, hunt, age_easy, age, eco")))
+                .map(|l| Lesson::parse(l.trim()).unwrap_or_else(|| panic!("--lesson {l}: all, or some of berries, bg, scout, wood, bs, hunt, elephant, age_easy, age_mid, age, eco")))
                 .collect()
         };
         // More than one: a summary line each, as `all`.
