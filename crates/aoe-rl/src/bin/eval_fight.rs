@@ -60,7 +60,10 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--lesson") {
         let lesson = Lesson::parse(&args[i + 1]).expect("--lesson: berries, bg, wood, eco");
         let greedy_cells = !args.iter().any(|a| a == "--sample");
-        eval_lesson(lesson, n, maps, &model, dat.as_ref(), greedy_cells);
+        let e = aoe_rl::envs::lesson_eval::eval_lesson(lesson, n, maps, &model, dat.as_ref(), greedy_cells);
+        println!("bài {}, {} ván, lệnh bốc như lúc train, ô xây {}", lesson.name(), n, if greedy_cells { "chọn ô tốt nhất" } else { "cũng bốc theo xác suất" });
+        print!("{}", e.rows_text());
+        println!("tổng: {}", e.summary());
         return;
     }
     let reports: Vec<String> = (0..n)
@@ -121,65 +124,3 @@ fn main() {
     }
 }
 
-/// Plays `n` games of `lesson` and tells, per side, where the Granary went and the score.
-fn eval_lesson(lesson: Lesson, n: usize, maps: u64, model: &str, dat: Option<&aoe_assets::DatFile>, greedy_cells: bool) {
-    println!("bài {}, {} ván, lệnh bốc như lúc train, ô xây {}", lesson.name(), n, if greedy_cells { "chọn ô tốt nhất" } else { "cũng bốc theo xác suất" });
-    // (distance from the Granary's centre to the nearest bush, the TC's, score) per side.
-    let rows: Vec<Vec<(Option<f32>, f32, f32)>> = (0..n)
-        .into_par_iter()
-        .map(|i| {
-            let seed = 1 + (i as u64 * 37) % maps;
-            let cfg = PpoConfig { hidden: 128, ..Default::default() };
-            let mut ppo = EntityPpo::new(cfg, DIMS, heads(), Device::flex());
-            ppo.eps = 0.0;
-            ppo.greedy_cells = greedy_cells;
-            let m = ppo.model().clone().load_file(model.trim_end_matches(".bpk"));
-            ppo.set_model(m);
-            let mut w = start(seed, dat);
-            lesson.setup(&mut w, &mut aoe_rl::rng::Rng::new(seed ^ 0x5eed));
-            let bushes: Vec<glam::Vec2> = w.entities.iter().filter(|e| e.kind == UnitKind::BerryBush).map(|e| e.pos).collect();
-            let mut g = Game::with_lesson(w, seed, Opponent::Policy, lesson);
-            let (mut o, mut mk) = (vec![0.0; OBS], vec![false; MASK]);
-            let mut first_bg: [Option<glam::Vec2>; 2] = [None; 2];
-            while !g.done {
-                g.ask_reward();
-                g.obs(&mut o, &mut mk);
-                let a = ppo.act_probs(&o, &mk, false).0[0];
-                g.act(a);
-                for s in 0..2 {
-                    if first_bg[s].is_none() {
-                        first_bg[s] = g.w.entities.iter().find(|e| e.owner == PlayerId(s as u8 + 1) && e.kind == UnitKind::Granary).map(|e| e.pos);
-                    }
-                }
-            }
-            (0..2)
-                .map(|s| {
-                    let p = PlayerId(s as u8 + 1);
-                    let tc = g.w.entities.iter().find(|e| e.owner == p && e.kind == UnitKind::TownCenter).map_or(glam::Vec2::ZERO, |e| e.pos);
-                    let mine: Vec<glam::Vec2> = bushes.iter().copied().filter(|b| b.distance(tc) < 20.0).collect();
-                    let near = |x: glam::Vec2| mine.iter().map(|b| b.distance(x)).fold(f32::MAX, f32::min);
-                    (first_bg[s].map(near), near(tc), g.sides[s].result.unwrap_or(0.0))
-                })
-                .collect()
-        })
-        .collect();
-    let mut all = Vec::new();
-    for (i, r) in rows.iter().enumerate() {
-        for (s, &(bg, tc, sc)) in r.iter().enumerate() {
-            let bg_txt = bg.map_or("không xây BG".to_string(), |d| format!("BG cách bụi gần nhất {d:4.1} ô"));
-            println!("  ván {:2} P{}: {bg_txt} (TC cách {tc:4.1}) | điểm {sc:.2} = {:.0} thịt/phút", i + 1, s + 1, sc * 75.0);
-            all.push((bg, sc));
-        }
-    }
-    let k = all.len().max(1) as f32;
-    let built: Vec<f32> = all.iter().filter_map(|a| a.0).collect();
-    println!(
-        "tổng: xây BG {}/{} | BG sát bụi (≤ 3 ô) {} | khoảng cách TB {:.1} ô | điểm TB {:.2} ({:.0} thịt/phút)",
-        built.len(),
-        all.len(),
-        built.iter().filter(|&&d| d <= 3.0).count(),
-        built.iter().sum::<f32>() / built.len().max(1) as f32,
-        all.iter().map(|a| a.1).sum::<f32>() / k,
-        all.iter().map(|a| a.1).sum::<f32>() / k * 75.0
-    );
-}
