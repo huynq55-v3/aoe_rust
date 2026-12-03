@@ -1,5 +1,6 @@
 mod app;
 mod atlas;
+mod director;
 mod icons;
 mod iso;
 mod renderer;
@@ -74,7 +75,22 @@ fn parse_args() -> CliArgs {
                 // The address is optional: leave a following flag (`--watch --env 1`) unread.
                 let addr = it.next_if(|v| !v.starts_with("--")).unwrap_or_else(|| "127.0.0.1:8765".to_string());
                 let env = args.watch.as_ref().map_or(0, |w| w.env);
-                args.watch = Some(watch::WatchCfg { addr, env });
+                args.watch = Some(watch::WatchCfg { addr, env, files: Vec::new() });
+            }
+            "--replay" => {
+                // A replay file, or a folder of them (`eval_fight --replays DIR`).
+                if let Some(v) = it.next() {
+                    let p = PathBuf::from(v);
+                    let mut files: Vec<PathBuf> = if p.is_dir() {
+                        std::fs::read_dir(&p)
+                            .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).filter(|f| f.extension().is_some_and(|x| x == "json")).collect())
+                            .unwrap_or_default()
+                    } else {
+                        vec![p]
+                    };
+                    files.sort();
+                    args.watch = Some(watch::WatchCfg { addr: String::new(), env: 0, files });
+                }
             }
             "--env" => {
                 if let Some(v) = it.next()
@@ -82,7 +98,7 @@ fn parse_args() -> CliArgs {
                 {
                     match &mut args.watch {
                         Some(w) => w.env = e,
-                        None => args.watch = Some(watch::WatchCfg { addr: "127.0.0.1:8765".to_string(), env: e }),
+                        None => args.watch = Some(watch::WatchCfg { addr: "127.0.0.1:8765".to_string(), env: e, files: Vec::new() }),
                     }
                 }
             }
@@ -334,7 +350,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if let Some(w) = &args.watch {
-        println!("watching the trainer at {} (env {})", w.addr, w.env);
+        if w.files.is_empty() {
+            println!("watching the trainer at {} (env {})", w.addr, w.env);
+        } else {
+            println!("playing {} replay file(s)", w.files.len());
+        }
         // Until the first game arrives: a small map.
         config.map_size = MapSize::Tiny;
     }

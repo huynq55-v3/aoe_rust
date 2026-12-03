@@ -1,10 +1,12 @@
 //! A game as its config and every player's commands per tick: replaying it on the same
 //! engine and DAT gives the same game (the simulation is deterministic, `tests/determinism.rs`).
 //! `digests` are [`World::state_digest`] samples to check that the replay did not diverge.
+//! A game that did not start as its config makes it (a drill whose map was edited first)
+//! carries the edits as a [`WorldSetup`].
 
 use crate::command::Command;
 use crate::config::GameConfig;
-use crate::types::PlayerId;
+use crate::types::{Age, EntityId, PlayerId, Resources, UnitKind};
 use crate::world::World;
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +23,39 @@ pub struct Replay {
     pub digests: Vec<(u64, u64)>,
     /// A line about the game (e.g. its result).
     pub note: String,
+    /// Edits made to the world built from `config` before the first tick (none for a game
+    /// that starts as its config makes it).
+    #[serde(default)]
+    pub setup: Option<WorldSetup>,
+}
+
+/// What was done to a fresh world before its first tick: entities removed and added, the
+/// stock set, techs done, ages, tiles explored. `World::apply_setup` does it again.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorldSetup {
+    pub removed: Vec<EntityId>,
+    /// In id order.
+    pub spawned: Vec<Spawn>,
+    pub next_entity_id: u32,
+    pub resources: Vec<(PlayerId, Resources)>,
+    pub techs: Vec<(PlayerId, usize)>,
+    pub ages: Vec<(PlayerId, Age)>,
+    /// Per player, the tiles (`y * width + x`) explored after the edits and not before.
+    pub explored: Vec<(PlayerId, Vec<u32>)>,
+    /// Areas seen for good (`World::add_static_sight`).
+    #[serde(default)]
+    pub sights: Vec<crate::fog::SightArea>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Spawn {
+    pub id: EntityId,
+    pub owner: PlayerId,
+    pub kind: UnitKind,
+    pub pos: [f32; 2],
+    pub variant: u8,
+    pub build_progress: f32,
+    pub tile: (i32, i32),
 }
 
 /// Ticks between two digests in a recorded replay.
@@ -28,7 +63,7 @@ pub const DIGEST_EVERY: u64 = 300;
 
 impl Replay {
     pub fn new(game_id: u64, config: GameConfig) -> Self {
-        Replay { game_id, config, ticks: 0, cmds: Vec::new(), digests: Vec::new(), note: String::new() }
+        Replay { game_id, config, ticks: 0, cmds: Vec::new(), digests: Vec::new(), note: String::new(), setup: None }
     }
 
     /// Records the commands of one `World::step` on `w` (call before the step).
@@ -90,6 +125,93 @@ impl Replay {
 }
 
 impl World {
+    /// The edits that turn `base` (a world fresh from the same config) into `self`.
+    pub fn setup_since(&self, base: &World) -> WorldSetup {
+        let ids: std::collections::HashSet<EntityId> = self.entities.iter().map(|e| e.id).collect();
+        let old: std::collections::HashSet<EntityId> = base.entities.iter().map(|e| e.id).collect();
+        let mut spawned: Vec<Spawn> = self
+            .entities
+            .iter()
+            .filter(|e| !old.contains(&e.id))
+            .map(|e| Spawn {
+                id: e.id,
+                owner: e.owner,
+                kind: e.kind,
+                pos: [e.pos.x, e.pos.y],
+                variant: e.variant,
+                build_progress: e.build_progress,
+                tile: e.building_tile,
+            })
+            .collect();
+        spawned.sort_by_key(|s| s.id.0);
+        let players: Vec<PlayerId> = (1..self.players.len()).map(|i| PlayerId(i as u8)).collect();
+        let (mw, mh) = (self.map.width as i32, self.map.height as i32);
+        WorldSetup {
+            removed: base.entities.iter().map(|e| e.id).filter(|id| !ids.contains(id)).collect(),
+            spawned,
+            next_entity_id: self.next_entity_id,
+            resources: players.iter().map(|&p| (p, self.player(p).resources)).collect(),
+            techs: players
+                .iter()
+                .flat_map(|&p| {
+                    (0..self.techs().len())
+                        .filter(move |&t| self.tech_state(p, t) == crate::tech::tech_state::DONE && base.tech_state(p, t) != crate::tech::tech_state::DONE)
+                        .map(move |t| (p, t))
+                })
+                .collect(),
+            ages: players.iter().map(|&p| (p, self.player(p).age)).collect(),
+            explored: players
+                .iter()
+                .map(|&p| {
+                    let tiles = (0..mh)
+                        .flat_map(|y| (0..mw).map(move |x| (x, y)))
+                        .filter(|&(x, y)| {
+                            base.fog.state_at(p, x, y) == crate::FogState::Unexplored && self.fog.state_at(p, x, y) != crate::FogState::Unexplored
+                        })
+                        .map(|(x, y)| (y * mw + x) as u32)
+                        .collect();
+                    (p, tiles)
+                })
+                .collect(),
+            sights: self.static_sights.iter().skip(base.static_sights.len()).copied().collect(),
+        }
+    }
+
+    /// Makes the edits of `s` on a world fresh from its config.
+    pub fn apply_setup(&mut self, s: &WorldSetup) {
+        let gone: std::collections::HashSet<EntityId> = s.removed.iter().copied().collect();
+        self.retain_entities(|e| !gone.contains(&e.id));
+        for sp in &s.spawned {
+            self.next_entity_id = sp.id.0;
+            self.spawn_entity(sp.owner, sp.kind, glam::Vec2::new(sp.pos[0], sp.pos[1]), sp.variant, sp.build_progress, sp.tile);
+        }
+        self.next_entity_id = s.next_entity_id;
+        // Rebuilds the obstruction map with the new entities in it.
+        self.retain_entities(|_| true);
+        for &(p, t) in &s.techs {
+            self.do_tech(p, t);
+        }
+        for &(p, age) in &s.ages {
+            let pl = self.player_mut(p);
+            pl.age = pl.age.max(age);
+        }
+        for &(p, r) in &s.resources {
+            self.player_mut(p).resources = r;
+        }
+        let mw = self.map.width as i32;
+        for (p, tiles) in &s.explored {
+            for &i in tiles {
+                let (x, y) = (i as i32 % mw, i as i32 / mw);
+                let area = crate::fog::SightArea::Rect { player: p.0, x1: x, y1: y, x2: x, y2: y };
+                self.fog.explore(area);
+                self.fog.unexplore(area);
+            }
+        }
+        for &a in &s.sights {
+            self.add_static_sight(a);
+        }
+    }
+
     /// A hash of the state (entities: id, kind, position, hp, state; players: resources,
     /// population) to tell whether two worlds have diverged.
     pub fn state_digest(&self) -> u64 {

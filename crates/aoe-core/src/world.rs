@@ -482,7 +482,9 @@ pub struct World {
     pub artifact_count: u32,
     pub ruin_count: u32,
     had_opposing_teams: bool,
-    next_entity_id: u32,
+    pub(crate) next_entity_id: u32,
+    /// Sight added for good by `add_static_sight` (a drill showing its players an area).
+    pub static_sights: Vec<crate::fog::SightArea>,
     next_proj_id: u32,
     id_to_index: HashMap<EntityId, usize>,
     spatial: SpatialGrid,
@@ -714,6 +716,7 @@ impl World {
             ruin_count: rmm.as_ref().map_or(0, |r| r.ruin_count),
             had_opposing_teams,
             next_entity_id: 1,
+            static_sights: Vec::new(),
             next_proj_id: 1,
             id_to_index: HashMap::new(),
             spatial,
@@ -886,6 +889,13 @@ impl World {
 
     pub fn techs(&self) -> &[DatTech] {
         &self.techs
+    }
+
+    /// Makes `area` seen by its player for the rest of the game (no object sees it: a drill
+    /// shows its players something), kept in `static_sights` so a replay does it again.
+    pub fn add_static_sight(&mut self, area: crate::fog::SightArea) {
+        self.fog.explore(area);
+        self.static_sights.push(area);
     }
 
     /// `TRIBE_Player_Tech::get_tech_state` (-1 when there is no DAT tech tree).

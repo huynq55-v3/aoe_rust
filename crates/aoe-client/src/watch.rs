@@ -1,6 +1,10 @@
 //! `--watch HOST:PORT --env N`: plays the trainer's games (`aoe_core::Replay`, fetched from
 //! the stream server's `GET /replay/<env>`) in the game view. The client only watches:
 //! the world is rebuilt from the replay's config and stepped with the recorded commands.
+//!
+//! `--replay PATH`: plays replay files instead (one file, or every `.json` of a folder, e.g.
+//! what `eval_fight --lesson ... --replays DIR` wrote), one after the other, round and round;
+//! `N` skips to the next.
 
 use aoe_core::Replay;
 use std::io::{Read, Write};
@@ -11,6 +15,22 @@ use std::time::Duration;
 pub struct WatchCfg {
     pub addr: String,
     pub env: usize,
+    /// `--replay`: files to play instead of asking the trainer.
+    pub files: Vec<std::path::PathBuf>,
+}
+
+/// The replays in `files` (unreadable ones left out, with a line on stderr).
+pub fn load_files(files: &[std::path::PathBuf]) -> Vec<Replay> {
+    files
+        .iter()
+        .filter_map(|f| match std::fs::read_to_string(f).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<Replay>(&t).map_err(|e| e.to_string())) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                eprintln!("{}: {e}", f.display());
+                None
+            }
+        })
+        .collect()
 }
 
 /// Latest replay fetched, shared with the poller thread.
@@ -70,6 +90,9 @@ mod tests {
         let root = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("AOE1");
         let assets = aoe_assets::AoeAssets::load_from_dir(&root).unwrap();
         let mut w = aoe_core::World::new(rep.config.clone(), Some(&assets.dat));
+        if let Some(s) = &rep.setup {
+            w.apply_setup(s);
+        }
         let mut next = 0;
         while w.tick < rep.ticks {
             rep.step(&mut w, &mut next).unwrap_or_else(|t| panic!("diverged at tick {t}"));

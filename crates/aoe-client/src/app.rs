@@ -112,6 +112,13 @@ pub struct AoeApp {
     watch_latest: Option<crate::watch::Latest>,
     watching: Option<crate::watch::Watching>,
     watch_env: usize,
+    /// `--replay`: the files' games, played in turn (empty when watching the trainer), the
+    /// one playing, and a counter that gives each load a new id.
+    watch_files: Vec<aoe_core::Replay>,
+    watch_pos: usize,
+    watch_loads: u64,
+    /// Watching: the camera follows each order before it is played (`V`).
+    director: crate::director::Director,
 }
 
 impl AoeApp {
@@ -194,23 +201,40 @@ impl AoeApp {
             tps_timer: 0.0,
             status_notice: None,
             watch_env: watch.as_ref().map_or(0, |w| w.env),
-            watch_latest: watch.as_ref().map(crate::watch::start_poller),
+            watch_latest: watch.as_ref().map(|w| {
+                if w.files.is_empty() { crate::watch::start_poller(w) } else { std::sync::Arc::new(std::sync::Mutex::new(None)) }
+            }),
             watching: None,
+            watch_files: watch.as_ref().map_or(Vec::new(), |w| crate::watch::load_files(&w.files)),
+            watch_pos: 0,
+            watch_loads: 0,
+            director: crate::director::Director::new(watch.is_some()),
         }
     }
 
     /// Loads the newest game when none is playing, or a while after the current one ended.
-    fn watch_poll(&mut self, raw_dt: f32) {
+    fn watch_poll(&mut self, ctx: &egui::Context, raw_dt: f32) {
         let Some(latest) = &self.watch_latest else { return };
+        let skip = !self.watch_files.is_empty() && self.watching.is_some() && ctx.input(|i| i.key_pressed(egui::Key::N));
         if let Some(w) = &mut self.watching
             && w.next >= w.rep.cmds.len()
             && self.world.tick >= w.rep.ticks
         {
             w.done_for += raw_dt;
         }
-        let ready = self.watching.as_ref().is_none_or(|w| self.world.tick >= w.rep.ticks && w.done_for > 4.0);
+        let ready = skip || self.watching.as_ref().is_none_or(|w| self.world.tick >= w.rep.ticks && w.done_for > 4.0);
         if !ready {
             return;
+        }
+        // Files: the next one (round and round), under a new id so it loads.
+        if !self.watch_files.is_empty() {
+            if self.watching.is_some() {
+                self.watch_pos = (self.watch_pos + 1) % self.watch_files.len();
+            }
+            let mut r = self.watch_files[self.watch_pos].clone();
+            self.watch_loads += 1;
+            r.game_id = self.watch_loads;
+            *latest.lock().unwrap() = Some(r);
         }
         let newer = {
             let l = latest.lock().unwrap();
@@ -219,13 +243,83 @@ impl AoeApp {
         if let Some(rep) = newer {
             let speed = self.game_speed;
             self.start_match_from_config(rep.config.clone());
+            // A lesson: its edits to the map before the first tick.
+            if let Some(s) = &rep.setup {
+                self.world.apply_setup(s);
+                self.minimap_dirty_counter = 0;
+            }
             self.ais.clear();
             if self.watching.is_some() {
                 self.game_speed = speed;
             }
-            self.set_notice(format!("Ván {} của env {}", rep.game_id, self.watch_env));
+            if self.watch_files.is_empty() {
+                self.set_notice(format!("Ván {} của env {}", rep.game_id, self.watch_env));
+            } else {
+                self.set_notice(rep.note.clone());
+            }
             self.watching = Some(crate::watch::Watching { rep, next: 0, diverged: None, done_for: 0.0 });
+            self.director.reset();
         }
+    }
+
+    /// Watching: `V` cycles the follow mode; the show goes on and the camera follows it.
+    fn direct(&mut self, ctx: &egui::Context, raw_dt: f32) {
+        if self.watch_latest.is_none() {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::V)) {
+            self.director.cycle();
+            self.set_notice(format!("Lia camera: {}", self.director.follow.label()));
+        }
+        // Faster games show their orders a little faster too.
+        let dt = if self.paused { 0.0 } else { raw_dt * self.game_speed.max(1.0).sqrt() };
+        if let Some((pos, p)) = self.director.update(dt) {
+            let rgb = PLAYER_COLORS_RGB[(self.world.player(p).color_idx as usize) % PLAYER_COLORS_RGB.len()];
+            self.ripples.push(ClickRipple { world_pos: pos, color: Color32::from_rgb(rgb[0], rgb[1], rgb[2]), ttl: 0.45 });
+        }
+        if let Some(t) = self.director.camera_target() {
+            let elev = self.world.map.elevation_at_world(t);
+            let mut goal = crate::iso::Camera { pos: self.camera.pos, zoom: self.camera.zoom };
+            goal.center_on_world(t, elev);
+            let k = (raw_dt * 6.0).min(1.0);
+            self.camera.pos += (goal.pos - self.camera.pos) * k;
+        }
+    }
+
+    /// Watching: the order being shown (its units, a line to the cursor, the cursor, what it
+    /// does) over the world.
+    fn draw_director(&self, painter: &egui::Painter, viewport: Rect) {
+        let Some(s) = &self.director.cur else { return };
+        let scr = |w: Vec2| world_to_screen_elev(w, self.world.map.elevation_at_world(w), &self.camera, viewport);
+        let rgb = PLAYER_COLORS_RGB[(self.world.player(s.player).color_idx as usize) % PLAYER_COLORS_RGB.len()];
+        let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+        for id in &s.actors {
+            if let Some(e) = self.world.entity(*id) {
+                let half = if e.kind.is_building() { e.kind.footprint().0 as f32 * 0.5 + 0.2 } else { 0.55 };
+                draw_iso_square(painter, &self.world.map, e.pos, half, &self.camera, viewport, Stroke::new(2.5_f32, col));
+            }
+        }
+        if let Some(t) = s.target.and_then(|id| self.world.entity(id)) {
+            let half = if t.kind.is_building() { t.kind.footprint().0 as f32 * 0.5 + 0.2 } else { 0.6 };
+            draw_iso_square(painter, &self.world.map, t.pos, half, &self.camera, viewport, Stroke::new(1.5_f32, Color32::from_rgb(253, 224, 71)));
+        }
+        let Some(cur) = self.director.cursor() else { return };
+        let (a, b) = (scr(s.from), scr(cur));
+        painter.line_segment([a, b], Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 160)));
+        // The cursor: an arrow with its tip at the point.
+        let z = 1.2;
+        let pts: Vec<Pos2> = [(0.0, 0.0), (0.0, 17.0), (4.5, 13.0), (8.0, 20.5), (11.0, 19.0), (7.5, 11.5), (13.0, 11.5)]
+            .iter()
+            .map(|&(x, y)| Pos2::new(b.x + x * z, b.y + y * z))
+            .collect();
+        painter.add(egui::Shape::convex_polygon(pts.clone(), Color32::WHITE, Stroke::new(1.2_f32, Color32::BLACK)));
+        // What the order is, by the units.
+        let font = egui::FontId::proportional(16.0);
+        let galley = painter.layout_no_wrap(s.label.clone(), font, Color32::WHITE);
+        let at = Pos2::new(a.x - galley.size().x * 0.5, a.y - 46.0);
+        painter.rect_filled(Rect::from_min_size(at, galley.size()).expand(4.0), 4.0, Color32::from_rgba_unmultiplied(0, 0, 0, 190));
+        painter.rect_stroke(Rect::from_min_size(at, galley.size()).expand(4.0), 4.0, Stroke::new(1.5_f32, col), egui::StrokeKind::Outside);
+        painter.galley(at, galley, Color32::WHITE);
     }
 
     fn draw_watch_overlay(&self, ctx: &egui::Context) {
@@ -233,7 +327,29 @@ impl AoeApp {
             return;
         }
         let text = match &self.watching {
+            None if !self.watch_files.is_empty() => "Đang mở replay…".to_string(),
             None => format!("Đang chờ ván đầu tiên từ trainer (env {})…", self.watch_env),
+            Some(w) if !self.watch_files.is_empty() => {
+                let (t, end) = (self.world.tick / 30, w.rep.ticks / 30);
+                let mut s = format!(
+                    "Replay {}/{} · {}:{:02} / {}:{:02} · {} · [N] ván tiếp · [V] lia camera: {}",
+                    self.watch_pos + 1,
+                    self.watch_files.len(),
+                    t / 60,
+                    t % 60,
+                    end / 60,
+                    end % 60,
+                    w.rep.note,
+                    self.director.follow.label()
+                );
+                if let Some(d) = w.diverged {
+                    s += &format!(" · LỆCH từ tick {d} (khác code/DAT?)");
+                }
+                if self.world.tick >= w.rep.ticks {
+                    s += " · hết ván";
+                }
+                s
+            }
             Some(w) => {
                 let (t, end) = (self.world.tick / 30, w.rep.ticks / 30);
                 let mut s = format!(
@@ -247,7 +363,7 @@ impl AoeApp {
                     w.rep.note
                 );
                 let sc = |p: u8| self.world.player(PlayerId(p)).score.total;
-                s += &format!(" · điểm {} – {}", sc(1), sc(2));
+                s += &format!(" · điểm {} – {} · [V] lia camera: {}", sc(1), sc(2), self.director.follow.label());
                 if let Some(d) = w.diverged {
                     s += &format!(" · LỆCH với trainer từ tick {d} (khác code/DAT?)");
                 }
@@ -718,18 +834,42 @@ impl AoeApp {
     }
 
     fn is_entity_visible_to_p1(&self, e: &Entity) -> bool {
-        if e.owner == PlayerId::PLAYER1 {
+        if self.is_viewer(e.owner) {
             return true;
         }
         self.shown_in_fog(e)
+    }
+
+    /// Whose eyes the map is drawn with: player 1, or every side when watching (a tile is
+    /// as seen by the side that sees most of it).
+    fn viewers(&self) -> impl Iterator<Item = PlayerId> {
+        let n = if self.watch_latest.is_some() { self.world.num_players() } else { 1 };
+        (1..=n).map(|i| PlayerId(i as u8))
+    }
+
+    fn is_viewer(&self, p: PlayerId) -> bool {
+        !p.is_gaia() && self.viewers().any(|v| v == p)
+    }
+
+    /// The fog at tile `(x, y)` for the viewers: visible to one of them, else explored by
+    /// one, else unexplored.
+    fn fog_at(&self, x: i32, y: i32) -> FogState {
+        let mut best = FogState::Unexplored;
+        for p in self.viewers() {
+            match self.world.fog.state_at(p, x, y) {
+                FogState::Visible => return FogState::Visible,
+                FogState::Explored => best = FogState::Explored,
+                FogState::Unexplored => {}
+            }
+        }
+        best
     }
 
     /// What player 1 sees of another player's object: by its `fog_flag` on explored tiles,
     /// and a building it remembers (a fog ghost) drawn as it is now.
     fn shown_in_fog(&self, e: &Entity) -> bool {
         self.reveal_map
-            || self.world.entity_shown_to(PlayerId::PLAYER1, e)
-            || (e.kind.is_building() && self.world.has_ghost(PlayerId::PLAYER1, e.id))
+            || self.viewers().any(|v| self.world.entity_shown_to(v, e) || (e.kind.is_building() && self.world.has_ghost(v, e.id)))
     }
 
     fn handle_edge_scroll(&mut self, ctx: &egui::Context, viewport: Rect, frame_dt: f32) {
@@ -1522,7 +1662,7 @@ impl AoeApp {
                 let fog = if self.reveal_map {
                     FogState::Visible
                 } else {
-                    self.world.fog.state_at(PlayerId::PLAYER1, tx, ty)
+                    self.fog_at(tx, ty)
                 };
                 if fog == FogState::Unexplored {
                     continue;
@@ -1595,14 +1735,12 @@ impl AoeApp {
             {
                 continue;
             }
-            let fog = if self.reveal_map || e.owner == PlayerId::PLAYER1 {
+            let fog = if self.reveal_map || self.is_viewer(e.owner) {
                 FogState::Visible
             } else {
-                self.world
-                    .fog
-                    .state_at(PlayerId::PLAYER1, pos.x as i32, pos.y as i32)
+                self.fog_at(pos.x as i32, pos.y as i32)
             };
-            let visible = e.owner == PlayerId::PLAYER1 || self.shown_in_fog(e);
+            let visible = self.is_viewer(e.owner) || self.shown_in_fog(e);
             if visible {
                 let depth = pos.x
                     + pos.y
@@ -1719,6 +1857,23 @@ impl AoeApp {
             }
         }
 
+        // 3c. Watching: the building an order places, as its ghost.
+        for (p, bkind, tile, alpha) in self.director.ghosts() {
+            let facet = self.world.master_building_facet(p, bkind);
+            let layers = self.building_ghost_layers(bkind, facet);
+            let fp = bkind.footprint();
+            let pos = Vec2::new(tile.0 as f32 + fp.0 as f32 * 0.5, tile.1 as f32 + fp.1 as f32 * 0.5);
+            let elev = self.world.map.elevation_at_world(pos);
+            let scr = world_to_screen_elev(pos, elev, &self.camera, viewport);
+            for &(reg, ox, oy) in &layers {
+                let dst_x = (scr.x - viewport.min.x) + (ox as f32 - reg.hotspot_x as f32) * self.camera.zoom;
+                let dst_y = (scr.y - viewport.min.y) + (oy as f32 - reg.hotspot_y as f32) * self.camera.zoom;
+                let dst_w = reg.width as f32 * self.camera.zoom;
+                let dst_h = reg.height as f32 * self.camera.zoom;
+                push_sprite(&mut instances, &mut batches, reg, [dst_x, dst_y, dst_w, dst_h], [0.75, 1.0, 0.75, alpha]);
+            }
+        }
+
         // 4. Missiles: the missile master's sprite, facet by flight direction, drawn at
         // its height (`world_z`, 16 px per unit like the original's half tile height).
         for pr in &self.world.projectiles {
@@ -1727,9 +1882,7 @@ impl AoeApp {
             let fog = if self.reveal_map {
                 FogState::Visible
             } else {
-                self.world
-                    .fog
-                    .state_at(PlayerId::PLAYER1, pos.x as i32, pos.y as i32)
+                self.fog_at(pos.x as i32, pos.y as i32)
             };
             if fog != FogState::Visible {
                 continue;
@@ -2033,6 +2186,7 @@ impl AoeApp {
             }
         }
 
+        self.draw_director(&painter, viewport);
         for r in &self.ripples {
             let progress = 1.0 - (r.ttl / 0.45).clamp(0.0, 1.0);
             let half = 0.18 + progress * 0.42;
@@ -2073,7 +2227,7 @@ impl AoeApp {
                     let fog = if self.reveal_map {
                         FogState::Visible
                     } else {
-                        self.world.fog.state_at(PlayerId::PLAYER1, tx as i32, ty as i32)
+                        self.fog_at(tx as i32, ty as i32)
                     };
                     if fog == FogState::Unexplored {
                         pixels[py * MM_W + px] = Color32::from_rgb(10, 10, 12);
@@ -2097,7 +2251,7 @@ impl AoeApp {
                 if e.is_dying() || e.is_skeleton_corpse {
                     continue;
                 }
-                let vis = e.owner == PlayerId::PLAYER1 || self.shown_in_fog(e);
+                let vis = self.is_viewer(e.owner) || self.shown_in_fog(e);
                 if !vis {
                     continue;
                 }
@@ -2950,6 +3104,14 @@ impl AoeApp {
                 let tick_dt = self.world.step_seconds();
                 let mut steps = 0;
                 while self.sim_accumulator >= tick_dt && steps < 64 && self.world.tick < w.rep.ticks {
+                    // Follow: the orders of this tick are shown before they are played.
+                    let tick = self.world.tick;
+                    let cmds: Vec<(PlayerId, aoe_core::Command)> =
+                        w.rep.cmds[w.next..].iter().take_while(|c| c.0 <= tick).filter(|c| c.0 == tick).map(|c| (c.1, c.2.clone())).collect();
+                    if !cmds.is_empty() && self.director.hold(&self.world, tick, &cmds) {
+                        self.sim_accumulator = 0.0;
+                        break;
+                    }
                     if let Err(t) = w.rep.step(&mut self.world, &mut w.next) {
                         w.diverged.get_or_insert(t);
                     }
@@ -3029,7 +3191,8 @@ impl eframe::App for AoeApp {
         }
         self.target_flashes.retain(|f| f.ttl > 0.0);
 
-        self.watch_poll(raw_dt);
+        self.watch_poll(ctx, raw_dt);
+        self.direct(ctx, raw_dt);
         self.handle_keyboard(ctx, raw_dt);
 
         self.draw_top_bar(ctx);

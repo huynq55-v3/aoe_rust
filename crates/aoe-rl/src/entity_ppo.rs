@@ -88,6 +88,31 @@ const D: usize = 64;
 const CONV: usize = 24;
 
 impl EntityPolicy {
+    /// Loads `path` (without `.bpk`) into a model shaped as `self`. A model saved with `extra`
+    /// fewer verbs (verbs added since, at the end of the list) is taken as it is, its new
+    /// verbs given zero weights and the old verbs' mean bias: what it learnt stays.
+    pub fn load_growing(self, path: &str, dm: Dims, hidden: usize, extra: usize) -> Self {
+        let dev = self.pi_verb.weight.val().device();
+        let e = match self.try_load_file(path) {
+            Ok(m) => return m,
+            Err(e) => e,
+        };
+        assert!(extra > 0, "{path}: {e}");
+        let mut old = EntityPolicy::new(Dims { v: dm.v - extra, ..dm }, hidden, &dev).try_load_file(path).unwrap_or_else(|e2| panic!("{path}: {e} (with {extra} verbs fewer: {e2})"));
+        // Rebuilt from their data: the new parameters are leaves of the autodiff graph.
+        let leaf2 = |t: Tensor<2>| Tensor::<2>::from_data(t.into_data(), &dev);
+        let leaf1 = |t: Tensor<1>| Tensor::<1>::from_data(t.into_data(), &dev);
+        let w = old.pi_verb.weight.val();
+        old.pi_verb.weight = burn::module::Param::from_tensor(leaf2(Tensor::cat(vec![w, Tensor::zeros([hidden, extra], &dev)], 1)));
+        if let Some(b) = old.pi_verb.bias.take() {
+            let b = b.val();
+            let mean: f32 = b.clone().mean().into_scalar();
+            old.pi_verb.bias = Some(burn::module::Param::from_tensor(leaf1(Tensor::cat(vec![b, Tensor::full([extra], mean, &dev)], 0))));
+        }
+        eprintln!("{path}: a model with {} verbs, {extra} added", dm.v - extra);
+        old
+    }
+
     pub fn new(dm: Dims, hidden: usize, d: &Device) -> Self {
         let actor_in = dm.s + 3 * D + 2 * CONV;
         let critic_in = actor_in + dm.p;

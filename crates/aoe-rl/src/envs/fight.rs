@@ -26,7 +26,7 @@ use crate::vecenv::Episode;
 use aoe_core::{CivChoice, CivId, Command, Entity, EntityId, EntityState, FogState, MapSize, PlayerId, ScriptedAi, UnitKind, World};
 use glam::Vec2;
 use rayon::prelude::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -69,7 +69,8 @@ pub const F: usize = 17 + UnitKind::ALL.len() + 1;
 pub const G: usize = 32;
 pub const CELLS: usize = G * G;
 pub const GC: usize = 8;
-/// Scalars: 24 base, the age (one-hot), the techs of `TECHS` done.
+/// Scalars: 24 base, the age (one-hot), the techs of `TECHS` (1 done, the part done while
+/// researching).
 pub const S: usize = 24 + 4 + TECHS.len();
 /// Privileged (critic only): networths, enemy army, whether this is a lesson and the time
 /// left in it (the lesson itself is not named, so new lessons keep the input size).
@@ -144,7 +145,18 @@ const N_CORE: usize = 5;
 pub const BUILD_BASE: usize = N_CORE;
 pub const TRAIN_BASE: usize = BUILD_BASE + BUILD_KINDS.len();
 pub const RESEARCH_BASE: usize = TRAIN_BASE + TRAIN_KINDS.len();
-pub const N_VERBS: usize = RESEARCH_BASE + TECHS.len();
+/// A step of one tile, one verb per direction (added last, so older models grow into them).
+pub const STEP_BASE: usize = RESEARCH_BASE + TECHS.len();
+/// `(dx, dy)` in tiles, named by where they go on screen.
+pub const STEPS: [(i32, i32, &str); 8] =
+    [(-1, -1, "↑"), (0, -1, "↗"), (1, -1, "→"), (1, 0, "↘"), (1, 1, "↓"), (0, 1, "↙"), (-1, 1, "←"), (-1, 0, "↖")];
+pub const N_VERBS: usize = STEP_BASE + STEPS.len();
+/// Whether `Verb::Move` (a walk to any cell of the coarse map) is offered: off, units walk a
+/// tile at a time (`STEPS`) and are asked again as each step ends.
+const LONG_MOVE: bool = false;
+/// How far short of its goal a walk stops (the engine's arrival range and the unit's size;
+/// measured: a 2-tile walk goes 1.42).
+const STOP_SHORT: f32 = 0.58;
 /// Spatial verbs: Move, then one per building of `BUILD_KINDS` (cell-head order).
 pub const N_SPATIAL: usize = 1 + BUILD_KINDS.len();
 
@@ -169,9 +181,18 @@ pub fn verb_name(v: usize) -> String {
         format!("build {:?}", BUILD_KINDS[v - BUILD_BASE])
     } else if v < RESEARCH_BASE {
         format!("train {:?}", TRAIN_KINDS[v - TRAIN_BASE])
-    } else {
+    } else if v < STEP_BASE {
         format!("tech {}", TECHS[v - RESEARCH_BASE])
+    } else {
+        format!("bước {}", STEPS[v - STEP_BASE].2)
     }
+}
+
+/// Loads a saved model into `ppo`, one saved before the step verbs included.
+pub fn load_model(ppo: &mut crate::entity_ppo::EntityPpo, path: &str) {
+    let hidden = ppo.cfg.hidden;
+    let m = ppo.model().clone().load_growing(path.trim_end_matches(".bpk"), DIMS, hidden, STEPS.len());
+    ppo.set_model(m);
 }
 
 pub const DIMS: Dims = Dims { s: S, p: P, k: K, f: F, c: GC, g: G, v: N_VERBS, nsp: N_SPATIAL };
@@ -235,6 +256,8 @@ const HIT_AGAIN: u64 = 30;
 const MIL_AGAIN: u64 = 150;
 const VIL_AGAIN: u64 = 900;
 const PROD_AGAIN: u64 = 30;
+/// A unit that took a step: asked again once it stands, at least this many frames on.
+const STEP_AGAIN: u64 = 10;
 /// Build masks are recomputed at most this often (frames).
 const BUILD_MASK_EVERY: u64 = 60;
 /// Gazelles hunted only within this many tiles of a meat drop.
@@ -371,6 +394,8 @@ pub struct Side {
     pub track: Track,
     pub steps: u32,
     pub verb_hist: [u32; N_VERBS],
+    /// Units that took a step and are asked again as soon as they stand.
+    stepped: HashSet<EntityId>,
     /// Questions opened per reason (idle, re-ask, production) and dropped for lack of choice.
     pub why_hist: [u32; 4],
 }
@@ -398,6 +423,7 @@ impl Side {
             track: Track::default(),
             steps: 0,
             verb_hist: [0; N_VERBS],
+            stepped: HashSet::new(),
             why_hist: [0; 4],
         }
     }
@@ -430,7 +456,10 @@ impl Side {
                     let carry = e.carry_amount;
                     let dropped = self.last_carry.insert(e.id, carry).is_some_and(|c| c > 0.0 && carry <= 0.0);
                     let hit = self.last_hp.insert(e.id, e.hp).is_some_and(|h| e.hp < h - 0.5);
-                    if idle && since(&self.asked, e.id, IDLE_AGAIN) {
+                    // A unit that took a step is asked again as soon as it stands.
+                    let again = if self.stepped.contains(&e.id) { STEP_AGAIN } else { IDLE_AGAIN };
+                    if idle && since(&self.asked, e.id, again) {
+                        self.stepped.remove(&e.id);
                         ask.push((e.id, Why::Idle));
                     } else if !idle && (dropped || hit && since(&self.asked, e.id, HIT_AGAIN)) {
                         ask.push((e.id, Why::Reask));
@@ -441,7 +470,9 @@ impl Side {
                 // A taken artifact walks like a unit (it only moves or stays).
                 UnitKind::Artifact => {
                     let idle = matches!(e.state, EntityState::Idle);
-                    if since(&self.asked, e.id, if idle { IDLE_AGAIN } else { MIL_AGAIN }) {
+                    let again = if self.stepped.contains(&e.id) { STEP_AGAIN } else { IDLE_AGAIN };
+                    if since(&self.asked, e.id, if idle { again } else { MIL_AGAIN }) {
+                        self.stepped.remove(&e.id);
                         ask.push((e.id, if idle { Why::Idle } else { Why::Reask }));
                     }
                 }
@@ -546,6 +577,22 @@ impl Side {
     }
 
     /// The mask of a question about `me`, or `None` when it has no real choice.
+    /// The walks a unit at `pos` is offered: a step to each walkable neighbour tile (and the
+    /// long walk to any cell when `LONG_MOVE`).
+    fn step_mask(&self, w: &World, pos: Vec2, m: &mut [bool]) {
+        let (x, y) = (pos.x.floor() as i32, pos.y.floor() as i32);
+        for (i, &(dx, dy, _)) in STEPS.iter().enumerate() {
+            let (tx, ty) = (x + dx, y + dy);
+            let inside = tx >= 0 && ty >= 0 && (tx as usize) < w.map.width && (ty as usize) < w.map.height;
+            m[STEP_BASE + i] = inside && w.map.is_walkable(tx, ty);
+        }
+        if LONG_MOVE {
+            m[Verb::Move as usize] = true;
+            let mv = N_VERBS + K;
+            m[mv..mv + CELLS].iter_mut().for_each(|x| *x = true);
+        }
+    }
+
     fn mask(&mut self, w: &World, me: EntityId, why: Why, slots: &[Slot]) -> Option<Vec<bool>> {
         let e = self.belief.own_entity(me)?.clone();
         if !e.is_alive() {
@@ -567,20 +614,19 @@ impl Side {
                 // Without a DAT tech tree there is nothing to research.
                 if w.has_tech_tree() {
                     for (i, &t) in TECHS.iter().enumerate() {
-                        m[RESEARCH_BASE + i] = (t as usize) < w.techs().len() && w.research_blocker(self.player, me, t as usize).is_none();
+                        m[RESEARCH_BASE + i] =
+                            self.lesson.allows_research(t) && (t as usize) < w.techs().len() && w.research_blocker(self.player, me, t as usize).is_none();
                     }
                 }
             }
             k if k.is_mobile() && !k.is_artifact() && !k.is_wildlife() => {
                 let vil = e.kind == UnitKind::Villager;
                 m[Verb::Keep as usize] = why == Why::Reask;
-                m[Verb::Move as usize] = true;
-                let mv = N_VERBS + K;
-                m[mv..mv + CELLS].iter_mut().for_each(|x| *x = true);
+                self.step_mask(w, e.pos, &mut m);
                 for (j, s) in slots.iter().enumerate().skip(1) {
                     let ok = match s.owner {
-                        1 => true,
-                        2 => self.lesson.allows_gather() && (s.live || vil && !matches!(s.kind, UnitKind::Gazelle | UnitKind::Elephant | UnitKind::Lion) || vil && s.carcass),
+                        1 => self.lesson.allows_attack(),
+                        2 => self.lesson.allows_gather(s.kind) && (s.live || vil && !matches!(s.kind, UnitKind::Gazelle | UnitKind::Elephant | UnitKind::Lion) || vil && s.carcass),
                         // Own: a foundation or a damaged building to work on, a farm to tend.
                         _ => vil && s.kind.is_building() && (!s.completed || s.damaged || s.kind == UnitKind::Farm),
                     };
@@ -602,9 +648,7 @@ impl Side {
             }
             UnitKind::Artifact => {
                 m[Verb::Keep as usize] = why == Why::Reask;
-                m[Verb::Move as usize] = true;
-                let mv = N_VERBS + K;
-                m[mv..mv + CELLS].iter_mut().for_each(|x| *x = true);
+                self.step_mask(w, e.pos, &mut m);
             }
             _ => return None,
         }
@@ -683,8 +727,17 @@ impl Side {
         ];
         o[..sc.len()].copy_from_slice(&sc);
         o[sc.len() + (p.age as usize).min(3)] = 1.0;
+        // 1 once done; while researching (the Tool Age at the TC, say) the part done so far.
         for (i, &t) in TECHS.iter().enumerate() {
-            o[sc.len() + 4 + i] = (w.tech_state(self.player, t as usize) == aoe_core::tech::tech_state::DONE) as u8 as f32;
+            let t = t as usize;
+            o[sc.len() + 4 + i] = match w.tech_state(self.player, t) {
+                aoe_core::tech::tech_state::DONE => 1.0,
+                aoe_core::tech::tech_state::RESEARCHING => {
+                    let total = w.techs().get(t).map_or(1.0, |d| d.research_time as f32).max(1.0);
+                    (w.tech_progress(self.player, t) / total).clamp(0.0, 0.99)
+                }
+                _ => 0.0,
+            };
         }
         let enemy = side_player(1 - (self.player.0 as usize - 1));
         let (nw_me, nw_en) = (networth(w, self.player), networth(w, enemy));
@@ -779,7 +832,14 @@ impl Side {
         self.verb_hist[a.verb] += 1;
         let pl = self.player;
         let at = |c: usize| cell_center(w.map.width, w.map.height, c);
-        let cmd = if a.verb >= RESEARCH_BASE {
+        let cmd = if a.verb >= STEP_BASE {
+            let (dx, dy, _) = STEPS[a.verb - STEP_BASE];
+            let from = self.belief.own_entity(me).map_or(Vec2::ZERO, |e| e.pos);
+            self.stepped.insert(me);
+            // A walk stops `STOP_SHORT` before its goal: aim that much past the next tile.
+            let d = Vec2::new(dx as f32, dy as f32);
+            Some(Command::Move { units: vec![me], target: from + d + d.normalize() * STOP_SHORT })
+        } else if a.verb >= RESEARCH_BASE {
             Some(Command::Research { building: me, tech: TECHS[a.verb - RESEARCH_BASE] })
         } else if a.verb >= TRAIN_BASE {
             Some(Command::Train { building: me, kind: TRAIN_KINDS[a.verb - TRAIN_BASE] })
@@ -834,9 +894,10 @@ impl Side {
     }
 
     fn phi(&self, w: &World) -> f32 {
-        // A lesson pays its outcome as it comes in (the total is the final score).
+        // A lesson pays its outcome as it comes in, plus its shaping on the way (the total
+        // is the final score: `take_reward` pays `result - phi` at the end).
         if let Some(sc) = self.lesson.score(w, self.player, &self.track) {
-            return sc;
+            return sc + self.lesson.shaping(&self.track);
         }
         let enemy = side_player(1 - (self.player.0 as usize - 1));
         let vils = |p: PlayerId| w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::Villager && !e.is_dying() && e.hp > 0.0).count() as f32;
@@ -928,6 +989,19 @@ impl Game {
         g.rec = Some(aoe_core::Replay::new(0, g.w.config.clone()));
         g.run();
         g
+    }
+
+    /// Records that the world was edited before the first tick (a lesson's setup, from
+    /// `World::setup_since`), so the replay starts where the game did.
+    pub fn set_setup(&mut self, s: aoe_core::WorldSetup) {
+        if let Some(r) = &mut self.rec {
+            r.setup = Some(s);
+        }
+    }
+
+    /// The game recorded so far (config, setup, commands), for the game client.
+    pub fn replay(&self) -> Option<&aoe_core::Replay> {
+        self.rec.as_ref()
     }
 
     /// Streams this game (P1's view) as env `env` of the live page.
@@ -1042,7 +1116,8 @@ impl Game {
                 }
                 self.push_frame(over || self.w.tick % 150 == 0);
             }
-            if over && let (Some(mut r), Some((hub, env, _))) = (self.rec.take(), &self.stream) {
+            if over && let (Some(r), Some((hub, env, _))) = (&self.rec, &self.stream) {
+                let mut r = r.clone();
                 r.note = match self.w.winner {
                     _ if lesson_len > 0 => format!("bài {}", self.lesson.name()),
                     Some(p) if p.0 == 0 => "hòa (cả hai hết đường)".to_string(),
@@ -1216,7 +1291,12 @@ impl AsyncFightEnv {
                     let opp = if lesson == Lesson::Full && rng.f32() < bot_frac { Opponent::Bot } else { Opponent::Policy };
                     let mut w = templates[&s].clone();
                     lesson.setup(&mut w, rng);
+                    // Watched envs: the replay carries the lesson's edits (`aoe-client --watch`).
+                    let setup = (hub.is_some() && lesson != Lesson::Full).then(|| w.setup_since(&templates[&s]));
                     let mut g = Game::with_lesson(w, s, opp, lesson);
+                    if let Some(st) = setup {
+                        g.set_setup(st);
+                    }
                     if let Some(h) = &hub {
                         game_id += 1;
                         g.attach_stream(Arc::clone(h), env, game_id);
@@ -1582,11 +1662,54 @@ mod tests {
             g.obs(&mut o, &mut m);
             if let Some(v) = tool && m[v] {
                 offered = true;
+                g.act(UnitAction { verb: v, slot: 0, cell: 0 });
                 break;
             }
             g.act(UnitAction { verb: Verb::Hold as usize, slot: 0, cell: 0 });
         }
         assert!(offered, "the Tool Age is offered to the TC");
+        // While it is researched, its scalar shows the part done.
+        let slot = 24 + 4 + TECHS.iter().position(|&t| t == 101).unwrap();
+        let mut seen = 0.0f32;
+        for _ in 0..300 {
+            if g.done {
+                break;
+            }
+            g.obs(&mut o, &mut m);
+            if o[slot] > 0.0 && o[slot] < 1.0 {
+                seen = o[slot];
+                break;
+            }
+            g.act(UnitAction { verb: Verb::Hold as usize, slot: 0, cell: 0 });
+        }
+        assert!(seen > 0.0 && seen < 1.0, "the Tool Age under way shows its progress");
+    }
+
+    /// A villager told to step the same way each time it is asked walks on, a tile a step.
+    #[test]
+    fn a_villager_walks_a_tile_at_a_time() {
+        let mut w = start(4, None);
+        crate::envs::lessons::Lesson::Scout.setup(&mut w, &mut Rng::new(4));
+        let p1 = side_player(0);
+        let vil = w.entities.iter().find(|e| e.owner == p1 && e.kind == UnitKind::Villager).unwrap().id;
+        let at = w.entity(vil).unwrap().pos;
+        let mut g = Game::with_lesson(w, 4, Opponent::Policy, crate::envs::lessons::Lesson::Scout);
+        let (mut o, mut m) = (vec![0.0; OBS], vec![false; MASK]);
+        let mut asked = 0;
+        while !g.done && g.w.tick < 30 * 20 {
+            g.obs(&mut o, &mut m);
+            let me = g.sides[g.cur].q.as_ref().map(|q| q.0);
+            let a = if me == Some(vil) {
+                asked += 1;
+                let i = (0..STEPS.len()).map(|k| (k + 3) % STEPS.len()).find(|&k| m[STEP_BASE + k]).unwrap();
+                UnitAction { verb: STEP_BASE + i, slot: 0, cell: 0 }
+            } else {
+                UnitAction { verb: Verb::Hold as usize, slot: 0, cell: 0 }
+            };
+            g.act(a);
+        }
+        let now = g.w.entity(vil).unwrap().pos;
+        assert!(now.distance(at) > 8.0, "villager at {now} (from {at}) after {asked} steps");
     }
 
     #[test]
@@ -1603,9 +1726,10 @@ mod tests {
             let me = g.sides[g.cur].q.as_ref().map(|q| q.0);
             let a = if me == Some(art) {
                 asked += 1;
-                assert!(m[Verb::Move as usize] && !m[Verb::Click as usize]);
-                // Somewhere else on the map each time.
-                UnitAction { verb: Verb::Move as usize, slot: 0, cell: (asked * 37) % CELLS }
+                assert!(m[STEP_BASE..N_VERBS].iter().any(|&x| x) && !m[Verb::Click as usize] && !m[Verb::Move as usize]);
+                // A step the same way each time (or the next open one).
+                let i = (0..STEPS.len()).map(|k| (k + 3) % STEPS.len()).find(|&k| m[STEP_BASE + k]).unwrap();
+                UnitAction { verb: STEP_BASE + i, slot: 0, cell: 0 }
             } else {
                 UnitAction { verb: Verb::Hold as usize, slot: 0, cell: 0 }
             };
@@ -1642,6 +1766,43 @@ mod tests {
             p.step(&mut w).unwrap_or_else(|t| panic!("replay diverged at tick {t}"));
         }
         assert_eq!(w.state_digest(), g.w.state_digest());
+    }
+
+    /// A lesson's replay (its setup, then the commands) plays the same game again.
+    #[test]
+    fn a_lesson_replays_without_diverging() {
+        let dat = test_dat();
+        for &lesson in crate::envs::lessons::LESSONS.iter().filter(|&&l| l != Lesson::Full) {
+            let base = start(5, dat.as_ref());
+            let mut w = base.clone();
+            lesson.setup(&mut w, &mut Rng::new(7));
+            let setup = w.setup_since(&base);
+            let mut g = Game::with_lesson(w, 5, Opponent::Policy, lesson);
+            g.set_setup(setup);
+            let mut rng = Rng::new(3);
+            let (mut o, mut m) = (vec![0.0; OBS], vec![false; MASK]);
+            while !g.done && g.w.tick < 30 * 60 {
+                g.obs(&mut o, &mut m);
+                let verbs: Vec<usize> = (0..N_VERBS).filter(|&v| m[v]).collect();
+                let verb = verbs[rng.below(verbs.len())];
+                let h = heads();
+                let pick = |off: usize, n: usize, rng: &mut Rng| {
+                    let ok: Vec<usize> = (0..n).filter(|&i| m[off + i]).collect();
+                    ok[rng.below(ok.len())]
+                };
+                let slot = if h.pointer[verb] { pick(N_VERBS, K, &mut rng) } else { 0 };
+                let cell = h.cell[verb].map_or(0, |s| pick(N_VERBS + K + s * CELLS, CELLS, &mut rng));
+                g.act(UnitAction { verb, slot, cell });
+            }
+            let rep = g.replay().unwrap().clone();
+            let mut w = World::new(rep.config.clone(), dat.as_ref());
+            w.apply_setup(rep.setup.as_ref().unwrap());
+            let mut p = aoe_core::replay::Player::new(&rep);
+            while !p.finished(&w) {
+                p.step(&mut w).unwrap_or_else(|t| panic!("{lesson:?}: replay diverged at tick {t}"));
+            }
+            assert_eq!(w.state_digest(), g.w.state_digest(), "{lesson:?}");
+        }
     }
 
     #[test]

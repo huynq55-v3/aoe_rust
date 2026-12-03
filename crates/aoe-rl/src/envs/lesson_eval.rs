@@ -1,6 +1,6 @@
 //! Plays a lesson with a saved model and measures it, each lesson by what it is about: where
 //! the drop site went (berries, Granary, wood, Storage Pit), the tiles found (scouting), the
-//! hunt (gazelles), the Tool Age (age lessons), what the economy holds (economy), plus the
+//! hunt (gazelles), the Tool Age (age lessons), the farms (farming lessons), what the economy holds (economy), plus the
 //! verbs each side used most. The build cell is the most likely one (training samples it),
 //! the rest of the actions, walks included, are sampled as in training (a rare verb such as a
 //! build is never the most likely one; a walk always to its most likely cell goes nowhere). Used by `eval_fight --lesson` and, every few minutes, by
@@ -11,7 +11,6 @@ use crate::envs::fight::{DIMS, Game, MASK, N_SPATIAL, N_VERBS, OBS, Opponent, he
 use crate::envs::lessons::{Lesson, SCOUT_TILES};
 use crate::ppo::PpoConfig;
 use aoe_core::{PlayerId, UnitKind, World};
-use burn::module::Module;
 use burn::tensor::Device;
 use glam::Vec2;
 use rayon::prelude::*;
@@ -33,6 +32,8 @@ impl SideEval {
 pub struct LessonEval {
     pub lesson: Lesson,
     pub games: Vec<[SideEval; 2]>,
+    /// Each game's replay (with the lesson's setup), for `aoe-client --replay`.
+    pub replays: Vec<aoe_core::Replay>,
 }
 
 /// Measures named `"... (0/1)"` are counted (how many sides), the others averaged.
@@ -104,10 +105,14 @@ struct Watch {
     far: f32,
     /// Frame and villagers when the Tool Age was reached.
     tool: Option<(u64, usize)>,
+    /// Frames when the Market, then the first farm, were finished.
+    market: Option<u64>,
+    farm: Option<u64>,
 }
 
+/// The TC, or what stands instead of it (the hunting lessons' Storage Pit).
 fn own_tc(w: &World, p: PlayerId) -> Vec2 {
-    w.entities.iter().find(|e| e.owner == p && e.kind == UnitKind::TownCenter).map_or(Vec2::ZERO, |e| e.pos)
+    crate::envs::lessons::home(w, p).unwrap_or(Vec2::ZERO)
 }
 
 fn villagers(w: &World, p: PlayerId) -> usize {
@@ -141,13 +146,21 @@ pub fn eval_lesson(lesson: Lesson, n: usize, maps: u64, model: &str, dat: Option
             ppo.eps = 0.0;
             // Build cells only: the Move head (spatial 0) keeps sampling.
             ppo.greedy_cells = (0..N_SPATIAL).map(|s| greedy_cells && s > 0).collect();
-            let m = ppo.model().clone().load_file(model.trim_end_matches(".bpk"));
-            ppo.set_model(m);
+            crate::envs::fight::load_model(&mut ppo, model);
             let mut w = start(seed, dat);
+            let base = w.clone();
             lesson.setup(&mut w, &mut crate::rng::Rng::new(seed ^ 0x5eed));
+            let setup = w.setup_since(&base);
+            // Hunting lessons: each side's herd at the start.
+            let herd0: [usize; 2] = std::array::from_fn(|s| {
+                let p = PlayerId(s as u8 + 1);
+                let home = own_tc(&w, p);
+                lesson.prey().map_or(0, |(k, _)| w.entities.iter().filter(|e| e.kind == k && e.pos.distance(home) < 40.0).count())
+            });
             let res_pos: Vec<Vec2> = drop_kinds(lesson).map_or(Vec::new(), |(_, r, _)| w.entities.iter().filter(|e| e.kind == r).map(|e| e.pos).collect());
             let start_value: [f32; 2] = std::array::from_fn(|s| economy_value(&w, PlayerId(s as u8 + 1)));
             let mut g = Game::with_lesson(w, seed, Opponent::Policy, lesson);
+            g.set_setup(setup);
             let (mut o, mut mk) = (vec![0.0; OBS], vec![false; MASK]);
             let mut watch = [Watch::default(); 2];
             while !g.done {
@@ -167,12 +180,21 @@ pub fn eval_lesson(lesson: Lesson, n: usize, maps: u64, model: &str, dat: Option
                         let far = g.w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::Villager).map(|e| e.pos.distance(tc)).fold(0.0, f32::max);
                         wa.far = wa.far.max(far);
                     }
+                    let done = |k: UnitKind| g.w.entities.iter().any(|e| e.owner == p && e.kind == k && e.is_completed() && !e.is_dying());
+                    if lesson.allows_build(UnitKind::Farm) && lesson != Lesson::Full && lesson != Lesson::Economy {
+                        if wa.market.is_none() && done(UnitKind::Market) {
+                            wa.market = Some(g.w.tick);
+                        }
+                        if wa.farm.is_none() && done(UnitKind::Farm) {
+                            wa.farm = Some(g.w.tick);
+                        }
+                    }
                     if wa.tool.is_none() && g.w.player(p).age >= aoe_core::Age::Tool {
                         wa.tool = Some((g.w.tick, villagers(&g.w, p)));
                     }
                 }
             }
-            std::array::from_fn(|s| {
+            let sides: [SideEval; 2] = std::array::from_fn(|s| {
                 let p = PlayerId(s as u8 + 1);
                 let w = &g.w;
                 let score = g.sides[s].result.unwrap_or(0.0);
@@ -194,11 +216,13 @@ pub fn eval_lesson(lesson: Lesson, n: usize, maps: u64, model: &str, dat: Option
                         metrics.push(("ô mới", score * SCOUT_TILES));
                         metrics.push(("dân đi xa nhất", watch[s].far));
                     }
-                    Lesson::Hunt | Lesson::Elephant => {
-                        let (kind, n, vils0) = lesson.prey().unwrap();
+                    Lesson::Hunt | Lesson::HuntEasy | Lesson::Elephant => {
+                        let (kind, vils0) = lesson.prey().unwrap();
+                        let n = herd0[s];
                         let left = w.entities.iter().filter(|e| e.kind == kind && !e.is_carcass && !e.is_dying() && e.pos.distance(tc) < 40.0).count();
                         metrics.push(("thịt/phút", score * 75.0));
                         metrics.push(("con giết", (n - left.min(n)) as f32));
+                        metrics.push(("con trong bầy", n as f32));
                         metrics.push(("dân chết", vils0.saturating_sub(villagers(w, p)) as f32));
                         metrics.push(("thịt mang về", w.player(p).stats.gathered.food));
                     }
@@ -211,6 +235,25 @@ pub fn eval_lesson(lesson: Lesson, n: usize, maps: u64, model: &str, dat: Option
                         metrics.push(("dân cuối", villagers(w, p) as f32));
                         metrics.push(("nhà dân", w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::House).count() as f32));
                     }
+                    Lesson::Farm | Lesson::FarmAge | Lesson::FarmFull => {
+                        if lesson != Lesson::Farm {
+                            metrics.push(("lên đời (0/1)", watch[s].tool.is_some() as u8 as f32));
+                            if let Some((t, _)) = watch[s].tool {
+                                metrics.push(("phút lên đời", t as f32 / 1800.0));
+                            }
+                            metrics.push(("Chợ (0/1)", w.entities.iter().any(|e| e.owner == p && e.kind == UnitKind::Market && e.is_completed()) as u8 as f32));
+                            if let Some(t) = watch[s].market {
+                                metrics.push(("phút Chợ xong", t as f32 / 1800.0));
+                            }
+                        }
+                        if let Some(t) = watch[s].farm {
+                            metrics.push(("phút ruộng đầu xong", t as f32 / 1800.0));
+                        }
+                        let farms = |done: bool| w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::Farm && !e.is_dying() && e.is_completed() == done).count() as f32;
+                        metrics.push(("ruộng xong", farms(true)));
+                        metrics.push(("ruộng dở", farms(false)));
+                        metrics.push(("thịt/phút", score * 75.0));
+                    }
                     Lesson::Economy | Lesson::Full => {
                         let houses = w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::House && !e.is_dying()).count();
                         metrics.push(("dân", villagers(w, p) as f32));
@@ -220,10 +263,15 @@ pub fn eval_lesson(lesson: Lesson, n: usize, maps: u64, model: &str, dat: Option
                     }
                 }
                 SideEval { score, metrics, verbs: verb_mix(&g.sides[s].verb_hist) }
-            })
+            });
+            let mut rep = g.replay().cloned().expect("the game is recorded");
+            rep.game_id = i as u64 + 1;
+            rep.note = format!("bài {} · ván {} (bản đồ {seed}) · điểm P1 {:.2} / P2 {:.2}", lesson.name(), i + 1, sides[0].score, sides[1].score);
+            (sides, rep)
         })
-        .collect();
-    LessonEval { lesson, games }
+        .collect::<Vec<_>>();
+    let (games, replays) = games.into_iter().unzip();
+    LessonEval { lesson, games, replays }
 }
 
 /// Stock plus 50 a villager (the economy lesson's measure).

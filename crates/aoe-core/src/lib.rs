@@ -14,7 +14,7 @@ pub mod types;
 pub mod world;
 
 pub use ai::ScriptedAi;
-pub use replay::Replay;
+pub use replay::{Replay, WorldSetup};
 pub use command::{Command, Observation, ObservedEntity};
 pub use config::{
     CivChoice, CivId, GameConfig, MapSize, MapType, PlayerSlot, ResourceLevel, RevealMode,

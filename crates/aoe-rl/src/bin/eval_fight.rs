@@ -7,14 +7,15 @@
 //! `--lesson all` plays every lesson (one summary line each), `--lesson age_easy,age` those
 //! lessons; `--lesson berries|bg|...` plays that lesson instead (`envs::lessons`): actions sampled as
 //! in training but the build cell the most likely one (`--sample`: the cell sampled too), and
-//! tells per side where the Granary went and the score.
+//! tells per side where the Granary went and the score. `--replays DIR` also writes each
+//! lesson game as `DIR/<lesson>_<n>.json`, to watch in the game:
+//! `cargo run --release -p aoe-client -- --replay DIR` (or one file).
 
 use aoe_core::{PlayerId, UnitKind, World};
 use aoe_rl::entity_ppo::EntityPpo;
 use aoe_rl::envs::fight::{DIMS, Game, MASK, OBS, Opponent, heads, start, verb_name};
 use aoe_rl::envs::lessons::Lesson;
 use aoe_rl::ppo::PpoConfig;
-use burn::module::Module;
 use burn::tensor::Device;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -66,15 +67,26 @@ fn main() {
         } else {
             args[i + 1]
                 .split(',')
-                .map(|l| Lesson::parse(l.trim()).unwrap_or_else(|| panic!("--lesson {l}: all, or some of berries, bg, scout, wood, bs, hunt, elephant, age_easy, age_mid, age, eco")))
+                .map(|l| Lesson::parse(l.trim()).unwrap_or_else(|| panic!("--lesson {l}: all, or some of berries, bg, scout, wood, bs, hunt_easy, hunt, elephant, age_easy, age_mid, age, farm, farm_age, farm_full, eco")))
                 .collect()
         };
         // More than one: a summary line each, as `all`.
         let all = all || lessons.len() > 1;
         let greedy_cells = !args.iter().any(|a| a == "--sample");
         println!("{n} ván mỗi bài, lệnh bốc như lúc train, ô xây {}, ô đi bốc theo xác suất", if greedy_cells { "chọn ô tốt nhất" } else { "cũng bốc theo xác suất" });
+        let replays: Option<std::path::PathBuf> = args.iter().position(|a| a == "--replays").map(|i| args[i + 1].clone().into());
+        if let Some(dir) = &replays {
+            std::fs::create_dir_all(dir).expect("--replays: cannot create the folder");
+        }
         for lesson in lessons {
             let e = aoe_rl::envs::lesson_eval::eval_lesson(lesson, n, maps, &model, dat.as_ref(), greedy_cells);
+            if let Some(dir) = &replays {
+                let tag = args[i + 1].split(',').find(|l| Lesson::parse(l.trim()) == Some(lesson)).map_or_else(|| format!("{lesson:?}").to_lowercase(), |l| l.trim().to_string());
+                for (k, r) in e.replays.iter().enumerate() {
+                    let path = dir.join(format!("{tag}_{:02}.json", k + 1));
+                    std::fs::write(&path, serde_json::to_string(r).unwrap()).expect("--replays: cannot write");
+                }
+            }
             if all {
                 println!("{:<11} {}", lesson.name(), e.summary());
             } else {
@@ -82,6 +94,9 @@ fn main() {
                 print!("{}", e.rows_text());
                 println!("tổng: {}", e.summary());
             }
+        }
+        if let Some(dir) = &replays {
+            println!("replay đã ghi vào {}; xem: cargo run --release -p aoe-client -- --replay {}", dir.display(), dir.display());
         }
         return;
     }
@@ -92,8 +107,7 @@ fn main() {
             let cfg = PpoConfig { hidden: 128, ..Default::default() };
             let mut ppo = EntityPpo::new(cfg, DIMS, heads(), Device::flex());
             ppo.eps = eps;
-            let m = ppo.model().clone().load_file(model.trim_end_matches(".bpk"));
-            ppo.set_model(m);
+            aoe_rl::envs::fight::load_model(&mut ppo, &model);
             let mut g = Game::new(start(seed, dat.as_ref()), seed, Opponent::Policy);
             let (mut o, mut mk) = (vec![0.0; OBS], vec![false; MASK]);
             let mut out = format!("=== ván {} (bản đồ {seed}) ===\n", i + 1);

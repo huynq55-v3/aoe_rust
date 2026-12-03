@@ -7,7 +7,7 @@
 //!   a loss stays −1.
 //! - `--res low|medium|high|default`: starting resources (default low: 200 food, 200 wood,
 //!   100 stone, as the original's Low setting).
-//! - `--lessons berries,granary,scout,wood,bs,hunt,elephant,age_easy,age_mid,age,eco,full`: the curriculum (`envs::lessons`, default all);
+//! - `--lessons berries,granary,scout,wood,bs,hunt_easy,hunt,elephant,farm,farm_age,farm_full,eco,full`: the curriculum (`envs::lessons`, this by default; the age lessons `age_easy,age_mid,age`, which pay for the age itself, are left out);
 //!   `--full F` the share of full games (default 0.3), the other lessons split the rest, a
 //!   lesson done well less often. `--lessons full` is the full game only.
 //! - `--eval-every MIN` (default 10, 0 = off), `--eval-n N` (default 20): every MIN minutes,
@@ -74,8 +74,7 @@ fn main() {
     println!("epsilon (verb head) {}", ppo.eps);
     if let Some(i) = args.iter().position(|a| a == "--load") {
         let p = args[i + 1].trim_end_matches(".bpk").to_string();
-        let m = ppo.model().clone().load_file(&p);
-        ppo.set_model(m);
+        aoe_rl::envs::fight::load_model(&mut ppo, &p);
         println!("loaded {p}");
     }
     let min_batch: usize = arg(&args, "--min-batch", (n_envs / 2).clamp(1, 8));
@@ -87,10 +86,10 @@ fn main() {
         println!("live page: http://127.0.0.1:{}/", hub.port());
         hub
     });
-    let lessons: String = arg(&args, "--lessons", "berries,granary,scout,wood,bs,hunt,elephant,age_easy,age_mid,age,eco,full".to_string());
+    let lessons: String = arg(&args, "--lessons", "berries,granary,scout,wood,bs,hunt_easy,hunt,elephant,farm,farm_age,farm_full,eco,full".to_string());
     let mut on = [false; N_LESSONS];
     for l in lessons.split(',') {
-        on[Lesson::parse(l.trim()).unwrap_or_else(|| panic!("--lessons: berries, granary, scout, wood, bs, hunt, elephant, age_easy, age_mid, age, eco, full")).index()] = true;
+        on[Lesson::parse(l.trim()).unwrap_or_else(|| panic!("--lessons: berries, granary, scout, wood, bs, hunt_easy, hunt, elephant, age_easy, age_mid, age, farm, farm_age, farm_full, eco, full")).index()] = true;
     }
     let full_share: f32 = arg(&args, "--full", 0.3);
     let curriculum = Curriculum::new(on, full_share);
