@@ -4,7 +4,7 @@
 //!   PLAN_NET=target/plan_net.bpk PLAN_TOPK=5 cargo run --release -p aoe-rl --bin eval_fight -- \
 //!       [--n 6] [--maps 64] [--model target/fight_model.bpk] [--eps 0] [--max-min 60] [--res low]
 //!
-//! `--lesson berries|bg|...` plays that lesson instead (`envs::lessons`): actions sampled as
+//! `--lesson all` plays every lesson (one summary line each); `--lesson berries|bg|...` plays that lesson instead (`envs::lessons`): actions sampled as
 //! in training but the build cell the most likely one (`--sample`: the cell sampled too), and
 //! tells per side where the Granary went and the score.
 
@@ -58,12 +58,25 @@ fn main() {
     println!("model {model}, {n} games, eps {eps}, dat {}", dat.is_some());
 
     if let Some(i) = args.iter().position(|a| a == "--lesson") {
-        let lesson = Lesson::parse(&args[i + 1]).expect("--lesson: berries, bg, wood, bs");
+        // `all`: every lesson but the full game, one summary line each.
+        let all = args[i + 1] == "all";
+        let lessons: Vec<Lesson> = if all {
+            aoe_rl::envs::lessons::LESSONS.iter().copied().filter(|&l| l != Lesson::Full).collect()
+        } else {
+            vec![Lesson::parse(&args[i + 1]).expect("--lesson: all, berries, bg, scout, wood, bs, hunt, age_easy, age, eco")]
+        };
         let greedy_cells = !args.iter().any(|a| a == "--sample");
-        let e = aoe_rl::envs::lesson_eval::eval_lesson(lesson, n, maps, &model, dat.as_ref(), greedy_cells);
-        println!("bài {}, {} ván, lệnh bốc như lúc train, ô xây {}", lesson.name(), n, if greedy_cells { "chọn ô tốt nhất" } else { "cũng bốc theo xác suất" });
-        print!("{}", e.rows_text());
-        println!("tổng: {}", e.summary());
+        println!("{n} ván mỗi bài, lệnh bốc như lúc train, ô xây {}", if greedy_cells { "chọn ô tốt nhất" } else { "cũng bốc theo xác suất" });
+        for lesson in lessons {
+            let e = aoe_rl::envs::lesson_eval::eval_lesson(lesson, n, maps, &model, dat.as_ref(), greedy_cells);
+            if all {
+                println!("{:<11} {}", lesson.name(), e.summary());
+            } else {
+                println!("bài {}", lesson.name());
+                print!("{}", e.rows_text());
+                println!("tổng: {}", e.summary());
+            }
+        }
         return;
     }
     let reports: Vec<String> = (0..n)
