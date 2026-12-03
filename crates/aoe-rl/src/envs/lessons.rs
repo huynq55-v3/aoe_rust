@@ -43,8 +43,8 @@ pub enum Lesson {
     /// many villagers: `0.25 + 0.75·(1 − minutes / 15) + 0.03·villagers` then; short of it after
     /// 15 minutes, up to 0.2 for the way there (food toward the 500, the two buildings).
     Age,
-    /// The normal start with 400 food and 250 wood, no unit trained but villagers: reach the
-    /// Tool Age in 4 minutes, `0.25 + 0.75·(1 − minutes / 4)`, else up to 0.2 for the way there.
+    /// The normal start with 400 food and 250 wood, no unit trained (the food stays for the
+    /// age): reach the Tool Age in 4 minutes, `0.25 + 0.75·(1 − minutes / 4)`, else up to 0.2 for the way there.
     AgeEasy,
     /// The normal start: what the economy holds after 8 minutes, stock plus 50 a villager,
     /// against the start (spending on what brings nothing back, such as houses nobody needs,
@@ -171,8 +171,8 @@ impl Lesson {
     /// Whether the lesson lets buildings train unit `u`.
     pub fn allows_train(self, u: UnitKind) -> bool {
         match self {
-            Lesson::Berries | Lesson::Granary | Lesson::Scout | Lesson::Wood | Lesson::StoragePit | Lesson::Hunt => false,
-            Lesson::Age | Lesson::AgeEasy => u == UnitKind::Villager,
+            Lesson::Berries | Lesson::Granary | Lesson::Scout | Lesson::Wood | Lesson::StoragePit | Lesson::Hunt | Lesson::AgeEasy => false,
+            Lesson::Age => u == UnitKind::Villager,
             _ => true,
         }
     }
@@ -726,7 +726,8 @@ mod tests {
         Lesson::AgeEasy.setup(&mut w, &mut Rng::new(5));
         let p = PlayerId(1);
         assert_eq!(w.player(p).resources.food, 400.0);
-        assert!(Lesson::AgeEasy.allows_train(UnitKind::Villager) && !Lesson::AgeEasy.allows_train(UnitKind::Clubman));
+        assert!(!Lesson::AgeEasy.allows_train(UnitKind::Villager) && Lesson::Age.allows_train(UnitKind::Villager));
+        assert!(!Lesson::Age.allows_train(UnitKind::Clubman));
         let mut t = Track::default();
         Lesson::AgeEasy.track(&w, p, &mut t);
         let before = Lesson::AgeEasy.score(&w, p, &t).unwrap();
