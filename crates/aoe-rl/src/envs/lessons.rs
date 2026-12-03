@@ -44,8 +44,8 @@ pub enum Lesson {
     /// 15 minutes, up to 0.2 for the way there (food toward the 500, the two buildings).
     Age,
     /// The normal start with 500 food (the age's cost) and 250 wood, no unit trained (the food stays for the
-    /// age), no building but the Granary, Storage Pit and Barracks (the wood stays for the
-    /// two the age needs): reach the Tool Age in 4 minutes, `0.25 + 0.75·(1 − minutes / 4)`, else up to 0.2 for the way there.
+    /// age), no building but one each of the Granary, Storage Pit and Barracks (the wood
+    /// stays for the two the age needs): reach the Tool Age in 4 minutes, `0.25 + 0.75·(1 − minutes / 4)`, else up to 0.2 for the way there.
     AgeEasy,
     /// The normal start: what the economy holds after 8 minutes, stock plus 50 a villager,
     /// against the start (spending on what brings nothing back, such as houses nobody needs,
@@ -163,6 +163,12 @@ impl Lesson {
             Lesson::AgeEasy => matches!(k, UnitKind::Granary | UnitKind::StoragePit | UnitKind::Barracks),
             _ => true,
         }
+    }
+
+    /// At most this many buildings of kind `k` (foundations count): one of each in the easy
+    /// age lesson, so a second Granary cannot eat the wood the second building needs.
+    pub fn build_cap(self, _k: UnitKind) -> usize {
+        if self == Lesson::AgeEasy { 1 } else { usize::MAX }
     }
 
     /// Whether units may right-click Gaia's objects (gather, hunt): not while scouting, so
@@ -732,6 +738,7 @@ mod tests {
         assert!(!Lesson::AgeEasy.allows_train(UnitKind::Villager) && Lesson::Age.allows_train(UnitKind::Villager));
         assert!(!Lesson::Age.allows_train(UnitKind::Clubman));
         assert!(!Lesson::AgeEasy.allows_build(UnitKind::House) && Lesson::AgeEasy.allows_build(UnitKind::Granary));
+        assert_eq!(Lesson::AgeEasy.build_cap(UnitKind::Granary), 1);
         let mut t = Track::default();
         Lesson::AgeEasy.track(&w, p, &mut t);
         let before = Lesson::AgeEasy.score(&w, p, &t).unwrap();

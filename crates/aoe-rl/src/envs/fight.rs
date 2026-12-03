@@ -497,7 +497,7 @@ impl Side {
             let m = &mut self.build_masks[i];
             m.iter_mut().for_each(|x| *x = false);
             // Cheap checks first: the cell scan is the costly part.
-            if !afford || count(kind) >= build_cap(kind) || w.can_build(self.player, kind).is_err() {
+            if !afford || count(kind) >= build_cap(kind).min(self.lesson.build_cap(kind)) || w.can_build(self.player, kind).is_err() {
                 continue;
             }
             for c in 0..CELLS {
@@ -1552,6 +1552,41 @@ mod tests {
         let pos = pos.expect("a Granary placed");
         let near = bushes.iter().map(|b| b.distance(pos)).fold(f32::MAX, f32::min);
         assert!(near <= 3.0, "Granary at {pos}, {near:.1} tiles from the nearest bush");
+    }
+
+    /// In the easy age lesson, once the two buildings stand the TC is asked and may research
+    /// the Tool Age.
+    #[test]
+    fn the_tc_is_offered_the_tool_age_once_two_buildings_stand() {
+        let dat = test_dat();
+        let Some(dat) = dat.as_ref() else { return };
+        let mut w = start(3, Some(dat));
+        crate::envs::lessons::Lesson::AgeEasy.setup(&mut w, &mut Rng::new(3));
+        for s in 0..SIDES {
+            let p = side_player(s);
+            let tc = w.entities.iter().find(|e| e.owner == p && e.kind == UnitKind::TownCenter).unwrap().pos;
+            for (k, d) in [(UnitKind::Granary, 6.0), (UnitKind::StoragePit, -6.0)] {
+                let tile = ((tc.x + d) as i32, (tc.y + 5.0) as i32);
+                w.spawn_entity(p, k, Vec2::new(tile.0 as f32 + 1.5, tile.1 as f32 + 1.5), 0, 1.0, tile);
+            }
+        }
+        let mut g = Game::with_lesson(w, 3, Opponent::Policy, crate::envs::lessons::Lesson::AgeEasy);
+        // Tech 101: the Tool Age.
+        let tool = Some(research_verb(101));
+        let (mut o, mut m) = (vec![0.0; OBS], vec![false; MASK]);
+        let mut offered = false;
+        for _ in 0..300 {
+            if g.done {
+                break;
+            }
+            g.obs(&mut o, &mut m);
+            if let Some(v) = tool && m[v] {
+                offered = true;
+                break;
+            }
+            g.act(UnitAction { verb: Verb::Hold as usize, slot: 0, cell: 0 });
+        }
+        assert!(offered, "the Tool Age is offered to the TC");
     }
 
     #[test]
