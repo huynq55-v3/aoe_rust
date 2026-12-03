@@ -5,8 +5,11 @@
 //! - `--load PATH`: start from a saved model (`.bpk`).
 //! - `--fast-bonus B --fast-min M`: a win pays `1 + B·max(0, 1 − minutes/M)` (default 0.5, 60);
 //!   a loss stays −1.
-//! - `--res low|medium|high|default`: starting resources (default medium: 500 food, 500 wood,
-//!   250 stone, as the original's Medium setting).
+//! - `--res low|medium|high|default`: starting resources (default low: 200 food, 200 wood,
+//!   100 stone, as the original's Low setting).
+//! - `--lessons berries,wood,eco,full`: the curriculum (`envs::lessons`, default all four);
+//!   `--full F` the share of full games (default 0.3), the other lessons split the rest, a
+//!   lesson done well less often. `--lessons full` is the full game only.
 //! - `--eps E`: epsilon exploration on the verb head (default 0.05): a share E of the choice is
 //!   uniform over the legal verbs.
 //! - `--stream PORT`: live page on http://127.0.0.1:PORT/ (8 games, P1's view).
@@ -15,6 +18,7 @@
 
 use aoe_rl::entity_ppo::EntityPpo;
 use aoe_rl::envs::fight::{AsyncFightEnv, DIMS, N_VERBS, heads, verb_name};
+use aoe_rl::envs::lessons::{Curriculum, LESSONS, Lesson, N_LESSONS};
 use aoe_rl::ppo::PpoConfig;
 use aoe_rl::vecenv::Episode;
 use burn::module::Module;
@@ -35,7 +39,7 @@ fn main() {
     let seed: u64 = arg(&args, "--seed", 1);
     let cap_min: f32 = arg(&args, "--cap-min", 0.0);
     aoe_rl::envs::fight::CAP.store((cap_min * 60.0 * 30.0) as u64, std::sync::atomic::Ordering::Relaxed);
-    let res: String = arg(&args, "--res", "medium".to_string());
+    let res: String = arg(&args, "--res", "low".to_string());
     aoe_rl::envs::fight::RES_LEVEL.store(aoe_rl::envs::fight::parse_res(&res), std::sync::atomic::Ordering::Relaxed);
     println!("starting resources: {res}");
     let fast_bonus: f32 = arg(&args, "--fast-bonus", 0.5);
@@ -79,11 +83,19 @@ fn main() {
         println!("live page: http://127.0.0.1:{}/", hub.port());
         hub
     });
+    let lessons: String = arg(&args, "--lessons", "berries,wood,eco,full".to_string());
+    let mut on = [false; N_LESSONS];
+    for l in lessons.split(',') {
+        on[Lesson::parse(l.trim()).unwrap_or_else(|| panic!("--lessons: berries, wood, eco, full")).index()] = true;
+    }
+    let full_share: f32 = arg(&args, "--full", 0.3);
+    let curriculum = Curriculum::new(on, full_share);
+    println!("lessons: {}", LESSONS.iter().filter(|l| on[l.index()]).map(|l| l.name()).collect::<Vec<_>>().join(", "));
     let seeds: Vec<u64> = (1..=maps).collect();
-    let mut env = AsyncFightEnv::new(n_envs, seeds, bot, seed, dat, stream.clone());
+    let mut env = AsyncFightEnv::with_curriculum(n_envs, seeds, bot, seed, dat, stream.clone(), curriculum);
     let target = n_envs * ppo.cfg.n_steps;
     let mut csv = std::fs::File::create(&csv_out).unwrap();
-    writeln!(csv, "update,samples,secs,games,win50,loss50,draw50,len50,entropy,approx_kl,clip_frac,explained_var").unwrap();
+    writeln!(csv, "update,samples,secs,games,win50,loss50,draw50,len50,entropy,approx_kl,clip_frac,explained_var,berries,wood,eco").unwrap();
     let mut eps: Vec<Episode> = Vec::new();
     let t0 = Instant::now();
     let (mut samples, mut upd) = (0usize, 0usize);
@@ -99,21 +111,28 @@ fn main() {
         let frac = |f: &dyn Fn(&Episode) -> bool| last().filter(|e| f(e)).count() as f32 / k.max(1) as f32;
         let (win, loss, draw) = (frac(&|e| e.ret > 0.5), frac(&|e| e.ret < -0.5), frac(&|e| e.ret.abs() <= 0.5));
         let len = last().map(|e| e.len as f32).sum::<f32>() / k.max(1) as f32 / 60.0;
+        let (lesson_avg, lesson_report) = {
+            let c = env.curriculum.lock().unwrap();
+            (c.avg, c.report())
+        };
         writeln!(
             csv,
-            "{upd},{samples},{:.0},{},{win:.3},{loss:.3},{draw:.3},{len:.2},{:.4},{:.5},{:.4},{:.4}",
+            "{upd},{samples},{:.0},{},{win:.3},{loss:.3},{draw:.3},{len:.2},{:.4},{:.5},{:.4},{:.4},{:.3},{:.3},{:.3}",
             t0.elapsed().as_secs_f64(),
             eps.len(),
             st.entropy,
             st.approx_kl,
             st.clip_frac,
-            st.explained_var
+            st.explained_var,
+            lesson_avg[0],
+            lesson_avg[1],
+            lesson_avg[2]
         )
         .unwrap();
         csv.flush().ok();
         if let Some(h) = &stream {
             h.push_metrics(upd, samples, t0.elapsed().as_secs_f64(), eps.len(), win - loss, win, st.entropy, st.approx_kl, st.clip_frac, st.explained_var, false);
-            h.push_status("PPO", t0.elapsed().as_secs_f64(), &format!("upd {upd} | {samples} samples | {} games | win {win:.2} loss {loss:.2} draw {draw:.2}", eps.len()));
+            h.push_status("PPO", t0.elapsed().as_secs_f64(), &format!("upd {upd} | {samples} samples | {} full games | win {win:.2} loss {loss:.2} draw {draw:.2} | {lesson_report}", eps.len()));
         }
         if upd == 1 || upd % 5 == 0 {
             let v = env.take_verbs();
@@ -132,6 +151,7 @@ fn main() {
                 cs.infer_items as f64 / cs.infer_calls.max(1) as f64,
                 mix.join(", ")
             );
+            println!("         bài tập: {lesson_report}");
         }
         if let Err(e) = Module::save_file(ppo.model().clone(), &model_out) {
             eprintln!("model not saved: {e:?}");

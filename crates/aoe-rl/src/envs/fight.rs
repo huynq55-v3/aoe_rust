@@ -8,7 +8,7 @@
 //!
 //! The policy commands each unit on its own (`docs/RL_DESIGN.md` §7.0g): `Hold`, `Move` to a
 //! cell, `Click` (right-click) an entity of the list, build any building of `BUILD_KINDS` on a
-//! cell, hunt gazelles (the existing script), or `Keep` the current job; a building trains any
+//! cell, hunt gazelles (the existing script; off for now, `GAZELLE_SCRIPT`), or `Keep` the current job; a building trains any
 //! unit of `TRAIN_KINDS` or researches any tech of `TECHS` (ages included) the engine allows
 //! there. A unit is asked when it goes idle, after a drop-off, when hit, on a timer, and a
 //! building when its queue is empty. The actor sees only its side's
@@ -16,6 +16,7 @@
 
 use crate::entity_ppo::{Dims, EntityPpo, EntityRollout, F_VALID, Heads, UnitAction};
 use crate::envs::hunt::as_player;
+use crate::envs::lessons::{Curriculum, Lesson, N_LESSONS};
 use crate::rng::Rng;
 use crate::skills::build::{has_spot_for_building, spot_for_building};
 use crate::skills::gazelle::{GazelleHunt, HuntWay, herd};
@@ -70,7 +71,8 @@ pub const CELLS: usize = G * G;
 pub const GC: usize = 8;
 /// Scalars: 24 base, the age (one-hot), the techs of `TECHS` done.
 pub const S: usize = 24 + 4 + TECHS.len();
-pub const P: usize = 4;
+/// Privileged (critic only): networths, enemy army, the lesson and the time left in it.
+pub const P: usize = 4 + N_LESSONS + 1;
 
 /// The fixed verbs; builds, trains and researches follow at `BUILD_BASE`, `TRAIN_BASE`,
 /// `RESEARCH_BASE`.
@@ -236,10 +238,13 @@ const PROD_AGAIN: u64 = 30;
 const BUILD_MASK_EVERY: u64 = 60;
 /// Gazelles hunted only within this many tiles of a meat drop.
 const GAZELLE_FAR: f32 = 32.0;
+/// Whether the policy may hand a villager to the gazelle hunt script (`Verb::Gazelle`).
+/// Off for now: villagers hunt only by right-clicking prey themselves.
+const GAZELLE_SCRIPT: bool = false;
 
 /// Starting resources of every game: 0 the engine default, 1 low, 2 medium, 3 high
 /// (`train_fight --res low|medium|high|default`).
-pub static RES_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+pub static RES_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
 /// Parses `--res`.
 pub fn parse_res(s: &str) -> u8 {
@@ -359,6 +364,8 @@ pub struct Side {
     last: Option<f32>,
     /// +1 win, −1 loss, 0 draw, once the game is over.
     pub result: Option<f32>,
+    /// What this game is (a lesson or the full game).
+    pub lesson: Lesson,
     pub steps: u32,
     pub verb_hist: [u32; N_VERBS],
     /// Questions opened per reason (idle, re-ask, production) and dropped for lack of choice.
@@ -384,6 +391,7 @@ impl Side {
             build_masks_at: None,
             last: None,
             result: None,
+            lesson: Lesson::Full,
             steps: 0,
             verb_hist: [0; N_VERBS],
             why_hist: [0; 4],
@@ -582,8 +590,10 @@ impl Side {
                         m[off..off + CELLS].copy_from_slice(&self.build_masks[i]);
                         m[BUILD_BASE + i] = self.build_masks[i].iter().any(|&x| x);
                     }
-                    let (r, h) = self.gazelle_option();
-                    m[Verb::Gazelle as usize] = r.is_some() || h.is_some();
+                    if GAZELLE_SCRIPT {
+                        let (r, h) = self.gazelle_option();
+                        m[Verb::Gazelle as usize] = r.is_some() || h.is_some();
+                    }
                 }
             }
             UnitKind::Artifact => {
@@ -593,6 +603,17 @@ impl Side {
                 m[mv..mv + CELLS].iter_mut().for_each(|x| *x = true);
             }
             _ => return None,
+        }
+        // What the lesson leaves out (the berries lesson: no building but a Granary, no unit).
+        for (i, &k) in BUILD_KINDS.iter().enumerate() {
+            if !self.lesson.allows_build(k) {
+                m[BUILD_BASE + i] = false;
+                let off = N_VERBS + K + (i + 1) * CELLS;
+                m[off..off + CELLS].iter_mut().for_each(|x| *x = false);
+            }
+        }
+        if !self.lesson.allows_train() {
+            m[TRAIN_BASE..TRAIN_BASE + TRAIN_KINDS.len()].iter_mut().for_each(|x| *x = false);
         }
         let choices = m[..N_VERBS].iter().filter(|&&x| x).count();
         (choices > 1).then_some(m)
@@ -662,7 +683,12 @@ impl Side {
         let enemy = side_player(1 - (self.player.0 as usize - 1));
         let (nw_me, nw_en) = (networth(w, self.player), networth(w, enemy));
         let army = w.entities.iter().filter(|e| e.owner == enemy && e.kind == UnitKind::Clubman && !e.is_dying()).count();
-        o[S..S + P].copy_from_slice(&[nw_me / 2000.0, nw_en / 2000.0, (nw_me - nw_en) / 2000.0, army as f32 / 30.0]);
+        o[S..S + 4].copy_from_slice(&[nw_me / 2000.0, nw_en / 2000.0, (nw_me - nw_en) / 2000.0, army as f32 / 30.0]);
+        o[S + 4 + self.lesson.index()] = 1.0;
+        let len = self.lesson.ticks();
+        if len > 0 {
+            o[S + 4 + N_LESSONS] = len.saturating_sub(w.tick) as f32 / len as f32;
+        }
         let (mw, mh) = (w.map.width as f32, w.map.height as f32);
         for (j, s) in slots.iter().enumerate() {
             let row = &mut o[S + P + j * F..S + P + (j + 1) * F];
@@ -802,6 +828,10 @@ impl Side {
     }
 
     fn phi(&self, w: &World) -> f32 {
+        // A lesson pays its outcome as it comes in (the total is the final score).
+        if let Some(sc) = self.lesson.score(w, self.player) {
+            return sc;
+        }
         let enemy = side_player(1 - (self.player.0 as usize - 1));
         let vils = |p: PlayerId| w.entities.iter().filter(|e| e.owner == p && e.kind == UnitKind::Villager && !e.is_dying() && e.hp > 0.0).count() as f32;
         NW_SHAPE * (networth(w, self.player) - networth(w, enemy)) / 1000.0
@@ -839,6 +869,7 @@ pub struct Game {
     bot: Option<ScriptedAi>,
     pub cur: usize,
     pub done: bool,
+    pub lesson: Lesson,
     /// Seconds spent in: questions, world step, beliefs, gazelle hunts, events, obs, answers.
     pub prof: [f64; 7],
     stream: Option<(Arc<StreamHub>, usize, u64)>,
@@ -873,10 +904,21 @@ fn job_label(w: &World, e: &Entity) -> &'static str {
 
 impl Game {
     pub fn new(w: World, seed: u64, opp: Opponent) -> Self {
+        Self::with_lesson(w, seed, opp, Lesson::Full)
+    }
+
+    /// A game of `lesson`, whose start `w` already is (`Lesson::setup`).
+    pub fn with_lesson(w: World, seed: u64, opp: Opponent, lesson: Lesson) -> Self {
         let n = if opp == Opponent::Policy { SIDES } else { 1 };
-        let sides = (0..n).map(|s| as_player(side_player(s), || Side::new(&w, s))).collect();
+        let sides = (0..n)
+            .map(|s| {
+                let mut side = as_player(side_player(s), || Side::new(&w, s));
+                side.lesson = lesson;
+                side
+            })
+            .collect();
         let bot = (opp == Opponent::Bot).then(|| ScriptedAi::new(side_player(1)));
-        let mut g = Game { w, seed, sides, bot, cur: 0, done: false, prof: [0.0; 7], stream: None, log: Vec::new(), rec: None };
+        let mut g = Game { w, seed, sides, bot, cur: 0, done: false, lesson, prof: [0.0; 7], stream: None, log: Vec::new(), rec: None };
         g.rec = Some(aoe_core::Replay::new(0, g.w.config.clone()));
         g.run();
         g
@@ -959,7 +1001,8 @@ impl Game {
                     prof[4] += t2.elapsed().as_secs_f64();
                 });
             }
-            if self.w.winner.is_none() && self.w.tick % 30 == 0 {
+            let lesson_len = self.lesson.ticks();
+            if lesson_len == 0 && self.w.winner.is_none() && self.w.tick % 30 == 0 {
                 let (a, b) = (side_player(0), side_player(1));
                 match (hopeless(&self.w, a), hopeless(&self.w, b)) {
                     (true, false) => self.w.winner = Some(b),
@@ -968,9 +1011,12 @@ impl Game {
                     _ => {}
                 }
             }
-            let over = self.w.winner.is_some() || capped(self.w.tick);
+            let over = if lesson_len > 0 { self.w.tick >= lesson_len } else { self.w.winner.is_some() || capped(self.w.tick) };
             if self.stream.is_some() && (self.w.tick % 30 == 0 || over) {
-                if over {
+                if over && lesson_len > 0 {
+                    let sc: Vec<String> = (0..SIDES).filter_map(|s| self.lesson.score(&self.w, side_player(s))).map(|x| format!("{x:.2}")).collect();
+                    self.log.push(format!("hết bài {}: điểm {}", self.lesson.name(), sc.join(" / ")));
+                } else if over {
                     let t = self.w.tick / 30;
                     self.log.push(match self.w.winner {
                         Some(p) if p.0 == 0 => format!("{}:{:02} hòa (cả hai hết đường)", t / 60, t % 60),
@@ -982,6 +1028,7 @@ impl Game {
             }
             if over && let (Some(mut r), Some((hub, env, _))) = (self.rec.take(), &self.stream) {
                 r.note = match self.w.winner {
+                    _ if lesson_len > 0 => format!("bài {}", self.lesson.name()),
                     Some(p) if p.0 == 0 => "hòa (cả hai hết đường)".to_string(),
                     Some(p) => format!("phe {} thắng", p.0),
                     None => "hòa (hết giờ)".to_string(),
@@ -990,6 +1037,11 @@ impl Game {
             }
             if over {
                 for side in &mut self.sides {
+                    if let Some(sc) = self.lesson.score(&self.w, side.player) {
+                        side.result = Some(sc);
+                        side.q = None;
+                        continue;
+                    }
                     side.result = Some(match self.w.winner {
                         Some(p) if p == side.player => win_reward(self.w.tick),
                         Some(p) if p.0 == 0 => 0.0,
@@ -1047,7 +1099,7 @@ pub struct CollectStats {
 
 enum Msg {
     Ask { env: usize, side: usize, obs: Vec<f32>, mask: Vec<bool>, rew: Option<f32> },
-    End { env: usize, side: usize, rew: f32, ep: Episode, verbs: [u32; N_VERBS] },
+    End { env: usize, side: usize, rew: f32, ep: Episode, verbs: [u32; N_VERBS], lesson: Lesson },
 }
 
 struct Open {
@@ -1099,11 +1151,29 @@ pub struct AsyncFightEnv {
     workers: Vec<JoinHandle<()>>,
     /// Verb counts of the episodes finished since the last `take_verbs`.
     verbs: [u64; N_VERBS],
+    /// Which lesson each new game plays, and how each lesson goes.
+    pub curriculum: Arc<std::sync::Mutex<Curriculum>>,
 }
 
 impl AsyncFightEnv {
     /// Each game plays the bot as side 2 with probability `bot_frac`, else the policy plays both.
     pub fn new(n_envs: usize, seeds: Vec<u64>, bot_frac: f32, seed: u64, dat: Option<aoe_assets::DatFile>, stream: Option<Arc<StreamHub>>) -> Self {
+        let mut on = [false; N_LESSONS];
+        on[Lesson::Full.index()] = true;
+        Self::with_curriculum(n_envs, seeds, bot_frac, seed, dat, stream, Curriculum::new(on, 1.0))
+    }
+
+    /// Games drawn from `curriculum` (the bot only ever plays full games).
+    pub fn with_curriculum(
+        n_envs: usize,
+        seeds: Vec<u64>,
+        bot_frac: f32,
+        seed: u64,
+        dat: Option<aoe_assets::DatFile>,
+        stream: Option<Arc<StreamHub>>,
+        curriculum: Curriculum,
+    ) -> Self {
+        let curriculum = Arc::new(std::sync::Mutex::new(curriculum));
         let mut uniq = seeds.clone();
         uniq.sort_unstable();
         uniq.dedup();
@@ -1118,6 +1188,7 @@ impl AsyncFightEnv {
             let req = req_tx.clone();
             let templates = Arc::clone(&templates);
             let seeds = Arc::clone(&seeds);
+            let cur = Arc::clone(&curriculum);
             let wseed = seed.wrapping_add((env as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let hub = (env < crate::stream::STREAM_ENVS).then(|| stream.clone()).flatten();
             workers.push(std::thread::spawn(move || {
@@ -1125,8 +1196,11 @@ impl AsyncFightEnv {
                 let mut game_id = 0u64;
                 let mut new_game = |rng: &mut Rng| {
                     let s = seeds[rng.below(seeds.len())];
-                    let opp = if rng.f32() < bot_frac { Opponent::Bot } else { Opponent::Policy };
-                    let mut g = Game::new(templates[&s].clone(), s, opp);
+                    let lesson = cur.lock().unwrap().pick(rng);
+                    let opp = if lesson == Lesson::Full && rng.f32() < bot_frac { Opponent::Bot } else { Opponent::Policy };
+                    let mut w = templates[&s].clone();
+                    lesson.setup(&mut w, rng);
+                    let mut g = Game::with_lesson(w, s, opp, lesson);
                     if let Some(h) = &hub {
                         game_id += 1;
                         g.attach_stream(Arc::clone(h), env, game_id);
@@ -1138,7 +1212,7 @@ impl AsyncFightEnv {
                     if g.done {
                         for s in 0..g.sides.len() {
                             let rew = g.end_reward(s);
-                            let msg = Msg::End { env, side: s, rew, ep: g.episode(s), verbs: g.sides[s].verb_hist };
+                            let msg = Msg::End { env, side: s, rew, ep: g.episode(s), verbs: g.sides[s].verb_hist, lesson: g.lesson };
                             if req.send(msg).is_err() {
                                 return;
                             }
@@ -1159,7 +1233,7 @@ impl AsyncFightEnv {
                 }
             }));
         }
-        let mut me = Self { n_envs, tx, rx, held: Vec::new(), open: (0..n_envs * SIDES).map(|_| None).collect(), workers, verbs: [0; N_VERBS] };
+        let mut me = Self { n_envs, tx, rx, held: Vec::new(), open: (0..n_envs * SIDES).map(|_| None).collect(), workers, verbs: [0; N_VERBS], curriculum };
         while me.held.len() < n_envs {
             if let Msg::Ask { env, side, obs, mask, .. } = me.rx.recv().expect("fight worker failed at startup") {
                 me.held.push(Ask { env, side, obs, mask });
@@ -1181,7 +1255,7 @@ impl AsyncFightEnv {
                 }
                 Some(Ask { env, side, obs, mask })
             }
-            Msg::End { env, side, rew, ep, verbs } => {
+            Msg::End { env, side, rew, ep, verbs, lesson } => {
                 if let Some(o) = self.open[env * SIDES + side].take() {
                     buf[env * SIDES + side].push(o, rew, true);
                     *n += 1;
@@ -1189,7 +1263,10 @@ impl AsyncFightEnv {
                 for (a, b) in self.verbs.iter_mut().zip(verbs) {
                     *a += b as u64;
                 }
-                eps.push(ep);
+                self.curriculum.lock().unwrap().record(lesson, ep.ret);
+                if lesson == Lesson::Full {
+                    eps.push(ep);
+                }
                 None
             }
         }

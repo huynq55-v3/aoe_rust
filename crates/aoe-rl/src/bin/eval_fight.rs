@@ -2,7 +2,7 @@
 //! line per minute per side (villagers, soldiers, buildings, stock, kills), then how it ended.
 //!
 //!   PLAN_NET=target/plan_net.bpk PLAN_TOPK=5 cargo run --release -p aoe-rl --bin eval_fight -- \
-//!       [--n 6] [--maps 64] [--model target/fight_model.bpk] [--eps 0] [--max-min 60] [--res medium]
+//!       [--n 6] [--maps 64] [--model target/fight_model.bpk] [--eps 0] [--max-min 60] [--res low]
 
 use aoe_core::{PlayerId, UnitKind, World};
 use aoe_rl::entity_ppo::EntityPpo;
@@ -44,7 +44,7 @@ fn main() {
     let maps: u64 = arg(&args, "--maps", 64);
     let eps: f32 = arg(&args, "--eps", 0.0);
     let max_min: u64 = arg(&args, "--max-min", 60);
-    let res: String = arg(&args, "--res", "medium".to_string());
+    let res: String = arg(&args, "--res", "low".to_string());
     aoe_rl::envs::fight::RES_LEVEL.store(aoe_rl::envs::fight::parse_res(&res), std::sync::atomic::Ordering::Relaxed);
     println!("starting resources: {res}");
     let model: String = arg(&args, "--model", "target/fight_model.bpk".to_string());

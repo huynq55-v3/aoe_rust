@@ -6,3 +6,4 @@ pub mod hunt_one;
 pub mod hunt_group;
 pub mod age_up;
 pub mod fight;
+pub mod lessons;
