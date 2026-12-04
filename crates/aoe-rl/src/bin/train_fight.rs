@@ -1,4 +1,4 @@
-//! PPO for `ĐánhNhau1` (`envs::fight`): two Shang sides, every age open, kill everything to win.
+//! PPO for `ĐánhNhau1` (`envs::fight`): two Palmyra sides, every age open, kill everything to win.
 //!
 //! `cargo run --release -p aoe-rl --bin train_fight -- --minutes 600 --envs 16 --bot 0.5`
 //! - `--bot F`: share of games against the engine's `ScriptedAi` (the rest is self-play).
@@ -10,6 +10,16 @@
 //! - `--lessons berries,granary,scout,wood,bs,herd,hunt_easy,hunt,elephant,farm,farm_age,farm_full,eco,full`: the curriculum (`envs::lessons`, this by default; the age lessons `age_easy,age_mid,age`, which pay for the age itself, are left out);
 //!   `--full F` the share of full games (default 0.3), the other lessons split the rest, a
 //!   lesson done well less often. `--lessons full` is the full game only.
+//! - `--cap-min N`: a full game ends as a draw (result 0) after N game minutes (default 0:
+//!   no cap, it lasts until a side is defeated or has no way left).
+//! - `--gather W`: full-game economy reward per 100 resources brought home more than the
+//!   enemy (default 0.05; 0 = only the result), kept, not paid back at the end.
+//! - `--gather-vs-enemy 0|1`: the economy reward less the enemy's gathering (1, default:
+//!   zero-sum) or own gathering only (0: the economy stage, the sides do not fight yet).
+//! - `--win W`: weight of the full game's result in the reward (default 1; 0: economy only).
+//!   The win/loss statistics are not scaled.
+//! - `--gamma G`: discount per decision (default 0.997, ~330 decisions, a few game minutes):
+//!   with the economy reward kept and G = 1, dragging a game on would pay more than winning.
 //! - `--eval-every MIN` (default 10, 0 = off), `--eval-n N` (default 20): every MIN minutes,
 //!   N games of each placement lesson on (`bg`, `bs`) with the build cell the most likely
 //!   one, on a thread of their own (`envs::lesson_eval`); printed and written to
@@ -25,7 +35,7 @@
 //! CSV log (`--csv-out`, default `target/train_fight.csv`).
 
 use aoe_rl::entity_ppo::EntityPpo;
-use aoe_rl::envs::fight::{AsyncFightEnv, DIMS, N_VERBS, heads, verb_name};
+use aoe_rl::envs::fight::{AsyncFightEnv, DIMS, N_VERBS, STEP_BASE, Verb, heads, verb_name};
 use aoe_rl::envs::lessons::{Curriculum, LESSONS, Lesson, N_LESSONS};
 use aoe_rl::ppo::PpoConfig;
 use aoe_rl::vecenv::Episode;
@@ -45,8 +55,6 @@ fn main() {
     let maps: u64 = arg(&args, "--maps", 64);
     let bot: f32 = arg(&args, "--bot", 0.5);
     let seed: u64 = arg(&args, "--seed", 1);
-    let cap_min: f32 = arg(&args, "--cap-min", 0.0);
-    aoe_rl::envs::fight::CAP.store((cap_min * 60.0 * 30.0) as u64, std::sync::atomic::Ordering::Relaxed);
     let res: String = arg(&args, "--res", "low".to_string());
     aoe_rl::envs::fight::RES_LEVEL.store(aoe_rl::envs::fight::parse_res(&res), std::sync::atomic::Ordering::Relaxed);
     println!("starting resources: {res}");
@@ -54,7 +62,19 @@ fn main() {
     let fast_min: f32 = arg(&args, "--fast-min", 60.0);
     aoe_rl::envs::fight::FAST_BONUS.store(fast_bonus.to_bits(), std::sync::atomic::Ordering::Relaxed);
     aoe_rl::envs::fight::FAST_REF_TICKS.store((fast_min * 60.0 * 30.0) as u64, std::sync::atomic::Ordering::Relaxed);
-    println!("win reward 1 + {fast_bonus} × max(0, 1 − minutes / {fast_min}); loss −1");
+    let cap_min: f32 = arg(&args, "--cap-min", 0.0);
+    aoe_rl::envs::fight::CAP.store((cap_min * 60.0 * 30.0) as u64, std::sync::atomic::Ordering::Relaxed);
+    if cap_min > 0.0 {
+        println!("full games end as a draw after {cap_min} min");
+    }
+    let gather: f32 = arg(&args, "--gather", 0.05);
+    aoe_rl::envs::fight::GATHER_SHAPE.store(gather.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    let vs_enemy = arg(&args, "--gather-vs-enemy", 1u8) != 0;
+    aoe_rl::envs::fight::GATHER_VS_ENEMY.store(vs_enemy, std::sync::atomic::Ordering::Relaxed);
+    println!("economy reward {gather} per 100 resources brought home{}", if vs_enemy { " (less the enemy's)" } else { " (own only)" });
+    let win_w: f32 = arg(&args, "--win", 1.0);
+    aoe_rl::envs::fight::WIN_WEIGHT.store(win_w.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    println!("result × {win_w}: win 1 + {fast_bonus} × max(0, 1 − minutes / {fast_min}), loss −1");
     let model_out: String = arg(&args, "--model-out", "target/fight_model".to_string());
     let csv_out: String = arg(&args, "--csv-out", "target/train_fight.csv".to_string());
     let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("AOE1/data2/empires.dat");
@@ -67,24 +87,34 @@ fn main() {
         epochs: 3,
         minibatch: arg(&args, "--minibatch", 256),
         lr: arg(&args, "--lr", 3e-4),
-        gamma: 1.0,
+        gamma: arg(&args, "--gamma", 0.997f32),
         lam: arg(&args, "--lam", 0.98f32),
         ent_coef: arg(&args, "--ent", 0.01f32),
         hidden: 128,
         ..Default::default()
     };
+    println!("gamma {}, lambda {}", cfg.gamma, cfg.lam);
     let mut ppo = EntityPpo::new(cfg, DIMS, heads(), Device::flex());
     ppo.eps = arg(&args, "--eps", 0.05f32);
+    ppo.kl_coef = arg(&args, "--kl-coef", 0.0f32);
+    let value_warmup: usize = arg(&args, "--value-warmup", 0);
     println!("epsilon (verb head) {}", ppo.eps);
+    let mut loaded = false;
     if let Some(i) = args.iter().position(|a| a == "--load") {
         let p = args[i + 1].trim_end_matches(".bpk").to_string();
+        if p == model_out.trim_end_matches(".bpk") {
+            println!("WARNING: --load and --model-out both point to {p}; updates will overwrite it!");
+        }
         aoe_rl::envs::fight::load_model(&mut ppo, &p);
+        loaded = true;
         println!("loaded {p}");
     }
+    let has_demos = args.iter().any(|a| a == "--demos");
     if let Some(i) = args.iter().position(|a| a == "--demos") {
         let dir = args.get(i + 1).cloned().unwrap_or_else(|| "demos/played".to_string());
         let bc_epochs: usize = arg(&args, "--bc-epochs", 5);
-        println!("học bắt chước từ {dir}:");
+        let bc_click_weight: f32 = arg(&args, "--bc-click-weight", 4.0f32);
+        println!("học bắt chước từ {dir} (click weight {bc_click_weight}):");
         let d = aoe_rl::envs::fight::load_demos(&dir, dat.as_ref());
         let kinds: Vec<String> = d.kinds.iter().map(|(k, n)| format!("{k} {n}")).collect();
         println!("tổng {} mẫu | {}", d.act.len(), kinds.join(", "));
@@ -93,9 +123,22 @@ fn main() {
             return;
         }
         if !d.act.is_empty() {
+            let mut verb_weights = vec![1.0f32; N_VERBS];
+            verb_weights[Verb::Click as usize] = bc_click_weight;
+            let fmt_grp = |h: usize, t: usize| if t == 0 { "-".to_string() } else { format!("{:.0}%", h as f32 / t as f32 * 100.0) };
             for e in 0..bc_epochs {
-                let acc = ppo.bc_update(&d.obs, &d.mask, &d.act, &d.ret, 1);
-                println!("  lượt {}: đoán đúng lệnh {:.0}%", e + 1, acc * 100.0);
+                let (acc, per_verb) = ppo.bc_update(&d.obs, &d.mask, &d.act, &d.ret, &verb_weights, 1);
+                let (sh, st) = per_verb[STEP_BASE..N_VERBS].iter().fold((0usize, 0usize), |a, &(h, t)| (a.0 + h, a.1 + t));
+                let (ch, ct) = per_verb[Verb::Click as usize];
+                let (kh, kt) = per_verb[Verb::Keep as usize];
+                println!(
+                    "  lượt {}: đoán đúng lệnh {:.0}% (bước {}, click {}, giữ việc {})",
+                    e + 1,
+                    acc * 100.0,
+                    fmt_grp(sh, st),
+                    fmt_grp(ch, ct),
+                    fmt_grp(kh, kt),
+                );
             }
         }
         if args.iter().any(|a| a == "--bc-only") {
@@ -103,6 +146,13 @@ fn main() {
             println!("đã lưu {model_out}");
             return;
         }
+    }
+    if (loaded || has_demos) && ppo.kl_coef > 0.0 {
+        ppo.freeze_reference();
+        println!("kl anchor enabled: kl_coef = {}", ppo.kl_coef);
+    }
+    if value_warmup > 0 {
+        println!("value warmup: {value_warmup} updates");
     }
     let min_batch: usize = arg(&args, "--min-batch", (n_envs / 2).clamp(1, 8));
     let wait_us: u64 = arg(&args, "--batch-wait-us", 1500);
@@ -141,13 +191,18 @@ fn main() {
     let target = n_envs * ppo.cfg.n_steps;
     let mut csv = std::fs::File::create(&csv_out).unwrap();
     let lesson_cols: Vec<String> = LESSONS.iter().filter(|l| **l != Lesson::Full).map(|l| format!("{l:?}").to_lowercase()).collect();
-    writeln!(csv, "update,samples,secs,games,win50,loss50,draw50,len50,entropy,approx_kl,clip_frac,explained_var,{}", lesson_cols.join(",")).unwrap();
+    writeln!(csv, "update,samples,secs,games,win50,loss50,draw50,len50,bot_games,bot_wins,gathered10,vils10,entropy,approx_kl,clip_frac,explained_var,{}", lesson_cols.join(",")).unwrap();
     let mut eps: Vec<Episode> = Vec::new();
     let t0 = Instant::now();
     let (mut samples, mut upd) = (0usize, 0usize);
     while t0.elapsed().as_secs_f64() < minutes * 60.0 {
         let (r, cs) = env.collect(&mut ppo, target, min_batch, wait_us, &mut eps);
         samples += r.rew.len();
+        let was_warmup = ppo.value_only;
+        ppo.value_only = upd < value_warmup;
+        if was_warmup && !ppo.value_only {
+            println!("value warmup finished at update {upd}");
+        }
         let t = Instant::now();
         let st = ppo.update(&r);
         let ppo_s = t.elapsed().as_secs_f64();
@@ -157,13 +212,14 @@ fn main() {
         let frac = |f: &dyn Fn(&Episode) -> bool| last().filter(|e| f(e)).count() as f32 / k.max(1) as f32;
         let (win, loss, draw) = (frac(&|e| e.ret > 0.5), frac(&|e| e.ret < -0.5), frac(&|e| e.ret.abs() <= 0.5));
         let len = last().map(|e| e.len as f32).sum::<f32>() / k.max(1) as f32 / 60.0;
+        let (bot_n, bot_w, g10, v10) = env.full_report();
         let (lesson_avg, lesson_report) = {
             let c = env.curriculum.lock().unwrap();
             (c.avg, c.report())
         };
         writeln!(
             csv,
-            "{upd},{samples},{:.0},{},{win:.3},{loss:.3},{draw:.3},{len:.2},{:.4},{:.5},{:.4},{:.4},{}",
+            "{upd},{samples},{:.0},{},{win:.3},{loss:.3},{draw:.3},{len:.2},{bot_n},{bot_w},{g10:.0},{v10:.1},{:.4},{:.5},{:.4},{:.4},{}",
             t0.elapsed().as_secs_f64(),
             eps.len(),
             st.entropy,
@@ -196,6 +252,7 @@ fn main() {
                 mix.join(", ")
             );
             println!("         bài tập: {lesson_report}");
+            println!("         ván đủ: thắng bot {bot_w}/{bot_n} | phút 10: khai thác {g10:.0}, dân {v10:.1}");
         }
         if eval_job.as_ref().is_some_and(|j| j.0.is_finished()) {
             let (job, at) = eval_job.take().unwrap();

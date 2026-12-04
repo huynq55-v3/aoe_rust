@@ -12,11 +12,14 @@ use std::collections::VecDeque;
 pub enum Follow {
     Off,
     Both,
+    #[cfg_attr(not(test), allow(dead_code))]
     P1,
+    #[cfg_attr(not(test), allow(dead_code))]
     P2,
 }
 
 impl Follow {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn next(self) -> Self {
         match self {
             Follow::Both => Follow::P1,
@@ -26,6 +29,7 @@ impl Follow {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn label(self) -> &'static str {
         match self {
             Follow::Off => "tắt",
@@ -102,13 +106,27 @@ impl Director {
         self.released = None;
     }
 
-    pub fn cycle(&mut self) {
-        self.follow = self.follow.next();
+    pub fn is_on(&self) -> bool {
+        self.follow != Follow::Off
+    }
+
+    pub fn set_follow(&mut self, follow: Follow) {
+        self.follow = follow;
         if self.follow == Follow::Off {
             self.queue.clear();
             self.cur = None;
+            self.after.clear();
             self.held = None;
         }
+    }
+
+    pub fn toggle(&mut self) {
+        self.set_follow(if self.is_on() { Follow::Off } else { Follow::Both });
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn cycle(&mut self) {
+        self.set_follow(self.follow.next());
     }
 
     /// Whether the game should wait before playing `cmds` (the commands of `tick`): true
@@ -299,5 +317,33 @@ mod tests {
         let step = (PlayerId(1), Command::Move { units: vec![vil(PlayerId(1))], target: w.entity(vil(PlayerId(1))).unwrap().pos + Vec2::new(1.5, 0.0) });
         let mut d = Director::new(true);
         assert!(!d.hold(&w, 3, &[step]));
+    }
+
+    #[test]
+    fn toggle_switches_between_both_and_off() {
+        let w = World::new(aoe_core::GameConfig::default(), None);
+        let vil = |p: PlayerId| w.entities.iter().find(|e| e.owner == p && e.kind == UnitKind::Villager).map(|e| e.id).unwrap();
+        let mv = |p: PlayerId| (p, Command::Move { units: vec![vil(p)], target: w.entity(vil(p)).unwrap().pos + Vec2::new(6.0, 0.0) });
+
+        let mut d = Director::new(true);
+        assert!(d.is_on());
+        assert_eq!(d.follow, Follow::Both);
+        assert!(d.hold(&w, 5, &[mv(PlayerId(1)), mv(PlayerId(2))]));
+        d.update(0.9);
+        assert!(d.cur.is_some());
+
+        d.toggle();
+        assert!(!d.is_on());
+        assert_eq!(d.follow, Follow::Off);
+        assert!(d.cur.is_none());
+        assert!(d.ghosts().is_empty());
+        assert!(!d.hold(&w, 6, &[mv(PlayerId(1))]));
+        assert!(!d.hold(&w, 6, &[mv(PlayerId(2))]));
+
+        d.toggle();
+        assert!(d.is_on());
+        assert_eq!(d.follow, Follow::Both);
+        assert!(d.hold(&w, 7, &[mv(PlayerId(1))]));
+        assert!(d.hold(&w, 8, &[mv(PlayerId(2))]));
     }
 }

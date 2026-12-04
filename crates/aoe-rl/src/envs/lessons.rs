@@ -905,11 +905,13 @@ pub struct Curriculum {
     /// Recent score (exponential average) and games played, per lesson.
     pub avg: [f32; N_LESSONS],
     pub games: [u64; N_LESSONS],
+    /// Games currently in flight per lesson (keeps active envs balanced across lessons).
+    pub running: [usize; N_LESSONS],
 }
 
 impl Curriculum {
     pub fn new(on: [bool; N_LESSONS], full_share: f32) -> Self {
-        Curriculum { on, full_share, avg: [0.0; N_LESSONS], games: [0; N_LESSONS] }
+        Curriculum { on, full_share, avg: [0.0; N_LESSONS], games: [0; N_LESSONS], running: [0; N_LESSONS] }
     }
 
     pub fn record(&mut self, l: Lesson, score: f32) {
@@ -948,6 +950,28 @@ impl Curriculum {
             u -= x;
         }
         *LESSONS.iter().rev().find(|l| self.on[l.index()]).unwrap_or(&Lesson::Full)
+    }
+
+    /// Picks the lesson with the largest deficit relative to [`Self::probs`] among active
+    /// envs and increments [`Self::running`].
+    pub fn start_game(&mut self, rng: &mut Rng) -> Lesson {
+        let p = self.probs();
+        let total = (self.running.iter().sum::<usize>() + 1) as f32;
+        let chosen = (0..N_LESSONS)
+            .filter(|&i| self.on[i] && p[i] > 0.0)
+            .max_by(|&a, &b| {
+                let da = p[a] * total - self.running[a] as f32 + rng.range(0.0, 1e-3);
+                let db = p[b] * total - self.running[b] as f32 + rng.range(0.0, 1e-3);
+                da.total_cmp(&db)
+            })
+            .unwrap_or_else(|| LESSONS.iter().rev().find(|l| self.on[l.index()]).map_or(Lesson::Full.index(), |l| l.index()));
+        self.running[chosen] += 1;
+        LESSONS[chosen]
+    }
+
+    pub fn finish_game(&mut self, l: Lesson) {
+        let i = l.index();
+        self.running[i] = self.running[i].saturating_sub(1);
     }
 
     pub fn report(&self) -> String {
@@ -1276,5 +1300,25 @@ mod tests {
         assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-5);
         assert!((p[Lesson::Full.index()] - 0.3).abs() < 1e-5);
         assert!(p[Lesson::Berries.index()] < p[Lesson::Wood.index()]);
+    }
+
+    #[test]
+    fn curriculum_start_finish_balances_running_envs() {
+        let mut on = [false; N_LESSONS];
+        on[Lesson::Berries.index()] = true;
+        on[Lesson::Hunt.index()] = true;
+        let mut c = Curriculum::new(on, 0.0);
+        let mut rng = Rng::new(42);
+        for _ in 0..8 {
+            c.start_game(&mut rng);
+        }
+        assert_eq!(c.running[Lesson::Berries.index()], 4);
+        assert_eq!(c.running[Lesson::Hunt.index()], 4);
+        c.finish_game(Lesson::Berries);
+        c.finish_game(Lesson::Berries);
+        assert_eq!(c.running[Lesson::Berries.index()], 2);
+        let next = c.start_game(&mut rng);
+        assert_eq!(next, Lesson::Berries);
+        assert_eq!(c.running[Lesson::Berries.index()], 3);
     }
 }

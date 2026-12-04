@@ -49,7 +49,7 @@ impl SeenObject {
 
     #[inline]
     pub fn is_live_wildlife(&self) -> bool {
-        !self.is_dying && !self.is_carcass && self.hp > 0.0
+        self.kind.is_wildlife() && !self.is_dying && !self.is_carcass && self.hp > 0.0
     }
 }
 

@@ -8,7 +8,7 @@
 
 use crate::gae::{explained_variance, gae_varlen};
 use crate::net::masked_log_softmax;
-use crate::ppo::{PpoConfig, UpdateStats, clipped_policy_loss};
+use crate::ppo::{PpoConfig, UpdateStats};
 use crate::rng::Rng;
 use burn::module::Module;
 use burn::nn::conv::{Conv2d, Conv2dConfig};
@@ -88,29 +88,61 @@ const D: usize = 64;
 const CONV: usize = 24;
 
 impl EntityPolicy {
-    /// Loads `path` (without `.bpk`) into a model shaped as `self`. A model saved with `extra`
-    /// fewer verbs (verbs added since, at the end of the list) is taken as it is, its new
-    /// verbs given zero weights and the old verbs' mean bias: what it learnt stays.
-    pub fn load_growing(self, path: &str, dm: Dims, hidden: usize, extra: usize) -> Self {
+    /// Loads `path` (without `.bpk`) into a model shaped as `self`, padding any newly added
+    /// entity features (any of `extra_f`: models of several past sizes), privileged critic
+    /// features (`extra_p`), or trailing verbs (`extra_v`) with zero weights (and mean bias for
+    /// new verbs) so prior behaviour stays.
+    pub fn load_growing(self, path: &str, dm: Dims, hidden: usize, extra_f: &[usize], extra_p: usize, extra_v: usize) -> Self {
+        // Detach lazy file-backed tensors from disk so overwriting or deleting `.bpk` cannot fail.
+        struct Materialize;
+        impl burn::module::ModuleMapper for Materialize {
+            fn map_float<const R: usize>(&mut self, param: burn::module::Param<Tensor<R>>) -> burn::module::Param<Tensor<R>> {
+                let val = param.val();
+                let dev = val.device();
+                burn::module::Param::from_tensor(Tensor::<R>::from_data(val.into_data(), &dev))
+            }
+        }
         let dev = self.pi_verb.weight.val().device();
         let e = match self.try_load_file(path) {
-            Ok(m) => return m,
+            Ok(m) => return m.map(&mut Materialize),
             Err(e) => e,
         };
-        assert!(extra > 0, "{path}: {e}");
-        let mut old = EntityPolicy::new(Dims { v: dm.v - extra, ..dm }, hidden, &dev).try_load_file(path).unwrap_or_else(|e2| panic!("{path}: {e} (with {extra} verbs fewer: {e2})"));
-        // Rebuilt from their data: the new parameters are leaves of the autodiff graph.
-        let leaf2 = |t: Tensor<2>| Tensor::<2>::from_data(t.into_data(), &dev);
-        let leaf1 = |t: Tensor<1>| Tensor::<1>::from_data(t.into_data(), &dev);
-        let w = old.pi_verb.weight.val();
-        old.pi_verb.weight = burn::module::Param::from_tensor(leaf2(Tensor::cat(vec![w, Tensor::zeros([hidden, extra], &dev)], 1)));
-        if let Some(b) = old.pi_verb.bias.take() {
-            let b = b.val();
-            let mean: f32 = b.clone().mean().into_scalar();
-            old.pi_verb.bias = Some(burn::module::Param::from_tensor(leaf1(Tensor::cat(vec![b, Tensor::full([extra], mean, &dev)], 0))));
+        let mut candidates = vec![(0, 0, extra_v), (0, extra_p, 0)];
+        for &df in extra_f {
+            candidates.extend([(df, 0, 0), (df, extra_p, 0), (df, extra_p, extra_v), (df, 0, extra_v)]);
         }
-        eprintln!("{path}: a model with {} verbs, {extra} added", dm.v - extra);
-        old
+        for (df, dp, dv) in candidates {
+            if (df == 0 && dp == 0 && dv == 0) || df >= dm.f || dp > dm.p || dv >= dm.v {
+                continue;
+            }
+            let old_dm = Dims { f: dm.f - df, p: dm.p - dp, v: dm.v - dv, ..dm };
+            if let Ok(old) = EntityPolicy::new(old_dm, hidden, &dev).try_load_file(path) {
+                let mut old = old.map(&mut Materialize);
+                // Rebuilt from their data: the new parameters are leaves of the autodiff graph.
+                let leaf2 = |t: Tensor<2>| Tensor::<2>::from_data(t.into_data(), &dev);
+                let leaf1 = |t: Tensor<1>| Tensor::<1>::from_data(t.into_data(), &dev);
+                if df > 0 {
+                    let w = old.embed.weight.val();
+                    old.embed.weight = burn::module::Param::from_tensor(leaf2(Tensor::cat(vec![w, Tensor::zeros([df, D], &dev)], 0)));
+                }
+                if dp > 0 {
+                    let w = old.v1.weight.val();
+                    old.v1.weight = burn::module::Param::from_tensor(leaf2(Tensor::cat(vec![w, Tensor::zeros([dp, hidden], &dev)], 0)));
+                }
+                if dv > 0 {
+                    let w = old.pi_verb.weight.val();
+                    old.pi_verb.weight = burn::module::Param::from_tensor(leaf2(Tensor::cat(vec![w, Tensor::zeros([hidden, dv], &dev)], 1)));
+                    if let Some(b) = old.pi_verb.bias.take() {
+                        let b = b.val();
+                        let mean: f32 = b.clone().mean().into_scalar();
+                        old.pi_verb.bias = Some(burn::module::Param::from_tensor(leaf1(Tensor::cat(vec![b, Tensor::full([dv], mean, &dev)], 0))));
+                    }
+                }
+                eprintln!("{path}: grown model (+{df} ent, +{dp} priv, +{dv} verbs)");
+                return old;
+            }
+        }
+        panic!("{path}: {e}");
     }
 
     pub fn new(dm: Dims, hidden: usize, d: &Device) -> Self {
@@ -152,7 +184,7 @@ impl EntityPolicy {
         let gmax = flat.max_dim(2).reshape([b, CONV]);
 
         let a_in = Tensor::cat(vec![sc, me, pool, pmax, gmean, gmax], 1);
-        let c_in = Tensor::cat(vec![a_in.clone(), pr], 1);
+        let c_in = Tensor::cat(vec![a_in.clone().detach(), pr], 1);
         let h = tanh(self.p2.forward(tanh(self.p1.forward(a_in))));
         let hv = tanh(self.v2.forward(tanh(self.v1.forward(c_in))));
 
@@ -168,6 +200,53 @@ impl EntityPolicy {
     }
 }
 
+/// Advantages less their mean, over their spread, per group (`group[i]`; empty: all one);
+/// a group with fewer than `MIN_GROUP` steps takes the whole batch's mean and spread.
+pub fn normalized_advantages(adv: &[f32], group: &[u16]) -> Vec<f32> {
+    const MIN_GROUP: usize = 32;
+    let stats = |idx: &mut dyn Iterator<Item = f32>| {
+        let v: Vec<f32> = idx.collect();
+        let n = v.len().max(1) as f32;
+        let mean = v.iter().sum::<f32>() / n;
+        let std = (v.iter().map(|a| (a - mean).powi(2)).sum::<f32>() / n).sqrt().max(1e-8);
+        (v.len(), mean, std)
+    };
+    let (_, gm, gs) = stats(&mut adv.iter().copied());
+    if group.len() != adv.len() {
+        return adv.iter().map(|a| (a - gm) / gs).collect();
+    }
+    let mut by: std::collections::HashMap<u16, (f32, f32)> = std::collections::HashMap::new();
+    for &g in group {
+        by.entry(g).or_insert_with(|| {
+            let (n, m, s) = stats(&mut adv.iter().zip(group).filter(|(_, h)| **h == g).map(|(a, _)| *a));
+            if n >= MIN_GROUP { (m, s) } else { (gm, gs) }
+        });
+    }
+    adv.iter().zip(group).map(|(a, g)| (a - by[g].0) / by[g].1).collect()
+}
+
+/// Equalises total loss weight across lessons (`group[i]`) so step-heavy lessons cannot
+/// dominate gradient updates; clamped to `[0.25, 4.0]` before rescaling to mean `1.0`.
+pub fn group_weights(group: &[u16]) -> Vec<f32> {
+    if group.is_empty() {
+        return Vec::new();
+    }
+    let mut counts: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
+    for &g in group {
+        *counts.entry(g).or_insert(0) += 1;
+    }
+    let n = group.len() as f32;
+    let k = counts.len().max(1) as f32;
+    let mut w: Vec<f32> = group.iter().map(|g| (n / (k * counts[g] as f32)).clamp(0.25, 4.0)).collect();
+    let mean = w.iter().sum::<f32>() / n;
+    if mean > 0.0 {
+        for x in &mut w {
+            *x /= mean;
+        }
+    }
+    w
+}
+
 pub struct EntityRollout {
     pub n_envs: usize,
     pub env_lens: Vec<usize>,
@@ -179,6 +258,9 @@ pub struct EntityRollout {
     pub rew: Vec<f32>,
     pub done: Vec<bool>,
     pub last_val: Vec<f32>,
+    /// Per step its group (the lesson), whose advantages are normalised apart, so that a
+    /// lesson with wide returns does not drown the others' gradient; empty: one group.
+    pub group: Vec<u16>,
 }
 
 pub struct EntityPpo {
@@ -198,6 +280,11 @@ pub struct EntityPpo {
     /// likely one). Empty: none. A walk keeps its sampled cell (always the same most likely
     /// cell makes a scout or a hunter walk to the same spot over and over).
     pub greedy_cells: Vec<bool>,
+    /// Fixed reference policy for KL anchoring when fine-tuning (`kl_coef > 0.0`).
+    pub reference: Option<EntityPolicy>,
+    pub kl_coef: f32,
+    /// Only update the value head (warm-up before policy moves).
+    pub value_only: bool,
 }
 
 struct Batch {
@@ -222,7 +309,25 @@ impl EntityPpo {
             .with_grad_clipping(Some(burn::optim::grad_clipping::GradientClippingConfig::Norm(cfg.max_grad_norm)))
             .init();
         let rng = Rng::new(cfg.seed);
-        Self { cfg, dims, heads, model: Some(model), optim, dev: ad, plain: dev, rng, eps: 0.0, greedy_cells: Vec::new() }
+        Self {
+            cfg,
+            dims,
+            heads,
+            model: Some(model),
+            optim,
+            dev: ad,
+            plain: dev,
+            rng,
+            eps: 0.0,
+            greedy_cells: Vec::new(),
+            reference: None,
+            kl_coef: 0.0,
+            value_only: false,
+        }
+    }
+
+    pub fn freeze_reference(&mut self) {
+        self.reference = Some(self.model().valid());
     }
 
     pub fn model(&self) -> &EntityPolicy {
@@ -384,9 +489,8 @@ impl EntityPpo {
         if order.is_empty() {
             return UpdateStats::default();
         }
-        let n = order.len() as f32;
-        let mean = adv.iter().sum::<f32>() / n;
-        let std = (adv.iter().map(|a| (a - mean).powi(2)).sum::<f32>() / n).sqrt().max(1e-8);
+        let norm = normalized_advantages(&adv, &r.group);
+        let weights = if r.group.len() == adv.len() { group_weights(&r.group) } else { vec![1.0; adv.len()] };
         let mut st = UpdateStats { explained_var: explained_variance(&r.val, &ret), ..Default::default() };
         let mut k = 0.0;
         for _ in 0..self.cfg.epochs {
@@ -400,8 +504,9 @@ impl EntityPpo {
                 let (tv, tk, tc, use_k, use_c) = self.taken(&acts, &self.dev);
                 let f1 = |v: Vec<f32>| Tensor::<1>::from_data(TensorData::new(v, [b]), &self.dev);
                 let old_lp = f1(chunk.iter().map(|&i| r.logp[i]).collect());
-                let a = f1(chunk.iter().map(|&i| (adv[i] - mean) / std).collect());
+                let a = f1(chunk.iter().map(|&i| norm[i]).collect());
                 let rt = f1(chunk.iter().map(|&i| ret[i]).collect());
+                let w = f1(chunk.iter().map(|&i| weights[i]).collect());
 
                 let (v_lp, k_lp, c_lp, v, t) = Self::log_probs(self.model(), t, self.eps);
                 let v_safe = v_lp.clone().mask_fill(t.inv_v.clone(), 0.0);
@@ -410,21 +515,36 @@ impl EntityPpo {
                 let c_flat = c_safe.clone().reshape([b, dm.nsp * cells]);
                 let new_lp = v_lp.clone().gather(1, tv).reshape([b]) + use_k * k_safe.clone().gather(1, tk).reshape([b]) + use_c * c_flat.gather(1, tc).reshape([b]);
 
-                let pl = clipped_policy_loss(new_lp.clone(), old_lp.clone(), a, self.cfg.clip);
-                let vl = (v - rt).powi_scalar(2).mean();
+                let ratio = (new_lp.clone() - old_lp.clone()).exp();
+                let s1 = ratio.clone() * a.clone();
+                let s2 = ratio.clone().clamp(1.0 - self.cfg.clip, 1.0 + self.cfg.clip) * a;
+                let pl = (s1.min_pair(s2) * w.clone()).mean().neg();
+                let vl = ((v - rt).powi_scalar(2) * w.clone()).mean();
                 let v_p = v_lp.exp();
                 let (w_k, w_c) = self.head_weights(v_p.clone(), &self.dev);
-                let ent_v = (v_p * v_safe).sum_dim(1).neg().reshape([b]);
+                let ent_v = (v_p.clone() * v_safe.clone()).sum_dim(1).neg().reshape([b]);
                 let ent_k = (k_lp.exp() * k_safe).sum_dim(1).neg().reshape([b]);
                 let ent_c = (c_lp.exp() * c_safe).sum_dim(2).neg().reshape([b, dm.nsp]);
                 // Sub-head entropies scaled to at most 1 (by ln of their size): unscaled, a verb
                 // with a 256-cell head would earn ~5.5 nats of bonus just for being picked.
                 let ent_k = ent_k / (dm.k as f32).ln();
                 let ent_c = ent_c / (cells as f32).ln();
-                let ent = (ent_v + w_k * ent_k + (w_c * ent_c).sum_dim(1).reshape([b])).mean();
-                let loss = pl.clone() + vl.clone() * self.cfg.vf_coef - ent.clone() * self.cfg.ent_coef;
+                let ent = ((ent_v + w_k * ent_k + (w_c * ent_c).sum_dim(1).reshape([b])) * w.clone()).mean();
+                let mut loss = pl.clone() + vl.clone() * self.cfg.vf_coef - ent.clone() * self.cfg.ent_coef;
+                if self.kl_coef > 0.0
+                    && let Some(ref_m) = &self.reference
+                {
+                    let t_ref = self.batch(&obs, &mask, b, &self.plain);
+                    let (ref_v_lp, _, _, _, t_ref) = Self::log_probs(ref_m, t_ref, self.eps);
+                    let ref_safe_data = ref_v_lp.mask_fill(t_ref.inv_v, 0.0).into_data();
+                    let ref_safe = Tensor::<2>::from_data(ref_safe_data, &self.dev);
+                    let kl = (v_p * (v_safe - ref_safe)).sum_dim(1).reshape([b]);
+                    loss = loss + (kl * w).mean() * self.kl_coef;
+                }
+                if self.value_only {
+                    loss = vl.clone() * self.cfg.vf_coef;
+                }
 
-                let ratio = (new_lp.clone() - old_lp.clone()).exp();
                 st.clip_frac += (ratio.clone() - 1.0).abs().greater_elem(self.cfg.clip).float().mean().into_scalar::<f32>();
                 st.approx_kl += ((ratio - 1.0) - (new_lp - old_lp)).mean().into_scalar::<f32>();
                 st.policy_loss += pl.into_scalar::<f32>();
@@ -445,15 +565,26 @@ impl EntityPpo {
         st
     }
 
-    /// Behaviour cloning of `acts` (all heads) plus the value head on `ret`; returns verb accuracy.
-    pub fn bc_update(&mut self, obs: &[f32], mask: &[bool], acts: &[UnitAction], ret: &[f32], epochs: usize) -> f32 {
+    /// Weighted behaviour cloning of `acts` (all heads) plus the value head on `ret`;
+    /// returns `(overall_verb_acc, per_verb_hits_and_totals)`.
+    pub fn bc_update(
+        &mut self,
+        obs: &[f32],
+        mask: &[bool],
+        acts: &[UnitAction],
+        ret: &[f32],
+        verb_weights: &[f32],
+        epochs: usize,
+    ) -> (f32, Vec<(usize, usize)>) {
         let dm = self.dims;
         let (od, md, cells) = (dm.obs(), dm.mask(), dm.cells());
         let mut order: Vec<usize> = (0..acts.len()).collect();
         let mut acc = 0.0;
+        let mut per_verb = vec![(0usize, 0usize); dm.v];
         for _ in 0..epochs {
             self.rng.shuffle(&mut order);
             let (mut hit, mut tot) = (0usize, 0usize);
+            per_verb.fill((0, 0));
             for chunk in order.chunks(self.cfg.minibatch) {
                 let b = chunk.len();
                 let o: Vec<f32> = chunk.iter().flat_map(|&i| obs[i * od..(i + 1) * od].iter().copied()).collect();
@@ -462,28 +593,58 @@ impl EntityPpo {
                 let a: Vec<&UnitAction> = chunk.iter().map(|&i| &acts[i]).collect();
                 let (tv, tk, tc, use_k, use_c) = self.taken(&a, &self.dev);
                 let rt = Tensor::<1>::from_data(TensorData::new(chunk.iter().map(|&i| ret[i]).collect::<Vec<_>>(), [b]), &self.dev);
+                let w_data: Vec<f32> = chunk.iter().map(|&i| verb_weights.get(acts[i].verb).copied().unwrap_or(1.0).max(0.0)).collect();
+                let wt = Tensor::<1>::from_data(TensorData::new(w_data, [b]), &self.dev);
                 // Behaviour cloning fits the policy itself, without the exploration mix.
                 let (v_lp, k_lp, c_lp, v, t) = Self::log_probs(self.model(), t, 0.0);
                 let pred: Vec<i64> = v_lp.clone().argmax(1).into_data().iter::<i64>().collect();
-                hit += chunk.iter().zip(&pred).filter(|&(&i, &p)| p as usize == acts[i].verb).count();
-                tot += b;
+                for (&i, &p) in chunk.iter().zip(&pred) {
+                    let v_true = acts[i].verb;
+                    if v_true < dm.v {
+                        per_verb[v_true].1 += 1;
+                        if p as usize == v_true {
+                            per_verb[v_true].0 += 1;
+                            hit += 1;
+                        }
+                    }
+                    tot += 1;
+                }
                 let k_safe = k_lp.mask_fill(t.inv_k, 0.0);
                 let c_flat = c_lp.mask_fill(t.inv_c, 0.0).reshape([b, dm.nsp * cells]);
                 let lp = v_lp.gather(1, tv).reshape([b]) + use_k * k_safe.gather(1, tk).reshape([b]) + use_c * c_flat.gather(1, tc).reshape([b]);
-                let loss = lp.mean().neg() + (v - rt).powi_scalar(2).mean() * self.cfg.vf_coef;
+                let loss = (lp * wt).mean().neg() + (v - rt).powi_scalar(2).mean() * self.cfg.vf_coef;
                 let grads = GradientsParams::from_grads(loss.backward(), self.model());
                 let model = self.model.take().unwrap();
                 self.model = Some(self.optim.step(self.cfg.lr, model, grads));
             }
             acc = hit as f32 / tot.max(1) as f32;
         }
-        acc
+        (acc, per_verb)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two lessons, one with ten times the other's spread: each comes out with mean 0 and
+    /// spread 1; a group too small takes the batch's.
+    #[test]
+    fn advantages_are_normalised_per_lesson() {
+        let adv: Vec<f32> = (0..200).map(|i| if i % 2 == 0 { (i % 7) as f32 * 10.0 } else { (i % 5) as f32 * 0.1 + 3.0 }).collect();
+        let group: Vec<u16> = (0..200).map(|i| (i % 2) as u16).collect();
+        let a = normalized_advantages(&adv, &group);
+        for g in 0..2u16 {
+            let v: Vec<f32> = a.iter().zip(&group).filter(|(_, h)| **h == g).map(|(x, _)| *x).collect();
+            let m = v.iter().sum::<f32>() / v.len() as f32;
+            let s = (v.iter().map(|x| (x - m).powi(2)).sum::<f32>() / v.len() as f32).sqrt();
+            assert!(m.abs() < 1e-4 && (s - 1.0).abs() < 1e-3, "group {g}: mean {m} spread {s}");
+        }
+        let mut few = group.clone();
+        few[1] = 9;
+        let b = normalized_advantages(&adv, &few);
+        assert_eq!(b[1], normalized_advantages(&adv, &[])[1]);
+    }
 
     fn dims() -> Dims {
         Dims { s: 3, p: 2, k: 5, f: 4, c: 2, g: 4, v: 4, nsp: 2 }
@@ -557,10 +718,121 @@ mod tests {
             rew: (0..b).map(|i| (i % 3) as f32 - 1.0).collect(),
             done: (0..b).map(|i| i % 12 == 11).collect(),
             last_val: vec![0.0, 0.0],
+            group: (0..b).map(|i| (i % 2) as u16).collect(),
         };
         let st = ppo.update(&r);
         assert!(st.policy_loss.is_finite() && st.value_loss.is_finite() && st.entropy.is_finite());
-        let acc = ppo.bc_update(&r.obs, &r.mask, &r.act, &r.rew, 2);
+        let (acc, per_verb) = ppo.bc_update(&r.obs, &r.mask, &r.act, &r.rew, &[1.0, 2.0, 1.0], 2);
         assert!((0.0..=1.0).contains(&acc));
+        assert_eq!(per_verb.len(), dims().v);
+        assert_eq!(per_verb.iter().map(|x| x.1).sum::<usize>(), r.act.len());
+    }
+
+    #[test]
+    fn group_weights_equalize_lesson_totals() {
+        let mut group = vec![0u16; 200];
+        group.extend(vec![1u16; 50]);
+        let w = group_weights(&group);
+        assert_eq!(w.len(), 250);
+        let mean = w.iter().sum::<f32>() / w.len() as f32;
+        let tot0: f32 = w[..200].iter().sum();
+        let tot1: f32 = w[200..].iter().sum();
+        assert!((mean - 1.0).abs() < 1e-4, "mean {mean}");
+        assert!((tot0 - tot1).abs() < 1e-3, "tot0={tot0} tot1={tot1}");
+    }
+
+    #[test]
+    fn load_growing_pads_extra_entity_and_privileged_features() {
+        let new_dm = Dims { s: 3, p: 6, k: 4, f: 7, c: 2, g: 3, v: 6, nsp: 2 };
+        let old_dm = Dims { p: 2, f: 4, v: 4, ..new_dm };
+        let old_heads = Heads { pointer: vec![false, true, false, false], cell: vec![None, None, Some(0), Some(1)] };
+        let new_heads = Heads { pointer: vec![false, true, false, false, false, false], cell: vec![None, None, Some(0), Some(1), None, None] };
+        let cfg = PpoConfig { hidden: 12, epochs: 1, minibatch: 4, seed: 5, ..Default::default() };
+        let mut old_ppo = EntityPpo::new(cfg.clone(), old_dm, old_heads, Device::flex());
+        let mut rng = Rng::new(77);
+        let (old_obs, old_mask) = rows(old_dm, 1, &mut rng);
+        let (_, _, old_val, old_probs) = old_ppo.act_probs(&old_obs, &old_mask, true);
+
+        let path = format!("/tmp/aoe_test_grow_{}", std::process::id());
+        old_ppo.model().clone().save_file(&path).unwrap();
+
+        let mut new_ppo = EntityPpo::new(cfg, new_dm, new_heads, Device::flex());
+        let grown = new_ppo.model().clone().load_growing(&path, new_dm, 12, &[3], 4, 2);
+        new_ppo.set_model(grown);
+        let _ = std::fs::remove_file(format!("{path}.bpk"));
+
+        let mut new_obs = vec![0.0f32; new_dm.obs()];
+        new_obs[..old_dm.s].copy_from_slice(&old_obs[..old_dm.s]);
+        new_obs[new_dm.s..new_dm.s + old_dm.p].copy_from_slice(&old_obs[old_dm.s..old_dm.s + old_dm.p]);
+        for j in 0..old_dm.k {
+            let so = old_dm.s + old_dm.p + j * old_dm.f;
+            let sn = new_dm.s + new_dm.p + j * new_dm.f;
+            new_obs[sn..sn + old_dm.f].copy_from_slice(&old_obs[so..so + old_dm.f]);
+        }
+        let go = old_dm.s + old_dm.p + old_dm.k * old_dm.f;
+        let gn = new_dm.s + new_dm.p + new_dm.k * new_dm.f;
+        new_obs[gn..].copy_from_slice(&old_obs[go..]);
+
+        let mut new_mask = vec![false; new_dm.mask()];
+        new_mask[..old_dm.v].copy_from_slice(&old_mask[..old_dm.v]);
+        new_mask[new_dm.v..new_dm.v + new_dm.k].copy_from_slice(&old_mask[old_dm.v..old_dm.v + old_dm.k]);
+        new_mask[new_dm.v + new_dm.k..].copy_from_slice(&old_mask[old_dm.v + old_dm.k..]);
+
+        let (acts, logp, new_val, new_probs) = new_ppo.act_probs(&new_obs, &new_mask, true);
+        assert!((old_val[0] - new_val[0]).abs() < 1e-4, "val: {} vs {}", old_val[0], new_val[0]);
+        for v in 0..old_dm.v {
+            assert!((old_probs[v] - new_probs[v]).abs() < 1e-4, "verb {v}: {} vs {}", old_probs[v], new_probs[v]);
+        }
+        let r = EntityRollout {
+            n_envs: 1,
+            env_lens: vec![1],
+            obs: new_obs,
+            mask: new_mask,
+            act: acts,
+            logp,
+            val: new_val,
+            rew: vec![0.5],
+            done: vec![true],
+            last_val: vec![0.0],
+            group: vec![0],
+        };
+        let st = new_ppo.update(&r);
+        assert!(st.policy_loss.is_finite() && st.value_loss.is_finite());
+    }
+
+    #[test]
+    fn kl_anchor_and_value_only_update() {
+        let dm = dims();
+        let cfg = PpoConfig { hidden: 16, epochs: 1, minibatch: 8, seed: 11, ..Default::default() };
+        let mut ppo = EntityPpo::new(cfg, dm, heads(), Device::flex());
+        ppo.freeze_reference();
+        ppo.kl_coef = 0.05;
+        ppo.value_only = true;
+        let mut rng = Rng::new(13);
+        let b = 16;
+        let (obs, mask) = rows(dm, b, &mut rng);
+        let (acts, logp, val, _) = ppo.act_probs(&obs, &mask, false);
+        let before_pi: Vec<f32> = ppo.model().pi_verb.weight.val().into_data().try_to_vec().unwrap();
+        let r = EntityRollout {
+            n_envs: 2,
+            env_lens: vec![8, 8],
+            obs,
+            mask,
+            act: acts,
+            logp,
+            val,
+            rew: (0..b).map(|i| (i % 3) as f32 - 1.0).collect(),
+            done: (0..b).map(|i| i % 8 == 7).collect(),
+            last_val: vec![0.0, 0.0],
+            group: (0..b).map(|i| (i % 2) as u16).collect(),
+        };
+        let st = ppo.update(&r);
+        assert!(st.value_loss.is_finite());
+        let after_pi: Vec<f32> = ppo.model().pi_verb.weight.val().into_data().try_to_vec().unwrap();
+        assert_eq!(before_pi, after_pi, "value_only must not alter actor pi_verb weights");
+
+        ppo.value_only = false;
+        let st2 = ppo.update(&r);
+        assert!(st2.policy_loss.is_finite() && st2.value_loss.is_finite());
     }
 }

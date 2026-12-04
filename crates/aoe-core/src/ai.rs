@@ -124,18 +124,22 @@ impl ScriptedAi {
                 let want_mineral = (gatherers_mineral as f32) / total < 0.15;
 
                 let target = if want_wood {
-                    find_closest_gaia(world, vpos, &[UnitKind::Tree], 45.0)
+                    find_closest_gaia(world, self.player, vpos, &[UnitKind::Tree], 45.0)
                 } else if want_mineral && res.food > 150.0 {
-                    find_closest_gaia(world, vpos, &[UnitKind::GoldMine, UnitKind::StoneMine], 45.0)
+                    find_closest_gaia(world, self.player, vpos, &[UnitKind::GoldMine, UnitKind::StoneMine], 45.0)
                 } else {
                     find_closest_gaia(
                         world,
+                        self.player,
                         vpos,
                         &[UnitKind::BerryBush, UnitKind::Gazelle],
                         45.0,
                     )
-                    .or_else(|| find_closest_gaia(world, vpos, &[UnitKind::Tree], 45.0))
-                };
+                    .or_else(|| find_closest_gaia(world, self.player, vpos, &[UnitKind::Tree], 45.0))
+                }
+                // Only explored resources count: when none of the wanted kind is known, any food
+                // or wood the bot has seen.
+                .or_else(|| find_closest_gaia(world, self.player, vpos, &[UnitKind::BerryBush, UnitKind::Gazelle, UnitKind::Tree], 45.0));
 
                 if let Some(tid) = target {
                     if let Some(tk) = world.entity(tid).map(|e| e.kind) {
@@ -176,7 +180,7 @@ impl ScriptedAi {
                 Some(UnitKind::Stable)
             } else if has_market
                 && gatherers_food < 5
-                && find_closest_gaia(world, tc_pos, &[UnitKind::BerryBush], 18.0).is_none()
+                && find_closest_gaia(world, self.player, tc_pos, &[UnitKind::BerryBush], 18.0).is_none()
             {
                 Some(UnitKind::Farm)
             } else {
@@ -282,8 +286,11 @@ impl ScriptedAi {
     }
 }
 
+/// The closest resource of `kinds` within `max_dist` that `player` has explored: the bot does
+/// not send villagers to resources under the black (unexplored) fog.
 fn find_closest_gaia(
     world: &World,
+    player: PlayerId,
     from: Vec2,
     kinds: &[UnitKind],
     max_dist: f32,
@@ -294,6 +301,9 @@ fn find_closest_gaia(
             continue;
         }
         if !kinds.contains(&e.kind) {
+            continue;
+        }
+        if world.fog.state_at(player, e.pos.x as i32, e.pos.y as i32) == crate::fog::FogState::Unexplored {
             continue;
         }
         let d = from.distance(e.pos);

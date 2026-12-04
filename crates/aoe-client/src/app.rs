@@ -337,14 +337,22 @@ impl AoeApp {
         }
     }
 
-    /// Watching: `V` cycles the follow mode; the show goes on and the camera follows it.
+    fn toggle_director(&mut self) {
+        self.director.toggle();
+        if self.director.is_on() {
+            self.set_notice("Soi hành động: BẬT (cả 2 phe)".to_string());
+        } else {
+            self.set_notice("Soi hành động: TẮT".to_string());
+        }
+    }
+
+    /// Watching: `V` toggles detailed action inspection for both sides on/off.
     fn direct(&mut self, ctx: &egui::Context, raw_dt: f32) {
         if self.watch_latest.is_none() {
             return;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::V)) {
-            self.director.cycle();
-            self.set_notice(format!("Lia camera: {}", self.director.follow.label()));
+            self.toggle_director();
         }
         // Faster games show their orders a little faster too.
         let dt = if self.paused { 0.0 } else { raw_dt * self.game_speed.max(1.0).sqrt() };
@@ -397,7 +405,7 @@ impl AoeApp {
         painter.galley(at, galley, Color32::WHITE);
     }
 
-    fn draw_watch_overlay(&self, ctx: &egui::Context) {
+    fn draw_watch_overlay(&mut self, ctx: &egui::Context) {
         if self.watch_latest.is_none() {
             return;
         }
@@ -407,15 +415,14 @@ impl AoeApp {
             Some(w) if !self.watch_files.is_empty() => {
                 let (t, end) = (self.world.tick / 30, w.rep.ticks / 30);
                 let mut s = format!(
-                    "Replay {}/{} · {}:{:02} / {}:{:02} · {} · [N] ván tiếp · [V] lia camera: {}",
+                    "Replay {}/{} · {}:{:02} / {}:{:02} · {} · [N] ván tiếp",
                     self.watch_pos + 1,
                     self.watch_files.len(),
                     t / 60,
                     t % 60,
                     end / 60,
                     end % 60,
-                    w.rep.note,
-                    self.director.follow.label()
+                    w.rep.note
                 );
                 if let Some(d) = w.diverged {
                     s += &format!(" · LỆCH từ tick {d} (khác code/DAT?)");
@@ -438,7 +445,7 @@ impl AoeApp {
                     w.rep.note
                 );
                 let sc = |p: u8| self.world.player(PlayerId(p)).score.total;
-                s += &format!(" · điểm {} – {} · [V] lia camera: {}", sc(1), sc(2), self.director.follow.label());
+                s += &format!(" · điểm {} – {}", sc(1), sc(2));
                 if let Some(d) = w.diverged {
                     s += &format!(" · LỆCH với trainer từ tick {d} (khác code/DAT?)");
                 }
@@ -448,14 +455,36 @@ impl AoeApp {
                 s
             }
         };
+        let on = self.director.is_on();
+        let mut toggled = false;
         egui::Area::new(egui::Id::new("watch_overlay"))
             .anchor(egui::Align2::CENTER_TOP, [0.0, 36.0])
+            .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::NONE
                     .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 170))
                     .inner_margin(6.0)
-                    .show(ui, |ui| ui.label(egui::RichText::new(text).color(Color32::from_rgb(253, 224, 71))));
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(text).color(Color32::from_rgb(253, 224, 71)));
+                            ui.separator();
+                            let (btn_text, fill) = if on {
+                                ("Soi hành động: BẬT [V]", Color32::from_rgb(40, 130, 68))
+                            } else {
+                                ("Soi hành động: TẮT [V]", Color32::from_rgb(75, 80, 90))
+                            };
+                            let resp = ui
+                                .add(egui::Button::new(egui::RichText::new(btn_text).color(Color32::WHITE).strong()).fill(fill))
+                                .on_hover_text("Bật/tắt soi chi tiết hành động cho cả 2 phe (phím V)");
+                            if resp.clicked() {
+                                toggled = true;
+                            }
+                        });
+                    });
             });
+        if toggled {
+            self.toggle_director();
+        }
     }
 
     fn start_match_from_config(&mut self, cfg: GameConfig) {

@@ -2,7 +2,7 @@
 //! line per minute per side (villagers, soldiers, buildings, stock, kills), then how it ended.
 //!
 //!   PLAN_NET=target/plan_net.bpk PLAN_TOPK=5 cargo run --release -p aoe-rl --bin eval_fight -- \
-//!       [--n 6] [--maps 64] [--model target/fight_model.bpk] [--eps 0] [--max-min 60] [--res low]
+//!       [--n 6] [--maps 64] [--model target/fight_model.bpk] [--eps 0] [--max-min 60] [--res low] [--replays DIR]
 //!
 //! `--lesson all` plays every lesson (one summary line each), `--lesson age_easy,age` those
 //! lessons; `--lesson berries|bg|...` plays that lesson instead (`envs::lessons`): actions sampled as
@@ -34,7 +34,8 @@ fn snapshot(w: &World, p: PlayerId) -> String {
     let r = pl.resources;
     let s = &pl.stats;
     format!(
-        "dân {vils:2} lính {mil:2} nhà {blds:3} | thịt {:4.0} gỗ {:4.0} | giết dân {:2} lính {:2} nhà {:2} | đời {:?} điểm {}",
+        "dân {vils:2} lính {mil:2} nhà {blds:3} | khai thác {:5.0} | thịt {:4.0} gỗ {:4.0} | giết dân {:2} lính {:2} nhà {:2} | đời {:?} điểm {}",
+        aoe_rl::envs::fight::gathered(w, p),
         r.food,
         r.wood,
         s.villagers_killed,
@@ -100,6 +101,10 @@ fn main() {
         }
         return;
     }
+    let replays: Option<std::path::PathBuf> = args.iter().position(|a| a == "--replays").map(|i| args[i + 1].clone().into());
+    if let Some(dir) = &replays {
+        std::fs::create_dir_all(dir).expect("--replays: cannot create the folder");
+    }
     let reports: Vec<String> = (0..n)
         .into_par_iter()
         .map(|i| {
@@ -149,11 +154,20 @@ fn main() {
             for s in 0..2 {
                 out += &format!("  P{} cuối: {}\n  P{} lệnh xây/ra quân/nghiên cứu: {:?}\n", s + 1, snapshot(&g.w, PlayerId(s as u8 + 1)), s + 1, built[s]);
             }
+            if let (Some(dir), Some(r)) = (&replays, g.replay()) {
+                let mut r = r.clone();
+                r.game_id = i as u64 + 1;
+                r.note = format!("ván đầy đủ {} (bản đồ {seed})", i + 1);
+                std::fs::write(dir.join(format!("full_{:02}.json", i + 1)), serde_json::to_string(&r).unwrap()).expect("--replays: cannot write");
+            }
             out
         })
         .collect();
     for r in reports {
         println!("{r}");
+    }
+    if let Some(dir) = &replays {
+        println!("replay đã ghi vào {}; xem: cargo run --release -p aoe-client -- --replay {}", dir.display(), dir.display());
     }
 }
 

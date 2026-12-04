@@ -3161,7 +3161,7 @@ impl World {
         match kind {
             UnitKind::Gazelle => {
                 // Authentic TribeHuntedAnimalUnitAIModule: no random wandering;
-                // stands grazing until player unit or Lion enters LOS (~3.0 tiles), then flees speed * 3.0.
+                // stands grazing until player unit or Lion enters LOS (the DAT's 2 tiles), then flees speed * 3.0.
                 if self.entities[idx].flee_cooldown <= 0.0 {
                     self.spatial.query_radius(pos, los, nearby_buf);
                     let mut closest_threat: Option<(Vec2, f32)> = None;
