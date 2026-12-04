@@ -3,7 +3,8 @@
 //! [`hopeless`]. Reward: a win pays +1 plus a fast-win bonus ([`win_reward`]), −1 loss,
 //! 0 draw, plus an economy reward kept as it comes (not paid back at the end): [`GATHER_SHAPE`]
 //! per 100 resources brought to a drop site, less the same for the enemy (zero-sum; or own
-//! gathering only, [`GATHER_VS_ENEMY`]); the result weighs [`WIN_WEIGHT`]. With a
+//! gathering only, [`GATHER_VS_ENEMY`]), and a reward once each for the Tool and the Bronze Age
+//! ([`AGE_TOOL`], [`AGE_BRONZE`]); the result weighs [`WIN_WEIGHT`]. With a
 //! discount below 1 (`train_fight --gamma`) it pays within a few game minutes.
 //!
 //! The policy commands each unit on its own (`docs/RL_DESIGN.md` §7.0g): `Hold`, `Move` to a
@@ -64,6 +65,19 @@ pub static GATHER_VS_ENEMY: std::sync::atomic::AtomicBool = std::sync::atomic::A
 /// for the statistics is not scaled.
 pub static WIN_WEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000); // 1.0
 
+/// Full-game reward for reaching the Tool and the Bronze Age (kept, paid once when the age is
+/// done), stored as `f32` bits (`train_fight --age-tool`, `--age-bronze`; default 1 and 1.5).
+pub static AGE_TOOL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000); // 1.0
+pub static AGE_BRONZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3fc0_0000); // 1.5
+
+/// The age reward `p` has earned: [`AGE_TOOL`] from the Tool Age, plus [`AGE_BRONZE`] from the
+/// Bronze Age.
+fn age_reward(w: &World, p: PlayerId) -> f32 {
+    let age = w.player(p).age;
+    let f = |a: &std::sync::atomic::AtomicU32| f32::from_bits(a.load(std::sync::atomic::Ordering::Relaxed));
+    (age >= aoe_core::Age::Tool) as u8 as f32 * f(&AGE_TOOL) + (age >= aoe_core::Age::Bronze) as u8 as f32 * f(&AGE_BRONZE)
+}
+
 /// Resources `p` has brought to a drop site so far (counted at the drop, as the engine does).
 pub fn gathered(w: &World, p: PlayerId) -> f32 {
     let r = w.player(p).stats.gathered;
@@ -80,8 +94,9 @@ pub fn win_reward(t: u64) -> f32 {
 pub const K: usize = 64;
 const F_BASE: usize = 17 + UnitKind::ALL.len() + 1;
 /// Extra per-entity features added after `F_BASE`: `(dx_home, dy_home, dist_home)`, then what an
-/// own unit carries (one-hot food, wood, gold, stone; all 0 when empty).
-pub const EXTRA_F: usize = 7;
+/// own unit carries (one-hot food, wood, gold, stone, hunted meat; all 0 when empty): food
+/// from bushes and farms goes to a Granary, hunted meat to a Storage Pit.
+pub const EXTRA_F: usize = 8;
 /// Per-entity features: 17 numbers, a one-hot over `UnitKind::ALL`, carcass flag, home offset, carried kind.
 pub const F: usize = F_BASE + EXTRA_F;
 pub const G: usize = 32;
@@ -205,11 +220,12 @@ pub fn verb_name(v: usize) -> String {
     }
 }
 
-/// Loads a saved model into `ppo`, growing older checkpoints into current `F` (4 features fewer:
-/// before the carried kind; 7: before the home offset too), `P`, and step verbs.
+/// Loads a saved model into `ppo`, growing older checkpoints into current `F` (1 feature fewer:
+/// before hunted meat was told from other food; 5: before the carried kind; 8: before the home
+/// offset too), `P`, and step verbs.
 pub fn load_model(ppo: &mut crate::entity_ppo::EntityPpo, path: &str) {
     let hidden = ppo.cfg.hidden;
-    let m = ppo.model().clone().load_growing(path.trim_end_matches(".bpk"), DIMS, hidden, &[4, EXTRA_F], EXTRA_P, STEPS.len());
+    let m = ppo.model().clone().load_growing(path.trim_end_matches(".bpk"), DIMS, hidden, &[1, 5, EXTRA_F], EXTRA_P, STEPS.len());
     ppo.set_model(m);
 }
 
@@ -413,6 +429,8 @@ pub struct Side {
     pub steps: u32,
     /// Resources brought home and villagers alive at 10 game minutes (full games).
     pub eco10: Option<(f32, f32)>,
+    /// When the side reached the Tool Age (frame), in a full game.
+    pub tool_at: Option<u64>,
     pub verb_hist: [u32; N_VERBS],
     /// Units that took a step and are asked again as soon as they stand.
     stepped: HashSet<EntityId>,
@@ -446,6 +464,7 @@ impl Side {
             track: Track::default(),
             steps: 0,
             eco10: None,
+            tool_at: None,
             verb_hist: [0; N_VERBS],
             stepped: HashSet::new(),
             demo_walk: None,
@@ -835,10 +854,12 @@ impl Side {
         for (j, s) in slots.iter().enumerate() {
             let row = &mut o[S + P + j * F..S + P + (j + 1) * F];
             let mut carry_kind = None;
+            let mut carry_hunt = false;
             let (pos, hp, res, carry, idle, seen, vis) = match s.owner {
                 0 => match b.own_entity(s.id) {
                     Some(e) => {
                         carry_kind = e.carry_type.filter(|_| e.carry_amount > 0.0);
+                        carry_hunt = e.carry_from_hunt;
                         (e.pos, e.hp / e.max_hp.max(1.0), 0.0, e.carry_amount / 20.0, matches!(e.state, EntityState::Idle) as u8 as f32, 0.0, 1.0)
                     }
                     None => continue,
@@ -878,9 +899,12 @@ impl Side {
             row[F_BASE] = dh.x / 16.0;
             row[F_BASE + 1] = dh.y / 16.0;
             row[F_BASE + 2] = dh.length() / 32.0;
-            // What it carries (switching to another kind throws the load away).
-            if let Some(k) = carry_kind {
-                row[F_BASE + 3 + k as usize] = 1.0;
+            // What it carries (switching to another kind throws the load away); hunted meat
+            // apart from other food (they go to different drop sites).
+            match carry_kind {
+                Some(aoe_core::ResourceType::Food) if carry_hunt => row[F_BASE + 7] = 1.0,
+                Some(k) => row[F_BASE + 3 + k as usize] = 1.0,
+                None => {}
             }
         }
         // Grid: own units, own buildings, enemy units, enemy buildings, trees, food, explored, me.
@@ -997,8 +1021,9 @@ impl Side {
         }
         let enemy = side_player(1 - (self.player.0 as usize - 1));
         let k = f32::from_bits(GATHER_SHAPE.load(std::sync::atomic::Ordering::Relaxed));
-        let theirs = if GATHER_VS_ENEMY.load(std::sync::atomic::Ordering::Relaxed) { gathered(w, enemy) } else { 0.0 };
-        k * (gathered(w, self.player) - theirs) / 100.0
+        let mine = k * gathered(w, self.player) / 100.0 + age_reward(w, self.player);
+        let theirs = if GATHER_VS_ENEMY.load(std::sync::atomic::Ordering::Relaxed) { k * gathered(w, enemy) / 100.0 + age_reward(w, enemy) } else { 0.0 };
+        mine - theirs
     }
 
     /// Reward since the last call; the end part once the game is over. A lesson's shaping is
@@ -1432,10 +1457,19 @@ impl Game {
                 for side in &mut self.sides {
                     self.lesson.track(&self.w, side.player, &mut side.track);
                 }
-            } else if self.w.tick == 10 * 60 * 30 {
-                for side in &mut self.sides {
-                    let vils = self.w.entities.iter().filter(|e| e.owner == side.player && e.kind == UnitKind::Villager && !e.is_dying() && e.hp > 0.0).count();
-                    side.eco10 = Some((gathered(&self.w, side.player), vils as f32));
+            } else {
+                if self.w.tick % 30 == 0 {
+                    for side in &mut self.sides {
+                        if side.tool_at.is_none() && self.w.player(side.player).age >= aoe_core::Age::Tool {
+                            side.tool_at = Some(self.w.tick);
+                        }
+                    }
+                }
+                if self.w.tick == 10 * 60 * 30 {
+                    for side in &mut self.sides {
+                        let vils = self.w.entities.iter().filter(|e| e.owner == side.player && e.kind == UnitKind::Villager && !e.is_dying() && e.hp > 0.0).count();
+                        side.eco10 = Some((gathered(&self.w, side.player), vils as f32));
+                    }
                 }
             }
             let demo_over = self.demo.as_ref().is_some_and(|d| self.w.tick >= d.rep.ticks);
@@ -1458,6 +1492,13 @@ impl Game {
                     });
                 }
                 self.push_frame(over || self.w.tick % 150 == 0);
+                // The game so far, every 2 game seconds, for `aoe-client --watch` (live).
+                if !over
+                    && self.w.tick % 60 == 0
+                    && let (Some(r), Some((hub, env, _))) = (&self.rec, &self.stream)
+                {
+                    hub.push_live(*env, r);
+                }
             }
             if over && let (Some(r), Some((hub, env, _))) = (&self.rec, &self.stream) {
                 let mut r = r.clone();
@@ -1468,6 +1509,7 @@ impl Game {
                     None => "hòa (hết giờ)".to_string(),
                 };
                 hub.push_replay(*env, &r);
+                hub.push_live(*env, &r);
             }
             if over {
                 for side in &mut self.sides {
@@ -1522,6 +1564,28 @@ impl Game {
     }
 }
 
+/// A policy side's full game, for [`AsyncFightEnv::full_report`].
+struct FullGame {
+    bot: bool,
+    result: f32,
+    /// Resources brought home and villagers alive at 10 minutes.
+    eco10: Option<(f32, f32)>,
+    /// When it reached the Tool Age (frame).
+    tool_at: Option<u64>,
+}
+
+/// The last full games: wins against the bot (self-play wins and losses always balance), the
+/// economy at 10 minutes (of the sides whose game got that far), the Tool Age.
+pub struct FullReport {
+    pub bot_games: usize,
+    pub bot_wins: usize,
+    pub gathered10: f32,
+    pub vils10: f32,
+    /// Share of sides that reached the Tool Age, and its mean minute among them.
+    pub tool_share: f32,
+    pub tool_min: f32,
+}
+
 /// Timing from [`AsyncFightEnv::collect`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CollectStats {
@@ -1533,7 +1597,7 @@ pub struct CollectStats {
 
 enum Msg {
     Ask { env: usize, side: usize, obs: Vec<f32>, mask: Vec<bool>, rew: Option<f32>, lesson: Lesson },
-    End { env: usize, side: usize, rew: f32, ep: Episode, verbs: [u32; N_VERBS], lesson: Lesson, bot: bool, eco10: Option<(f32, f32)> },
+    End { env: usize, side: usize, rew: f32, ep: Episode, verbs: [u32; N_VERBS], lesson: Lesson, bot: bool, eco10: Option<(f32, f32)>, tool_at: Option<u64> },
 }
 
 struct Open {
@@ -1593,7 +1657,7 @@ pub struct AsyncFightEnv {
     pub curriculum: Arc<std::sync::Mutex<Curriculum>>,
     /// Each policy side of the last full games: `(against the bot, result, resources brought
     /// home and villagers at 10 minutes)`. Self-play wins and losses always balance.
-    full_games: VecDeque<(bool, f32, Option<(f32, f32)>)>,
+    full_games: VecDeque<FullGame>,
 }
 
 impl AsyncFightEnv {
@@ -1658,7 +1722,7 @@ impl AsyncFightEnv {
                     if g.done {
                         for s in 0..g.sides.len() {
                             let rew = g.end_reward(s);
-                            let msg = Msg::End { env, side: s, rew, ep: g.episode(s), verbs: g.sides[s].verb_hist, lesson: g.lesson, bot: g.bot.is_some(), eco10: g.sides[s].eco10 };
+                            let msg = Msg::End { env, side: s, rew, ep: g.episode(s), verbs: g.sides[s].verb_hist, lesson: g.lesson, bot: g.bot.is_some(), eco10: g.sides[s].eco10, tool_at: g.sides[s].tool_at };
                             if req.send(msg).is_err() {
                                 return;
                             }
@@ -1703,14 +1767,20 @@ impl AsyncFightEnv {
         std::mem::replace(&mut self.verbs, [0; N_VERBS])
     }
 
-    /// Over the last full games: `(games against the bot, wins among them, mean resources
-    /// brought home and mean villagers at 10 minutes of the sides whose game got that far)`.
-    pub fn full_report(&self) -> (usize, usize, f32, f32) {
-        let bot: Vec<_> = self.full_games.iter().filter(|g| g.0).collect();
-        let wins = bot.iter().filter(|g| g.1 > 0.5).count();
-        let eco: Vec<(f32, f32)> = self.full_games.iter().filter_map(|g| g.2).collect();
+    /// Over the last full games (each policy side).
+    pub fn full_report(&self) -> FullReport {
+        let bot: Vec<_> = self.full_games.iter().filter(|g| g.bot).collect();
+        let eco: Vec<(f32, f32)> = self.full_games.iter().filter_map(|g| g.eco10).collect();
         let n = eco.len().max(1) as f32;
-        (bot.len(), wins, eco.iter().map(|e| e.0).sum::<f32>() / n, eco.iter().map(|e| e.1).sum::<f32>() / n)
+        let tool: Vec<u64> = self.full_games.iter().filter_map(|g| g.tool_at).collect();
+        FullReport {
+            bot_games: bot.len(),
+            bot_wins: bot.iter().filter(|g| g.result > 0.5).count(),
+            gathered10: eco.iter().map(|e| e.0).sum::<f32>() / n,
+            vils10: eco.iter().map(|e| e.1).sum::<f32>() / n,
+            tool_share: tool.len() as f32 / self.full_games.len().max(1) as f32,
+            tool_min: tool.iter().sum::<u64>() as f32 / tool.len().max(1) as f32 / 1800.0,
+        }
     }
 
     fn handle(&mut self, msg: Msg, buf: &mut [Traj], n: &mut usize, eps: &mut Vec<Episode>) -> Option<Ask> {
@@ -1722,7 +1792,7 @@ impl AsyncFightEnv {
                 }
                 Some(Ask { env, side, lesson, obs, mask })
             }
-            Msg::End { env, side, rew, ep, verbs, lesson, bot, eco10 } => {
+            Msg::End { env, side, rew, ep, verbs, lesson, bot, eco10, tool_at } => {
                 if let Some(o) = self.open[env * SIDES + side].take() {
                     buf[env * SIDES + side].push(o, rew, true);
                     *n += 1;
@@ -1732,7 +1802,7 @@ impl AsyncFightEnv {
                 }
                 self.curriculum.lock().unwrap().record(lesson, ep.ret);
                 if lesson == Lesson::Full {
-                    self.full_games.push_back((bot, ep.ret, eco10));
+                    self.full_games.push_back(FullGame { bot, result: ep.ret, eco10, tool_at });
                     if self.full_games.len() > 100 {
                         self.full_games.pop_front();
                     }
@@ -2320,6 +2390,9 @@ mod tests {
             if step == 10 {
                 g.w.player_mut(side_player(0)).stats.gathered.food += 300.0;
             }
+            if step == 20 {
+                g.w.player_mut(side_player(0)).age = aoe_core::Age::Tool;
+            }
             g.act(UnitAction { verb: Verb::Hold as usize, slot: 0, cell: 0 });
         }
         assert!(!g.done);
@@ -2329,7 +2402,8 @@ mod tests {
         }
         g.done = true;
         let phi_t: Vec<f32> = g.sides.iter().map(|sd| sd.phi(&g.w)).collect();
-        assert!(phi_t[0] >= 0.15 - 1e-4 && (phi_t[0] + phi_t[1]).abs() < 1e-4, "zero-sum lead {phi_t:?}");
+        // 300 food (0.15) and the Tool Age (1.0), less the enemy's nothing.
+        assert!((phi_t[0] - 1.15).abs() < 1e-3 && (phi_t[0] + phi_t[1]).abs() < 1e-4, "zero-sum lead {phi_t:?}");
         for s in 0..g.sides.len() {
             total_r[s] += g.end_reward(s);
             let expected = g.sides[s].result.unwrap() + phi_t[s] - phi0[s].unwrap();

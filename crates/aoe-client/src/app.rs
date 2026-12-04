@@ -112,6 +112,12 @@ pub struct AoeApp {
     watch_latest: Option<crate::watch::Latest>,
     watching: Option<crate::watch::Watching>,
     watch_env: usize,
+    /// `--watch` following the game in progress (not `--finished`, not `--replay`).
+    watch_live: bool,
+    /// Live: the trainer's pace (game ticks per real second, smoothed) and when and at which
+    /// tick its game last grew.
+    live_rate: f32,
+    live_last: Option<(std::time::Instant, u64)>,
     /// `--replay`: the files' games, played in turn (empty when watching the trainer), the
     /// one playing, and a counter that gives each load a new id.
     watch_files: Vec<aoe_core::Replay>,
@@ -204,6 +210,9 @@ impl AoeApp {
             tps_timer: 0.0,
             status_notice: None,
             watch_env: watch.as_ref().map_or(0, |w| w.env),
+            watch_live: watch.as_ref().is_some_and(|w| w.live && w.files.is_empty()),
+            live_rate: 30.0,
+            live_last: None,
             watch_latest: watch.as_ref().map(|w| {
                 if w.files.is_empty() { crate::watch::start_poller(w) } else { std::sync::Arc::new(std::sync::Mutex::new(None)) }
             }),
@@ -290,6 +299,30 @@ impl AoeApp {
     /// Loads the newest game when none is playing, or a while after the current one ended.
     fn watch_poll(&mut self, ctx: &egui::Context, raw_dt: f32) {
         let Some(latest) = &self.watch_latest else { return };
+        // Live: more of the same game extends what is played; a new game is loaded at once.
+        if self.watch_live {
+            let Some((id, ticks)) = latest.lock().unwrap().as_ref().map(|r| (r.game_id, r.ticks)) else { return };
+            if let Some(w) = &mut self.watching
+                && w.rep.game_id == id
+            {
+                if ticks > w.rep.ticks
+                    && let Some(r) = latest.lock().unwrap().clone()
+                {
+                    let now = std::time::Instant::now();
+                    if let Some((t0, k0)) = self.live_last {
+                        let dt = now.duration_since(t0).as_secs_f32();
+                        if dt > 0.2 {
+                            let inst = ticks.saturating_sub(k0) as f32 / dt;
+                            self.live_rate = 0.7 * self.live_rate + 0.3 * inst;
+                        }
+                    }
+                    self.live_last = Some((now, ticks));
+                    w.rep = r;
+                }
+                return;
+            }
+            self.live_last = None;
+        }
         let skip = !self.watch_files.is_empty() && self.watching.is_some() && ctx.input(|i| i.key_pressed(egui::Key::N));
         if let Some(w) = &mut self.watching
             && w.next >= w.rep.cmds.len()
@@ -297,7 +330,7 @@ impl AoeApp {
         {
             w.done_for += raw_dt;
         }
-        let ready = skip || self.watching.as_ref().is_none_or(|w| self.world.tick >= w.rep.ticks && w.done_for > 4.0);
+        let ready = self.watch_live || skip || self.watching.as_ref().is_none_or(|w| self.world.tick >= w.rep.ticks && w.done_for > 4.0);
         if !ready {
             return;
         }
@@ -435,7 +468,8 @@ impl AoeApp {
             Some(w) => {
                 let (t, end) = (self.world.tick / 30, w.rep.ticks / 30);
                 let mut s = format!(
-                    "Xem env {} · ván {} · {}:{:02} / {}:{:02} · {}",
+                    "{} env {} · ván {} · {}:{:02} / {}:{:02} · {}",
+                    if self.watch_live { "Trực tiếp" } else { "Xem" },
                     self.watch_env,
                     w.rep.game_id,
                     t / 60,
@@ -446,11 +480,14 @@ impl AoeApp {
                 );
                 let sc = |p: u8| self.world.player(PlayerId(p)).score.total;
                 s += &format!(" · điểm {} – {}", sc(1), sc(2));
+                if self.watch_live {
+                    s += &format!(" · trainer ×{:.0}", self.live_rate / 30.0);
+                }
                 if let Some(d) = w.diverged {
                     s += &format!(" · LỆCH với trainer từ tick {d} (khác code/DAT?)");
                 }
                 if self.world.tick >= w.rep.ticks {
-                    s += " · hết ván, đang chờ ván mới";
+                    s += if self.watch_live { " · bắt kịp trainer" } else { " · hết ván, đang chờ ván mới" };
                 }
                 s
             }
@@ -3204,27 +3241,56 @@ impl AoeApp {
                 && !self.paused
                 && self.world.tick < w.rep.ticks
             {
-                self.sim_accumulator += raw_dt * self.game_speed;
-                let tick_dt = self.world.step_seconds();
-                let mut steps = 0;
-                while self.sim_accumulator >= tick_dt && steps < 64 && self.world.tick < w.rep.ticks {
-                    // Follow: the orders of this tick are shown before they are played.
-                    let tick = self.world.tick;
-                    let cmds: Vec<(PlayerId, aoe_core::Command)> =
-                        w.rep.cmds[w.next..].iter().take_while(|c| c.0 <= tick).filter(|c| c.0 == tick).map(|c| (c.1, c.2.clone())).collect();
-                    if !cmds.is_empty() && self.director.hold(&self.world, tick, &cmds) {
+                // Live: the trainer's pace, kept about 1.5 real seconds behind what it sent (it
+                // sends in bursts), a little faster when further behind, slower when closer.
+                if self.watch_live {
+                    let lag = (w.rep.ticks - self.world.tick) as f32;
+                    let buffer = (self.live_rate * 1.5).max(60.0);
+                    // Far behind (a game joined late): straight to the buffer.
+                    let jump = if lag > buffer * 6.0 { (lag - buffer) as u64 } else { 0 };
+                    for _ in 0..jump {
+                        if let Err(t) = w.rep.step(&mut self.world, &mut w.next) {
+                            w.diverged.get_or_insert(t);
+                        }
+                    }
+                    let lag = (w.rep.ticks - self.world.tick) as f32;
+                    let rate = self.live_rate.max(30.0) + (lag - buffer) * 0.8;
+                    self.sim_accumulator += (raw_dt * rate.max(0.0)).min(lag);
+                    let mut steps = 0;
+                    while self.sim_accumulator >= 1.0 && steps < 4000 && self.world.tick < w.rep.ticks {
+                        if let Err(t) = w.rep.step(&mut self.world, &mut w.next) {
+                            w.diverged.get_or_insert(t);
+                        }
+                        self.sim_accumulator -= 1.0;
+                        self.tps_counter += 1;
+                        steps += 1;
+                    }
+                    if self.world.tick >= w.rep.ticks {
                         self.sim_accumulator = 0.0;
-                        break;
                     }
-                    if let Err(t) = w.rep.step(&mut self.world, &mut w.next) {
-                        w.diverged.get_or_insert(t);
+                } else {
+                    self.sim_accumulator += raw_dt * self.game_speed;
+                    let tick_dt = self.world.step_seconds();
+                    let mut steps = 0;
+                    while self.sim_accumulator >= tick_dt && steps < 64 && self.world.tick < w.rep.ticks {
+                        // Follow: the orders of this tick are shown before they are played.
+                        let tick = self.world.tick;
+                        let cmds: Vec<(PlayerId, aoe_core::Command)> =
+                            w.rep.cmds[w.next..].iter().take_while(|c| c.0 <= tick).filter(|c| c.0 == tick).map(|c| (c.1, c.2.clone())).collect();
+                        if !cmds.is_empty() && self.director.hold(&self.world, tick, &cmds) {
+                            self.sim_accumulator = 0.0;
+                            break;
+                        }
+                        if let Err(t) = w.rep.step(&mut self.world, &mut w.next) {
+                            w.diverged.get_or_insert(t);
+                        }
+                        self.sim_accumulator -= tick_dt;
+                        self.tps_counter += 1;
+                        steps += 1;
                     }
-                    self.sim_accumulator -= tick_dt;
-                    self.tps_counter += 1;
-                    steps += 1;
-                }
-                if steps == 64 && self.sim_accumulator > tick_dt * 2.0 {
-                    self.sim_accumulator = 0.0;
+                    if steps == 64 && self.sim_accumulator > tick_dt * 2.0 {
+                        self.sim_accumulator = 0.0;
+                    }
                 }
             }
             self.tps_timer += raw_dt;

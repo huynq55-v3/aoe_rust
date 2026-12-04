@@ -44,6 +44,8 @@ struct State {
     events: VecDeque<(u64, String)>,
     /// Latest finished game per env as a `Replay` JSON (for `aoe-client --watch`).
     replays: Vec<String>,
+    /// The game being played per env, as recorded so far (for `aoe-client --watch`, live).
+    live: Vec<String>,
     /// Names of the two headline metrics (`score50`, `done50`) on the page, when not LênĐời2's.
     labels: Option<(String, String)>,
 }
@@ -204,6 +206,13 @@ impl StreamHub {
         let Ok(json) = serde_json::to_string(rep) else { return };
         let mut st = self.state.lock().unwrap();
         Self::set_slot(&mut st.replays, env, json);
+    }
+
+    /// Stores env `env`'s game in progress (recorded so far) for `GET /live/<env>`.
+    pub fn push_live(&self, env: usize, rep: &aoe_core::Replay) {
+        let Ok(json) = serde_json::to_string(rep) else { return };
+        let mut st = self.state.lock().unwrap();
+        Self::set_slot(&mut st.live, env, json);
     }
 
     /// Names the page's two headline metrics (e.g. win / draw shares instead of LênĐời2's).
@@ -440,11 +449,13 @@ impl StreamHub {
                 let _ = stream.write_all(body.as_bytes());
             }
             "/events" => self.serve_sse(stream),
-            p if p.starts_with("/replay/") => {
-                let body = p["/replay/".len()..]
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|env| self.state.lock().unwrap().replays.get(env).filter(|r| !r.is_empty()).cloned());
+            p if p.starts_with("/replay/") || p.starts_with("/live/") => {
+                let live = p.starts_with("/live/");
+                let body = p[if live { "/live/".len() } else { "/replay/".len() }..].parse::<usize>().ok().and_then(|env| {
+                    let st = self.state.lock().unwrap();
+                    let slots = if live { &st.live } else { &st.replays };
+                    slots.get(env).filter(|r| !r.is_empty()).cloned()
+                });
                 match body {
                     Some(b) => {
                         let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len());

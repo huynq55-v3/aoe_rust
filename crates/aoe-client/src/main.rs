@@ -78,7 +78,8 @@ fn parse_args() -> CliArgs {
                 // The address is optional: leave a following flag (`--watch --env 1`) unread.
                 let addr = it.next_if(|v| !v.starts_with("--")).unwrap_or_else(|| "127.0.0.1:8765".to_string());
                 let env = args.watch.as_ref().map_or(0, |w| w.env);
-                args.watch = Some(watch::WatchCfg { addr, env, files: Vec::new() });
+                let live = args.watch.as_ref().is_none_or(|w| w.live);
+                args.watch = Some(watch::WatchCfg { addr, env, live, files: Vec::new() });
             }
             "--replay" => {
                 // A replay file, or a folder of them (`eval_fight --replays DIR`).
@@ -92,7 +93,7 @@ fn parse_args() -> CliArgs {
                         vec![p]
                     };
                     files.sort();
-                    args.watch = Some(watch::WatchCfg { addr: String::new(), env: 0, files });
+                    args.watch = Some(watch::WatchCfg { addr: String::new(), env: 0, live: false, files });
                 }
             }
             "--play" => {
@@ -125,10 +126,15 @@ fn parse_args() -> CliArgs {
                 {
                     match &mut args.watch {
                         Some(w) => w.env = e,
-                        None => args.watch = Some(watch::WatchCfg { addr: "127.0.0.1:8765".to_string(), env: e, files: Vec::new() }),
+                        None => args.watch = Some(watch::WatchCfg { addr: "127.0.0.1:8765".to_string(), env: e, live: true, files: Vec::new() }),
                     }
                 }
             }
+            // `--watch`: only finished games, each played whole (not the game in progress).
+            "--finished" => match &mut args.watch {
+                Some(w) => w.live = false,
+                None => args.watch = Some(watch::WatchCfg { addr: "127.0.0.1:8765".to_string(), env: 0, live: false, files: Vec::new() }),
+            },
             "--quick-start" => args.quick_start = true,
             "--verify-assets" => args.verify_assets = true,
             "--windowed" => args.windowed = true,

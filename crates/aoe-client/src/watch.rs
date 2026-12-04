@@ -1,6 +1,9 @@
-//! `--watch HOST:PORT --env N`: plays the trainer's games (`aoe_core::Replay`, fetched from
-//! the stream server's `GET /replay/<env>`) in the game view. The client only watches:
-//! the world is rebuilt from the replay's config and stepped with the recorded commands.
+//! `--watch HOST:PORT --env N`: plays the trainer's game being played (`aoe_core::Replay`
+//! recorded so far, fetched from the stream server's `GET /live/<env>` every second) in the
+//! game view, following it as it goes; behind by more than a few seconds, it skips ahead.
+//! `--finished`: plays each finished game whole instead (`GET /replay/<env>`). The client
+//! only watches: the world is rebuilt from the replay's config and stepped with the recorded
+//! commands.
 //!
 //! `--replay PATH`: plays replay files instead (one file, or every `.json` of a folder, e.g.
 //! what `eval_fight --lesson ... --replays DIR` wrote), one after the other, round and round;
@@ -15,6 +18,8 @@ use std::time::Duration;
 pub struct WatchCfg {
     pub addr: String,
     pub env: usize,
+    /// The game in progress (default) or only finished games (`--finished`).
+    pub live: bool,
     /// `--replay`: files to play instead of asking the trainer.
     pub files: Vec<std::path::PathBuf>,
 }
@@ -36,29 +41,31 @@ pub fn load_files(files: &[std::path::PathBuf]) -> Vec<Replay> {
 /// Latest replay fetched, shared with the poller thread.
 pub type Latest = Arc<Mutex<Option<Replay>>>;
 
-/// Polls the trainer every 2 s; keeps the newest finished game.
+/// Polls the trainer: live, every second, the game in progress (or the last finished one
+/// from a trainer without `/live`); else every 2 s, the newest finished game.
 pub fn start_poller(cfg: &WatchCfg) -> Latest {
     let latest: Latest = Arc::new(Mutex::new(None));
-    let (addr, env, out) = (cfg.addr.clone(), cfg.env, Arc::clone(&latest));
+    let (addr, env, live, out) = (cfg.addr.clone(), cfg.env, cfg.live, Arc::clone(&latest));
     std::thread::spawn(move || {
-        let mut have: Option<u64> = None;
+        let mut have: Option<(u64, u64)> = None;
         loop {
-            if let Some(r) = fetch(&addr, env)
-                && have != Some(r.game_id)
+            let got = if live { fetch(&addr, "live", env).or_else(|| fetch(&addr, "replay", env)) } else { fetch(&addr, "replay", env) };
+            if let Some(r) = got
+                && have != Some((r.game_id, r.ticks))
             {
-                have = Some(r.game_id);
+                have = Some((r.game_id, r.ticks));
                 *out.lock().unwrap() = Some(r);
             }
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(if live { 1000 } else { 2000 }));
         }
     });
     latest
 }
 
-fn fetch(addr: &str, env: usize) -> Option<Replay> {
+fn fetch(addr: &str, what: &str, env: usize) -> Option<Replay> {
     let mut s = TcpStream::connect(addr).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
-    write!(s, "GET /replay/{env} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").ok()?;
+    write!(s, "GET /{what}/{env} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").ok()?;
     let mut buf = Vec::new();
     s.read_to_end(&mut buf).ok()?;
     let split = buf.windows(4).position(|w| w == b"\r\n\r\n")?;

@@ -16,6 +16,8 @@
 //!   enemy (default 0.05; 0 = only the result), kept, not paid back at the end.
 //! - `--gather-vs-enemy 0|1`: the economy reward less the enemy's gathering (1, default:
 //!   zero-sum) or own gathering only (0: the economy stage, the sides do not fight yet).
+//! - `--age-tool A`, `--age-bronze B`: full-game reward, kept, when the Tool / Bronze Age is
+//!   done (default 1 and 1.5; 1 is the reward of 2000 resources gathered at `--gather 0.05`).
 //! - `--win W`: weight of the full game's result in the reward (default 1; 0: economy only).
 //!   The win/loss statistics are not scaled.
 //! - `--gamma G`: discount per decision (default 0.997, ~330 decisions, a few game minutes):
@@ -72,6 +74,10 @@ fn main() {
     let vs_enemy = arg(&args, "--gather-vs-enemy", 1u8) != 0;
     aoe_rl::envs::fight::GATHER_VS_ENEMY.store(vs_enemy, std::sync::atomic::Ordering::Relaxed);
     println!("economy reward {gather} per 100 resources brought home{}", if vs_enemy { " (less the enemy's)" } else { " (own only)" });
+    let (age_tool, age_bronze): (f32, f32) = (arg(&args, "--age-tool", 1.0), arg(&args, "--age-bronze", 1.5));
+    aoe_rl::envs::fight::AGE_TOOL.store(age_tool.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    aoe_rl::envs::fight::AGE_BRONZE.store(age_bronze.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    println!("age reward: Tool {age_tool}, Bronze {age_bronze}");
     let win_w: f32 = arg(&args, "--win", 1.0);
     aoe_rl::envs::fight::WIN_WEIGHT.store(win_w.to_bits(), std::sync::atomic::Ordering::Relaxed);
     println!("result × {win_w}: win 1 + {fast_bonus} × max(0, 1 − minutes / {fast_min}), loss −1");
@@ -191,7 +197,7 @@ fn main() {
     let target = n_envs * ppo.cfg.n_steps;
     let mut csv = std::fs::File::create(&csv_out).unwrap();
     let lesson_cols: Vec<String> = LESSONS.iter().filter(|l| **l != Lesson::Full).map(|l| format!("{l:?}").to_lowercase()).collect();
-    writeln!(csv, "update,samples,secs,games,win50,loss50,draw50,len50,bot_games,bot_wins,gathered10,vils10,entropy,approx_kl,clip_frac,explained_var,{}", lesson_cols.join(",")).unwrap();
+    writeln!(csv, "update,samples,secs,games,win50,loss50,draw50,len50,bot_games,bot_wins,gathered10,vils10,tool_share,tool_min,entropy,approx_kl,clip_frac,explained_var,{}", lesson_cols.join(",")).unwrap();
     let mut eps: Vec<Episode> = Vec::new();
     let t0 = Instant::now();
     let (mut samples, mut upd) = (0usize, 0usize);
@@ -212,16 +218,22 @@ fn main() {
         let frac = |f: &dyn Fn(&Episode) -> bool| last().filter(|e| f(e)).count() as f32 / k.max(1) as f32;
         let (win, loss, draw) = (frac(&|e| e.ret > 0.5), frac(&|e| e.ret < -0.5), frac(&|e| e.ret.abs() <= 0.5));
         let len = last().map(|e| e.len as f32).sum::<f32>() / k.max(1) as f32 / 60.0;
-        let (bot_n, bot_w, g10, v10) = env.full_report();
+        let fr = env.full_report();
         let (lesson_avg, lesson_report) = {
             let c = env.curriculum.lock().unwrap();
             (c.avg, c.report())
         };
         writeln!(
             csv,
-            "{upd},{samples},{:.0},{},{win:.3},{loss:.3},{draw:.3},{len:.2},{bot_n},{bot_w},{g10:.0},{v10:.1},{:.4},{:.5},{:.4},{:.4},{}",
+            "{upd},{samples},{:.0},{},{win:.3},{loss:.3},{draw:.3},{len:.2},{},{},{:.0},{:.1},{:.3},{:.2},{:.4},{:.5},{:.4},{:.4},{}",
             t0.elapsed().as_secs_f64(),
             eps.len(),
+            fr.bot_games,
+            fr.bot_wins,
+            fr.gathered10,
+            fr.vils10,
+            fr.tool_share,
+            fr.tool_min,
             st.entropy,
             st.approx_kl,
             st.clip_frac,
@@ -252,7 +264,15 @@ fn main() {
                 mix.join(", ")
             );
             println!("         bài tập: {lesson_report}");
-            println!("         ván đủ: thắng bot {bot_w}/{bot_n} | phút 10: khai thác {g10:.0}, dân {v10:.1}");
+            println!(
+                "         ván đủ: thắng bot {}/{} | phút 10: khai thác {:.0}, dân {:.1} | lên đời công cụ {:.0}% (phút {:.1})",
+                fr.bot_wins,
+                fr.bot_games,
+                fr.gathered10,
+                fr.vils10,
+                fr.tool_share * 100.0,
+                fr.tool_min
+            );
         }
         if eval_job.as_ref().is_some_and(|j| j.0.is_finished()) {
             let (job, at) = eval_job.take().unwrap();
