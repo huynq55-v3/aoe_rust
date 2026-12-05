@@ -92,7 +92,7 @@ impl EntityPolicy {
     /// entity features (any of `extra_f`: models of several past sizes), privileged critic
     /// features (`extra_p`), or trailing verbs (`extra_v`) with zero weights (and mean bias for
     /// new verbs) so prior behaviour stays.
-    pub fn load_growing(self, path: &str, dm: Dims, hidden: usize, extra_f: &[usize], extra_p: usize, extra_v: usize) -> Self {
+    pub fn load_growing(self, path: &str, dm: Dims, hidden: usize, extra_f: &[usize], extra_p: usize, extra_v: &[usize]) -> Self {
         // Detach lazy file-backed tensors from disk so overwriting or deleting `.bpk` cannot fail.
         struct Materialize;
         impl burn::module::ModuleMapper for Materialize {
@@ -107,9 +107,15 @@ impl EntityPolicy {
             Ok(m) => return m.map(&mut Materialize),
             Err(e) => e,
         };
-        let mut candidates = vec![(0, 0, extra_v), (0, extra_p, 0)];
+        let mut candidates = vec![(0, extra_p, 0)];
+        for &dv in extra_v {
+            candidates.extend([(0, 0, dv), (0, extra_p, dv)]);
+        }
         for &df in extra_f {
-            candidates.extend([(df, 0, 0), (df, extra_p, 0), (df, extra_p, extra_v), (df, 0, extra_v)]);
+            candidates.extend([(df, 0, 0), (df, extra_p, 0)]);
+            for &dv in extra_v {
+                candidates.extend([(df, extra_p, dv), (df, 0, dv)]);
+            }
         }
         for (df, dp, dv) in candidates {
             if (df == 0 && dp == 0 && dv == 0) || df >= dm.f || dp > dm.p || dv >= dm.v {
@@ -275,6 +281,19 @@ pub struct EntityPpo {
     /// Epsilon exploration on the verb head: the policy is `(1 − ε)·π + ε·uniform` over the
     /// legal verbs, in sampling and in the PPO ratio alike (so it stays on-policy).
     pub eps: f32,
+    /// Targeted exploration: verbs to try more (`boost[verb]`), and the share of the choice
+    /// given to them, uniform over those legal in the row (none legal: back to the policy).
+    /// Counted in sampling and in the PPO ratio alike, as `eps`.
+    pub boost: Vec<bool>,
+    pub boost_eps: f32,
+    /// Self-imitation: what exploration (`eps`, `boost`) picked and turned out better than
+    /// expected (advantage > 0) is learnt into the policy itself, weighted by the share of the
+    /// pick owed to exploration. Without it a verb the policy gives ~0 learns ~nothing from
+    /// the picks exploration makes (its gradient through the mix is `π / mix` of the usual).
+    pub sil: f32,
+    /// Over the last update, per verb: the policy's own probability (no exploration) summed
+    /// over the rows where the verb was legal, and those rows.
+    pub own_prob: Vec<(f64, u64)>,
     /// Spatial heads for which `act_probs` takes the most likely cell even when it samples
     /// the verb (evaluating build placement: a rare verb such as a build is never the most
     /// likely one). Empty: none. A walk keeps its sampled cell (always the same most likely
@@ -319,6 +338,10 @@ impl EntityPpo {
             plain: dev,
             rng,
             eps: 0.0,
+            boost: Vec::new(),
+            boost_eps: 0.0,
+            sil: 0.0,
+            own_prob: Vec::new(),
             greedy_cells: Vec::new(),
             reference: None,
             kl_coef: 0.0,
@@ -385,20 +408,46 @@ impl EntityPpo {
     }
 
     /// Log-probs of the three heads: `(verb [B, V], pointer [B, K], cells [B, NSP, G*G], value [B])`.
-    fn log_probs(m: &EntityPolicy, t: Batch, eps: f32) -> (Tensor<2>, Tensor<2>, Tensor<3>, Tensor<1>, Batch) {
+    fn log_probs(m: &EntityPolicy, t: Batch, eps: f32, boost: (&[bool], f32)) -> (Tensor<2>, Tensor<2>, Tensor<3>, Tensor<1>, Batch) {
+        let (v_lp, _, _, k_lp, c_lp, val, t) = Self::log_probs_parts(m, t, eps, boost);
+        (v_lp, k_lp, c_lp, val, t)
+    }
+
+    /// As `log_probs`, with the verb head's parts: `(verb with exploration, the policy's own
+    /// verb log-probs, the exploration's probability of each verb [B, V], ...)`.
+    #[allow(clippy::type_complexity)]
+    fn log_probs_parts(m: &EntityPolicy, t: Batch, eps: f32, boost: (&[bool], f32)) -> (Tensor<2>, Tensor<2>, Tensor<2>, Tensor<2>, Tensor<3>, Tensor<1>, Batch) {
         let (v_lg, k_lg, c_lg, val) = m.forward(t.sc.clone(), t.pr.clone(), t.ent.clone(), t.pad.clone(), t.grid.clone());
         let [b, nsp, cells] = c_lg.dims();
         let mut v_lp = masked_log_softmax(v_lg, t.inv_v.clone());
-        if eps > 0.0 {
-            // Mix with the uniform over legal verbs; illegal verbs stay at ~0.
+        let own = v_lp.clone();
+        let mut explore = v_lp.clone().zeros_like();
+        let (bmask, beps) = boost;
+        let boosting = beps > 0.0 && bmask.iter().any(|&x| x);
+        if eps > 0.0 || boosting {
+            // Mix with the uniform over legal verbs, and over the legal boosted ones; illegal
+            // verbs stay at ~0.
             let legal = t.inv_v.clone().bool_not().float();
             let n = legal.clone().sum_dim(1).clamp_min(1.0);
-            let mix = v_lp.exp() * (1.0 - eps) + legal / n * eps + 1e-12;
+            let mut mix = legal.clone() / n * eps;
+            let mut keep = v_lp.clone().exp().ones_like() * (1.0 - eps);
+            if boosting {
+                let v = legal.dims()[1];
+                let bm: Vec<f32> = (0..v).map(|i| bmask.get(i).copied().unwrap_or(false) as u8 as f32).collect();
+                let bm = Tensor::<2>::from_data(TensorData::new(bm, [1, v]), &legal.device());
+                let boosted = legal.clone() * bm;
+                let nb = boosted.clone().sum_dim(1);
+                let share = nb.clone().greater_elem(0.0).float() * beps; // [B, 1]
+                mix = mix + boosted / nb.clamp_min(1.0) * share.clone();
+                keep = keep - share;
+            }
+            explore = mix.clone();
+            let mix = v_lp.exp() * keep + mix + 1e-12;
             v_lp = mix.log().mask_fill(t.inv_v.clone(), -1e9);
         }
         let k_lp = masked_log_softmax(k_lg, t.inv_k.clone());
         let c_lp = masked_log_softmax(c_lg.reshape([b * nsp, cells]), t.inv_c.clone().reshape([b * nsp, cells])).reshape([b, nsp, cells]);
-        (v_lp, k_lp, c_lp, val, t)
+        (v_lp, own, explore, k_lp, c_lp, val, t)
     }
 
     fn pick(&mut self, row: &[f32], greedy: bool) -> usize {
@@ -414,7 +463,7 @@ impl EntityPpo {
         let dm = self.dims;
         let b = obs.len() / dm.obs();
         let t = self.batch(obs, mask, b, &self.plain);
-        let (v_lp, k_lp, c_lp, val, _) = Self::log_probs(&self.model().valid(), t, self.eps);
+        let (v_lp, k_lp, c_lp, val, _) = Self::log_probs(&self.model().valid(), t, self.eps, (&self.boost, self.boost_eps));
         let v_lp = v_lp.into_data().try_to_vec::<f32>().unwrap();
         let k_lp = k_lp.into_data().try_to_vec::<f32>().unwrap();
         let c_lp = c_lp.into_data().try_to_vec::<f32>().unwrap();
@@ -493,7 +542,8 @@ impl EntityPpo {
         let weights = if r.group.len() == adv.len() { group_weights(&r.group) } else { vec![1.0; adv.len()] };
         let mut st = UpdateStats { explained_var: explained_variance(&r.val, &ret), ..Default::default() };
         let mut k = 0.0;
-        for _ in 0..self.cfg.epochs {
+        self.own_prob = vec![(0.0, 0); dm.v];
+        for epoch in 0..self.cfg.epochs {
             self.rng.shuffle(&mut order);
             for chunk in order.chunks(self.cfg.minibatch) {
                 let b = chunk.len();
@@ -508,11 +558,33 @@ impl EntityPpo {
                 let rt = f1(chunk.iter().map(|&i| ret[i]).collect());
                 let w = f1(chunk.iter().map(|&i| weights[i]).collect());
 
-                let (v_lp, k_lp, c_lp, v, t) = Self::log_probs(self.model(), t, self.eps);
+                let (v_lp, v_own, v_explore, k_lp, c_lp, v, t) = Self::log_probs_parts(self.model(), t, self.eps, (&self.boost, self.boost_eps));
+                if epoch == 0 {
+                    let own: Vec<f32> = v_own.clone().exp().into_data().iter::<f32>().collect();
+                    for (row, &i) in chunk.iter().enumerate() {
+                        for j in 0..dm.v {
+                            if r.mask[i * md + j] {
+                                self.own_prob[j].0 += own[row * dm.v + j] as f64;
+                                self.own_prob[j].1 += 1;
+                            }
+                        }
+                    }
+                }
                 let v_safe = v_lp.clone().mask_fill(t.inv_v.clone(), 0.0);
                 let k_safe = k_lp.clone().mask_fill(t.inv_k.clone(), 0.0);
                 let c_safe = c_lp.clone().mask_fill(t.inv_c.clone(), 0.0);
                 let c_flat = c_safe.clone().reshape([b, dm.nsp * cells]);
+                // Self-imitation: the share of the pick owed to exploration, times how much
+                // better than expected it went, learnt into the policy's own verb.
+                let sil = if self.sil > 0.0 {
+                    let taken_mix = v_lp.clone().gather(1, tv.clone()).reshape([b]).detach().exp();
+                    let owed = (v_explore.gather(1, tv.clone()).reshape([b]).detach() / taken_mix.clamp_min(1e-12)).clamp(0.0, 1.0);
+                    let good = a.clone().clamp_min(0.0);
+                    let own_taken = v_own.clone().mask_fill(t.inv_v.clone(), 0.0).gather(1, tv.clone()).reshape([b]);
+                    Some((own_taken * owed * good * w.clone()).mean().neg() * self.sil)
+                } else {
+                    None
+                };
                 let new_lp = v_lp.clone().gather(1, tv).reshape([b]) + use_k * k_safe.clone().gather(1, tk).reshape([b]) + use_c * c_flat.gather(1, tc).reshape([b]);
 
                 let ratio = (new_lp.clone() - old_lp.clone()).exp();
@@ -531,11 +603,14 @@ impl EntityPpo {
                 let ent_c = ent_c / (cells as f32).ln();
                 let ent = ((ent_v + w_k * ent_k + (w_c * ent_c).sum_dim(1).reshape([b])) * w.clone()).mean();
                 let mut loss = pl.clone() + vl.clone() * self.cfg.vf_coef - ent.clone() * self.cfg.ent_coef;
+                if let Some(sil) = sil {
+                    loss = loss + sil;
+                }
                 if self.kl_coef > 0.0
                     && let Some(ref_m) = &self.reference
                 {
                     let t_ref = self.batch(&obs, &mask, b, &self.plain);
-                    let (ref_v_lp, _, _, _, t_ref) = Self::log_probs(ref_m, t_ref, self.eps);
+                    let (ref_v_lp, _, _, _, t_ref) = Self::log_probs(ref_m, t_ref, self.eps, (&self.boost, self.boost_eps));
                     let ref_safe_data = ref_v_lp.mask_fill(t_ref.inv_v, 0.0).into_data();
                     let ref_safe = Tensor::<2>::from_data(ref_safe_data, &self.dev);
                     let kl = (v_p * (v_safe - ref_safe)).sum_dim(1).reshape([b]);
@@ -563,6 +638,38 @@ impl EntityPpo {
         st.approx_kl /= k;
         st.clip_frac /= k;
         st
+    }
+
+    /// Imitation of a script's orders (all heads, the policy's own probabilities, no value
+    /// target), weighted by `coef`, one pass; returns the share of rows whose verb the policy
+    /// already picks most.
+    pub fn imitate(&mut self, obs: &[f32], mask: &[bool], acts: &[UnitAction], coef: f32) -> f32 {
+        let dm = self.dims;
+        let (od, md, cells) = (dm.obs(), dm.mask(), dm.cells());
+        let mut order: Vec<usize> = (0..acts.len()).collect();
+        self.rng.shuffle(&mut order);
+        let (mut hit, mut tot) = (0usize, 0usize);
+        for chunk in order.chunks(self.cfg.minibatch) {
+            let b = chunk.len();
+            let o: Vec<f32> = chunk.iter().flat_map(|&i| obs[i * od..(i + 1) * od].iter().copied()).collect();
+            let m: Vec<bool> = chunk.iter().flat_map(|&i| mask[i * md..(i + 1) * md].iter().copied()).collect();
+            let t = self.batch(&o, &m, b, &self.dev);
+            let a: Vec<&UnitAction> = chunk.iter().map(|&i| &acts[i]).collect();
+            let (tv, tk, tc, use_k, use_c) = self.taken(&a, &self.dev);
+            let (v_lp, k_lp, c_lp, _, t) = Self::log_probs(self.model(), t, 0.0, (&[], 0.0));
+            let pred: Vec<i64> = v_lp.clone().argmax(1).into_data().iter::<i64>().collect();
+            hit += chunk.iter().zip(&pred).filter(|(i, p)| acts[**i].verb == **p as usize).count();
+            tot += b;
+            let v_safe = v_lp.mask_fill(t.inv_v, 0.0);
+            let k_safe = k_lp.mask_fill(t.inv_k, 0.0);
+            let c_flat = c_lp.mask_fill(t.inv_c, 0.0).reshape([b, dm.nsp * cells]);
+            let lp = v_safe.gather(1, tv).reshape([b]) + use_k * k_safe.gather(1, tk).reshape([b]) + use_c * c_flat.gather(1, tc).reshape([b]);
+            let loss = lp.mean().neg() * coef;
+            let grads = GradientsParams::from_grads(loss.backward(), self.model());
+            let model = self.model.take().unwrap();
+            self.model = Some(self.optim.step(self.cfg.lr, model, grads));
+        }
+        hit as f32 / tot.max(1) as f32
     }
 
     /// Weighted behaviour cloning of `acts` (all heads) plus the value head on `ret`;
@@ -596,7 +703,7 @@ impl EntityPpo {
                 let w_data: Vec<f32> = chunk.iter().map(|&i| verb_weights.get(acts[i].verb).copied().unwrap_or(1.0).max(0.0)).collect();
                 let wt = Tensor::<1>::from_data(TensorData::new(w_data, [b]), &self.dev);
                 // Behaviour cloning fits the policy itself, without the exploration mix.
-                let (v_lp, k_lp, c_lp, v, t) = Self::log_probs(self.model(), t, 0.0);
+                let (v_lp, k_lp, c_lp, v, t) = Self::log_probs(self.model(), t, 0.0, (&[], 0.0));
                 let pred: Vec<i64> = v_lp.clone().argmax(1).into_data().iter::<i64>().collect();
                 for (&i, &p) in chunk.iter().zip(&pred) {
                     let v_true = acts[i].verb;
@@ -689,6 +796,66 @@ mod tests {
     }
 
     #[test]
+    fn boosted_verbs_get_their_share_when_legal() {
+        let dims = Dims { s: 2, p: 1, k: 3, f: 2, c: 1, g: 2, v: 4, nsp: 1 };
+        let heads = Heads { pointer: vec![false; 4], cell: vec![None; 4] };
+        let mut ppo = EntityPpo::new(PpoConfig { hidden: 8, ..Default::default() }, dims, heads, Device::flex());
+        ppo.boost = vec![false, false, true, true];
+        ppo.boost_eps = 0.3;
+        let obs = vec![0.3; dims.obs()];
+        let mut mask = vec![true; dims.mask()];
+        mask[3] = false; // only verb 2 of the boosted is legal
+        let (_, _, _, probs) = ppo.act_probs(&obs, &mask, false);
+        assert!((probs.iter().sum::<f32>() - 1.0).abs() < 1e-4, "{probs:?}");
+        assert!(probs[2] >= 0.3 - 1e-5 && probs[3] < 1e-6, "{probs:?}");
+        // No boosted verb legal: the policy alone.
+        mask[2] = false;
+        let (_, _, _, probs) = ppo.act_probs(&obs, &mask, false);
+        assert!((probs.iter().sum::<f32>() - 1.0).abs() < 1e-4 && probs[2] < 1e-6, "{probs:?}");
+    }
+
+    /// A verb exploration picks (`boost`) that always pays: with self-imitation the policy's
+    /// own probability of it grows much more than without.
+    #[test]
+    fn self_imitation_learns_what_exploration_found() {
+        let dims = Dims { s: 2, p: 1, k: 3, f: 2, c: 1, g: 2, v: 4, nsp: 1 };
+        let heads = Heads { pointer: vec![false; 4], cell: vec![None; 4] };
+        let gain = |sil: f32| {
+            let cfg = PpoConfig { hidden: 8, epochs: 2, minibatch: 32, seed: 5, lr: 3e-3, ..Default::default() };
+            let mut ppo = EntityPpo::new(cfg, dims, heads.clone(), Device::flex());
+            ppo.boost = vec![false, false, false, true];
+            ppo.boost_eps = 0.3;
+            ppo.sil = sil;
+            let obs = vec![0.3; dims.obs() * 64];
+            let mask = vec![true; dims.mask() * 64];
+            let own = |ppo: &mut EntityPpo| {
+                ppo.boost_eps = 0.0;
+                let p = ppo.act_probs(&obs[..dims.obs()], &mask[..dims.mask()], true).3[3];
+                ppo.boost_eps = 0.3;
+                p
+            };
+            // The policy first all but forgot verb 3 (as houses after a long run without).
+            let zeros = vec![UnitAction { verb: 0, slot: 0, cell: 0 }; 64];
+            while own(&mut ppo) > 0.005 {
+                ppo.imitate(&obs, &mask, &zeros, 1.0);
+            }
+            let p0 = own(&mut ppo);
+            for _ in 0..10 {
+                let (act, logp, val, _) = ppo.act_probs(&obs, &mask, false);
+                let rew: Vec<f32> = act.iter().map(|a| (a.verb == 3) as u8 as f32).collect();
+                let r = EntityRollout { n_envs: 64, env_lens: vec![1; 64], obs: obs.clone(), mask: mask.clone(), act, logp, val, rew, done: vec![true; 64], last_val: vec![0.0; 64], group: Vec::new() };
+                ppo.update(&r);
+            }
+            let p1 = own(&mut ppo);
+            assert!(ppo.own_prob[3].1 > 0);
+            p1 - p0
+        };
+        let (without, with) = (gain(0.0), gain(1.0));
+        println!("own probability gained: without {without:.4}, with {with:.4}");
+        assert!(with > 3.0 * without.max(0.0) + 0.01, "own probability gained: without {without:.3}, with {with:.3}");
+    }
+
+    #[test]
     fn sampling_respects_masks_and_update_is_finite() {
         let dm = dims();
         let cfg = PpoConfig { hidden: 16, epochs: 2, minibatch: 8, seed: 3, ..Default::default() };
@@ -757,7 +924,7 @@ mod tests {
         old_ppo.model().clone().save_file(&path).unwrap();
 
         let mut new_ppo = EntityPpo::new(cfg, new_dm, new_heads, Device::flex());
-        let grown = new_ppo.model().clone().load_growing(&path, new_dm, 12, &[3], 4, 2);
+        let grown = new_ppo.model().clone().load_growing(&path, new_dm, 12, &[3], 4, &[2]);
         new_ppo.set_model(grown);
         let _ = std::fs::remove_file(format!("{path}.bpk"));
 

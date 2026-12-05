@@ -500,6 +500,8 @@ impl Skill for ElephantHunt {
                 }
                 return Status::Running;
             }
+            // Every idle one goes back to the meat, a part load in hand too (one that stepped
+            // back from the elephant with meat stood there till the carcass was empty).
             if e.resource_left > 0.0 {
                 if e.visible_now {
                     if !self.hunt_ordered {
@@ -513,7 +515,7 @@ impl Skill for ElephantHunt {
                             .filter(|&v| {
                                 belief
                                     .own_entity(v)
-                                    .is_some_and(|u| u.carry_amount <= 0.0 && matches!(u.state, EntityState::Idle))
+                                    .is_some_and(|u| matches!(u.state, EntityState::Idle))
                             })
                             .collect();
                         if !idle.is_empty() {
@@ -527,7 +529,7 @@ impl Skill for ElephantHunt {
                         .filter(|&v| {
                             belief
                                 .own_entity(v)
-                                .is_some_and(|u| u.carry_amount <= 0.0 && matches!(u.state, EntityState::Idle))
+                                .is_some_and(|u| matches!(u.state, EntityState::Idle))
                         })
                         .collect();
                     if !idle.is_empty() {

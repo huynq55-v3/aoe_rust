@@ -104,7 +104,23 @@ pub fn planner_tag() -> String {
     }
 }
 
-const SPOT_HOME: f32 = 4.0;
+/// `spot` pushes handed to the full planner (`Slot::full`).
+pub static SPOT_HANDED: AtomicU64 = AtomicU64::new(0);
+
+/// `spot`: a push given up after (seconds behind it without progress, seconds near it).
+fn spot_limits() -> (u32, u32) {
+    static V: std::sync::LazyLock<(u32, u32)> = std::sync::LazyLock::new(|| {
+        let g = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        (g("SPOT_STALL", PUSH_STALL), g("SPOT_MAX", PUSH_MAX))
+    });
+    *V
+}
+
+/// `spot`: shoot once the gazelle is this near home (walk to a drop site's edge).
+fn spot_home_at() -> f32 {
+    static V: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| std::env::var("SPOT_HOME").ok().and_then(|v| v.parse().ok()).unwrap_or(4.0));
+    *V
+}
 
 /// Starts (or stops) recording planner picks.
 pub fn record_plans(on: bool) {
@@ -190,6 +206,9 @@ impl GroupOutcome {
 
 #[derive(Clone, Default)]
 struct Slot {
+    /// `spot` mode: the rule's push stalled away from home, so this gazelle is pushed by the
+    /// full planner (the learnt planner's best tried, `PLAN_NET`) from now on.
+    full: bool,
     /// The planner twice found no way of pushing that gets the gazelle nearer home: leave
     /// it unless it is home.
     cornered: bool,
@@ -363,7 +382,7 @@ impl One {
             if self.slots[s].push.on {
                 // Found again every second: a mate's villager can scare the gazelle off it.
                 // In `spot` mode, reuse the path unless empty, >= 3 s old, or >= 3 tiles off it.
-                if plan_fast() != PlanFast::Spot
+                if !self.spot(s)
                     || self.slots[s].path.is_empty()
                     || self.t >= self.slots[s].way_t + 3
                     || along(&self.slots[s].path, tp).0 >= 3.0
@@ -768,8 +787,8 @@ impl One {
         // Home: at a drop, or within `SPOT_HOME` of one (by the walk, or straight when no
         // walk is kept: the full planner keeps none once the gazelle is home).
         let k = if is_home(&self.world, t.pos)
-            || sl.way.is_some_and(|w| w.1 <= SPOT_HOME)
-            || (sl.way.is_none() && home_gap(&self.world, t.pos) <= SPOT_HOME)
+            || sl.way.is_some_and(|w| w.1 <= spot_home_at())
+            || (sl.way.is_none() && home_gap(&self.world, t.pos) <= spot_home_at())
         {
             0
         } else if sl.push.gave_up {
@@ -782,9 +801,14 @@ impl One {
         SHOTS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Slot `s` is pushed by the `spot` rule (not handed to the full planner, `Slot::full`).
+    fn spot(&self, s: usize) -> bool {
+        plan_fast() == PlanFast::Spot && !self.slots[s].full
+    }
+
     fn spot_home(&self, s: usize) -> bool {
-        plan_fast() == PlanFast::Spot
-            && (self.slots[s].push.gave_up || self.slots[s].way.is_some_and(|w| w.1 <= SPOT_HOME))
+        self.spot(s)
+            && (self.slots[s].push.gave_up || self.slots[s].way.is_some_and(|w| w.1 <= spot_home_at()))
     }
 
     /// Slot `s`'s gazelle is alive and in sight, farther than `HOME_AT` from home.
@@ -913,7 +937,7 @@ impl One {
 
     /// Worth starting a push: as `push_live`, and farther than `HOME_AT` from home.
     fn push_wanted(&self, s: usize) -> bool {
-        if plan_fast() == PlanFast::Spot {
+        if self.spot(s) {
             return self.push_live(s) && !self.spot_home(s);
         }
         self.push_live(s) && self.target_idx(s).is_some_and(|i| !is_home(&self.world, self.world.entities[i].pos))
@@ -999,7 +1023,7 @@ impl One {
             1..=8 => {
                 let (dx, dy) = DIRS[a - 1];
                 let dest = e.pos + Vec2::new(dx, dy).normalize() * STEP_TILES;
-                if plan_fast() == PlanFast::Spot {
+                if self.spot(s) {
                     Some(Command::Move { units: vec![id], target: dest })
                 } else {
                     Some(self.sneak_move(s, id, e.pos, dest))
@@ -1013,7 +1037,7 @@ impl One {
                 if self.not_home(s) {
                     return None;
                 }
-                if plan_fast() == PlanFast::Spot {
+                if self.spot(s) {
                     return Some(Command::Gather { units: vec![id], target: sl.target.unwrap() });
                 }
                 // Far from a live gazelle: sneak up to 3.5 tiles behind it (out of its and
@@ -1038,7 +1062,7 @@ impl One {
                 Some(Command::Gather { units: vec![id], target: sl.target.unwrap() })
             }
             11 => (e.pos.distance(sl.last_seen) > 2.0).then(|| {
-                if plan_fast() == PlanFast::Spot {
+                if self.spot(s) {
                     Command::Move { units: vec![id], target: sl.last_seen }
                 } else {
                     self.sneak_move(s, id, e.pos, sl.last_seen)
@@ -1051,8 +1075,16 @@ impl One {
                     return None;
                 }
                 let d = sl.way?.0;
-                if plan_fast() == PlanFast::Spot {
-                    let spot = push_target_avoiding(&self.world, e.pos, t.pos, d, sl.push.side, &self.mates_targets(s)).map(|x| x.0).unwrap_or(t.pos);
+                if self.spot(s) {
+                    let mut spot = push_target_avoiding(&self.world, e.pos, t.pos, d, sl.push.side, &self.mates_targets(s)).map(|x| x.0).unwrap_or(t.pos);
+                    // The engine does not move a unit to a point in its own tile: the order
+                    // was given again every second and the villager stood twitching by the
+                    // gazelle. Go on the same way into the next tile.
+                    let tile = |q: Vec2| (q.x.floor() as i32, q.y.floor() as i32);
+                    if tile(spot) == tile(e.pos) {
+                        let dir = (spot - e.pos).normalize_or((t.pos - e.pos).normalize_or_zero());
+                        spot = [1.2f32, 1.6, 2.0].iter().map(|&r| e.pos + dir * r).find(|&q| tile(q) != tile(e.pos) && walk_mask(&self.world, q)).unwrap_or(t.pos);
+                    }
                     return Some(Command::Move { units: vec![id], target: spot });
                 }
                 // Carrying out a way of pushing; farther: sneak round behind it, or (nowhere
@@ -1253,7 +1285,7 @@ impl One {
                 }
                 continue;
             }
-            let spot_mode = plan_fast() == PlanFast::Spot;
+            let spot_mode = self.spot(s);
             let mut a = acts[s];
             // Home and about to be shot: the planner picks where from (and the shooting way
             // being carried out goes on), whatever the policy says.
@@ -1275,11 +1307,22 @@ impl One {
             }
             let geo = self.push_geo(s);
             let was_on = self.slots[s].push.on;
-            let on = if spot_mode {
-                self.slots[s].push.step_with(a, geo, PUSH_STALL, f32::MAX, PUSH_MAX)
+            let mut on = if spot_mode {
+                self.slots[s].push.step_with(a, geo, spot_limits().0, f32::MAX, spot_limits().1)
             } else {
                 self.slots[s].push.step_with(a, geo, u32::MAX, 0.0, u32::MAX)
             };
+            // The rule's push stalled away from home: the full planner takes this gazelle on
+            // (when the learnt planner is there to keep it cheap), the push going on.
+            if spot_mode && !on && self.slots[s].push.gave_up && plan_net().is_some() && geo.is_some_and(|g| g.3 > spot_home_at()) {
+                debug_log(|| format!("t{} slot{s} spot push stalled: the full planner takes over", self.t));
+                SPOT_HANDED.fetch_add(1, Relaxed);
+                let sl = &mut self.slots[s];
+                sl.full = true;
+                sl.push.gave_up = false;
+                sl.path.clear();
+                on = sl.push.step_with(12, geo, u32::MAX, 0.0, u32::MAX);
+            }
             if !on {
                 self.slots[s].plan = None;
                 self.slots[s].no_gain = 0;
@@ -1293,7 +1336,7 @@ impl One {
                 let _ = (v, t, d);
                 // Home: shoot it.
                 if spot_mode {
-                    if len <= SPOT_HOME || is_home(&self.world, t) {
+                    if len <= spot_home_at() || is_home(&self.world, t) {
                         self.slots[s].push.on = false;
                         self.slots[s].plan = None;
                         self.slots[s].no_gain = 0;

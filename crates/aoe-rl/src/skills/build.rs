@@ -135,6 +135,23 @@ pub fn spot_for_building(
     best.map(|b| b.0)
 }
 
+/// Every spot (top-left tile) for `kind` whose centre is within `reach` tiles of `near`.
+pub fn valid_spots(w: &World, belief: &Belief, kind: UnitKind, near: Vec2, reach: i32) -> Vec<(i32, i32)> {
+    let (fw, fh) = kind.footprint();
+    let is_dropsite = matches!(kind, UnitKind::StoragePit | UnitKind::Granary);
+    let mut out = Vec::new();
+    for dy in -reach..=reach {
+        for dx in -reach..=reach {
+            let tl = (near.x as i32 + dx - fw / 2, near.y as i32 + dy - fh / 2);
+            let c = Vec2::new(tl.0 as f32 + fw as f32 * 0.5, tl.1 as f32 + fh as f32 * 0.5);
+            if c.distance(near) <= reach as f32 && valid_spot(w, belief, kind, is_dropsite, tl) {
+                out.push(tl);
+            }
+        }
+    }
+    out
+}
+
 /// The spot for `kind` near `near` for builders standing at `from`.
 pub fn spot(w: &World, belief: &Belief, kind: UnitKind, near: Vec2, reach: i32, from: Vec2) -> Option<(i32, i32)> {
     spot_for_building(w, belief, kind, near, reach, from, false)

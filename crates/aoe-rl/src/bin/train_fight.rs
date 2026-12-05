@@ -18,6 +18,7 @@
 //!   zero-sum) or own gathering only (0: the economy stage, the sides do not fight yet).
 //! - `--age-tool A`, `--age-bronze B`: full-game reward, kept, when the Tool / Bronze Age is
 //!   done (default 1 and 1.5; 1 is the reward of 2000 resources gathered at `--gather 0.05`).
+//! - `--explore-cap P`: only the first P% of the map newly explored counts (default 10).
 //! - `--explore W`: full-game reward per 1% of the map newly explored, own only, kept (default
 //!   0.01: the whole map opened pays 1, as the Tool Age).
 //! - `--wood-cap1 N`, `--wood-cap2 N`: wood counted in full in the Stone / Tool Age (350,
@@ -25,6 +26,10 @@
 //!   counted is the next one once its research has started.
 //! - `--drop W`: full-game reward per 1000 of short trips (amount brought home × how much
 //!   less than 10 tiles it was carried, weighed by age like the gathering), kept (default 0.05).
+//! - `--vil-cap1 N`: the villager cap before the Bronze Age (default 16: Palmyra goes up with
+//!   about that, and makes none more from the Tool to the Bronze Age); `--vil-cap` after.
+//! - `--vil W`, `--vil-cap N`: full-game reward per villager alive beyond the 3 at the start,
+//!   up to N, kept (default 0.05, 25).
 //! - `--kill W`: full-game reward per 100 of value (cost) of enemy units and buildings
 //!   destroyed less own losses, kept (default 0.03).
 //! - `--win W`: weight of the full game's result in the reward (default 1; 0: economy only).
@@ -35,6 +40,31 @@
 //!   N games of each placement lesson on (`bg`, `bs`) with the build cell the most likely
 //!   one, on a thread of their own (`envs::lesson_eval`); printed and written to
 //!   `<csv-out>_eval.csv`.
+//! - `--try "A,B,..."`, `--try-share S`: targeted exploration: a share S (default 0.1) of the
+//!   choice goes to the named actions whenever one is legal (names as `verb_by_name`: "house",
+//!   "BS", "BG", "BM", "BF", "tool age", "train villager", ...), counted in the PPO ratio as `--eps`.
+//! - `--build-cost F` (default 1): each building placed costs F × the gathering reward of its
+//!   cost, so a drop site pays only through the shorter trips it brings.
+//! - `--try "BG"`: Granary building tried, and every one put at a random spot by a berry patch
+//!   without one whatever cell was picked (imitated); called off when there is none.
+//! - `--try "force 3 BE first two age"`: in the Stone and Tool Ages, 3 houses built as soon as
+//!   the wood is there, one at a time, by the villager nearest the TC (the house script; imitated).
+//! - `--try "scout first BG"`: at the start the villagers fan out (a sector each) till a berry
+//!   patch is found, then the nearest builds a Granary by it, the rest let go (imitated).
+//! - `--try "BG2 after BS"`: a second Granary is called off while there is no Storage Pit.
+//! - `--try "force BS"`: no Storage Pit yet, the wood there and house room for more than 2
+//!   more villagers: one is built at once by the forest (a woodcutter taken; imitated).
+//! - `--try "smart BE"`: House building tried, and every House (the policy's or the house
+//!   script's) put at least 4 tiles (a farm and a lane) from the Town Centre (imitated).
+//! - `--try "first berry"`: the first 6 villagers asked once berries are known go to the
+//!   berry patch nearest home, whatever the policy picked (a build or script verb let through).
+//! - `--try "BB tool age"`: a Barracks the policy builds in the Stone Age is called off.
+//! - `--try "first BS"`: the Storage Pit tried, and the policy's first one called off before
+//!   any Granary, else put right by the forest whatever cell it picked (the spot imitated).
+//! - `--sil S`: self-imitation (default 0.1 with `--try`, else 0): a pick exploration made
+//!   that paid off is learnt into the policy itself, so it stays once `--try` is dropped.
+//! - `--imitate C`: the scripts' orders (the elephant hunt) turned into each unit's own action
+//!   and imitated after each update, weight C (off by default).
 //! - `--eps E`: epsilon exploration on the verb head (default 0.05): a share E of the choice is
 //!   uniform over the legal verbs.
 //! - `--demos DIR`: first learn by imitation from the games a person played in the client
@@ -60,6 +90,41 @@ fn arg<T: std::str::FromStr>(args: &[String], name: &str, def: T) -> T {
 }
 
 fn main() {
+    // The gazelle hunt script's planner (`--gazelle-planner`): `spot` (default: a rule, no
+    // copy of the world run ahead; a push it stalls on, away from home, is handed to the learnt
+    // planner's best tried one by one), `spot-only` (the rule alone: cheapest, shot where stalled), `net` (the
+    // learnt planner's best `--plan-topk K`, default 5, tried on copies of the world), `full`
+    // (every way tried; slowest). Trying ways takes the CPU the policy needs.
+    {
+        let a: Vec<String> = std::env::args().collect();
+        let mode: String = arg(&a, "--gazelle-planner", "spot".to_string());
+        let k: String = arg(&a, "--plan-topk", "5".to_string());
+        let net: String = arg(&a, "--plan-net", "target/plan_net.bpk".to_string());
+        if std::env::var("PLAN_NET").is_err() && std::env::var("PLAN_FAST").is_err() {
+            // SAFETY: at the start of main, before any other thread.
+            unsafe {
+                match mode.as_str() {
+                    "spot-only" => std::env::set_var("PLAN_FAST", "spot"),
+                    "spot" => {
+                        std::env::set_var("PLAN_FAST", "spot");
+                        // A push the rule stalls on is handed to the learnt planner's best.
+                        if std::path::Path::new(&net).exists() {
+                            std::env::set_var("PLAN_NET", &net);
+                            std::env::set_var("PLAN_TOPK", &k);
+                        }
+                    }
+                    "net" if std::path::Path::new(&net).exists() => {
+                        std::env::set_var("PLAN_NET", &net);
+                        std::env::set_var("PLAN_TOPK", &k);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let tag = aoe_rl::envs::hunt_group::planner_tag();
+        let handed = if tag == "spot" && std::env::var("PLAN_NET").is_ok() { " (stalled pushes handed to the learnt planner)" } else { "" };
+        println!("gazelle planner: {tag}{handed}");
+    }
     let args: Vec<String> = std::env::args().collect();
     let minutes: f64 = arg(&args, "--minutes", 60.0);
     let n_envs: usize = arg(&args, "--envs", 16);
@@ -89,18 +154,32 @@ fn main() {
     println!("age reward: Tool {age_tool}, Bronze {age_bronze}");
     let explore: f32 = arg(&args, "--explore", 0.01);
     aoe_rl::envs::fight::EXPLORE_SHAPE.store(explore.to_bits(), std::sync::atomic::Ordering::Relaxed);
-    println!("exploration reward {explore} per 1% of the map");
+    let explore_cap: f32 = arg(&args, "--explore-cap", 10.0);
+    aoe_rl::envs::fight::EXPLORE_CAP.store(explore_cap.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    println!("exploration reward {explore} per 1% of the map, the first {explore_cap}% newly explored only");
     {
         let mut ew = aoe_rl::envs::fight::ECO_WEIGHTS.write().unwrap();
         ew.wood_cap[0] = arg(&args, "--wood-cap1", ew.wood_cap[0]);
         ew.wood_cap[1] = arg(&args, "--wood-cap2", ew.wood_cap[1]);
         ew.over = arg(&args, "--wood-over", ew.over);
         ew.w[1][2] = arg(&args, "--gold2", ew.w[1][2]);
-        println!("gathering by age (food, wood, gold, stone): {:?}, wood counted in full up to {:?} then × {}", ew.w, ew.wood_cap, ew.over);
+        ew.w[0][1] = arg(&args, "--wood1", ew.w[0][1]);
+        ew.food_cap[0] = arg(&args, "--food-cap1", ew.food_cap[0]);
+        println!("gathering by age (food, wood, gold, stone): {:?}, wood counted in full up to {:?}, food up to {:?}, then × {}", ew.w, ew.wood_cap, ew.food_cap, ew.over);
     }
     let drop: f32 = arg(&args, "--drop", 0.05);
     aoe_rl::envs::fight::DROP_SHAPE.store(drop.to_bits(), std::sync::atomic::Ordering::Relaxed);
     println!("short trip reward {drop} per 1000 of amount × (10 − tiles carried), weighed by age like the gathering");
+    let vil: f32 = arg(&args, "--vil", 0.05);
+    let vil_cap: u32 = arg(&args, "--vil-cap", 25);
+    aoe_rl::envs::fight::VIL_SHAPE.store(vil.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    aoe_rl::envs::fight::VIL_CAP.store(vil_cap, std::sync::atomic::Ordering::Relaxed);
+    let vil_cap1: u32 = arg(&args, "--vil-cap1", 16);
+    aoe_rl::envs::fight::VIL_CAP_STONE.store(vil_cap1, std::sync::atomic::Ordering::Relaxed);
+    println!("villager reward {vil} per villager alive beyond the first 3, up to {vil_cap1} before the Bronze Age (Stone and Tool), {vil_cap} from the Bronze Age");
+    let build_cost: f32 = arg(&args, "--build-cost", 1.0);
+    aoe_rl::envs::fight::BUILD_COST.store(build_cost.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    println!("building costs {build_cost} × the gathering reward of its resources (repaid only by what it brings)");
     let kill: f32 = arg(&args, "--kill", 0.03);
     aoe_rl::envs::fight::KILL_SHAPE.store(kill.to_bits(), std::sync::atomic::Ordering::Relaxed);
     println!("fight reward {kill} per 100 of value destroyed less value lost");
@@ -128,6 +207,83 @@ fn main() {
     println!("gamma {}, lambda {}", cfg.gamma, cfg.lam);
     let mut ppo = EntityPpo::new(cfg, DIMS, heads(), Device::flex());
     ppo.eps = arg(&args, "--eps", 0.05f32);
+    // Targeted exploration: `--try "house,BS,BG,tool age" --try-share 0.1`.
+    let tries: String = arg(&args, "--try", String::new());
+    if !tries.trim().is_empty() {
+        let mut boost = vec![false; aoe_rl::envs::fight::N_VERBS];
+        for name in tries.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+            // "first BS": the Storage Pit tried, and the first one put by the script: called off
+            // before any Granary, else right by the forest whatever cell was picked (imitated).
+            let key = name.to_lowercase().replace([' ', '_', '-'], "");
+            if key == "force3befirsttwoage" || key == "force3befirsttwoages" || key == "force3be" || key == "force3houses" {
+                aoe_rl::envs::fight::HOOK_FORCE_HOUSES.store(true, std::sync::atomic::Ordering::Relaxed);
+                println!("force 3 BE first two age: in the Stone and Tool Ages, 3 houses built as soon as the wood is there, one at a time (imitated)");
+                continue;
+            }
+            if key == "scoutfirstbg" || key == "scoutbg" {
+                aoe_rl::envs::fight::HOOK_SCOUT_BG.store(true, std::sync::atomic::Ordering::Relaxed);
+                println!("scout first BG: at the start the villagers fan out till a berry patch is found, then the nearest builds a Granary by it (imitated)");
+                continue;
+            }
+            if key == "bg2afterbs" || key == "nobg2" {
+                aoe_rl::envs::fight::HOOK_BG2_AFTER_BS.store(true, std::sync::atomic::Ordering::Relaxed);
+                println!("BG2 after BS: no second Granary before a Storage Pit");
+                continue;
+            }
+            if key == "forcebs" {
+                aoe_rl::envs::fight::HOOK_FORCE_BS.store(true, std::sync::atomic::Ordering::Relaxed);
+                println!("force BS: no Storage Pit yet, the wood there and house room for more than 2 more villagers: one is built at once by the forest (imitated)");
+                continue;
+            }
+            if key == "smartbe" || key == "smartbarracks" {
+                aoe_rl::envs::fight::HOOK_SMART_BE.store(true, std::sync::atomic::Ordering::Relaxed);
+                println!("smart BE: every House at least 4 tiles (a farm and a lane) from the Town Centre (imitated)");
+                boost[aoe_rl::envs::fight::verb_by_name("BE").unwrap()] = true;
+                continue;
+            }
+            if key == "firstberry" || key == "firstberries" {
+                aoe_rl::envs::fight::HOOK_FIRST_BERRY.store(true, std::sync::atomic::Ordering::Relaxed);
+                println!("first berry: the first 6 villagers asked once berries are known go to the patch nearest home and stay till it is picked clean (imitated)");
+                continue;
+            }
+            if key == "bbtoolage" || key == "nobbstone" {
+                aoe_rl::envs::fight::HOOK_BB_TOOL.store(true, std::sync::atomic::Ordering::Relaxed);
+                println!("BB tool age: a Barracks in the Stone Age is called off");
+                continue;
+            }
+            let name = if key == "firstbs" || key == "firststoragepit" {
+                aoe_rl::envs::fight::HOOK_FIRST_BS.store(true, std::sync::atomic::Ordering::Relaxed);
+                println!("first BS: the first Storage Pit called off before any Granary, else put right by the forest (imitated)");
+                "BS"
+            } else if key == "bg" {
+                aoe_rl::envs::fight::HOOK_BG.store(true, std::sync::atomic::Ordering::Relaxed);
+                println!("BG: every Granary put at a random spot by a berry patch without one, else called off (imitated)");
+                "build granary"
+            } else {
+                name
+            };
+            let v = aoe_rl::envs::fight::verb_by_name(name).unwrap_or_else(|| panic!("--try: no action named {name:?}"));
+            boost[v] = true;
+        }
+        ppo.boost = boost;
+        ppo.boost_eps = arg(&args, "--try-share", 0.1f32);
+        let names: Vec<String> = (0..aoe_rl::envs::fight::N_VERBS).filter(|&v| ppo.boost[v]).map(aoe_rl::envs::fight::verb_name).collect();
+        println!("targeted exploration: {:.0}% of the choice to {names:?} when legal", ppo.boost_eps * 100.0);
+    }
+    ppo.sil = arg(&args, "--sil", if ppo.boost_eps > 0.0 { 0.1f32 } else { 0.0 });
+    if ppo.sil > 0.0 {
+        println!("self-imitation {}: what exploration picked and paid off is learnt by the policy itself", ppo.sil);
+    }
+    // The gazelle hunt verb only when asked for (its planner is costly).
+    let gazelle = args.iter().any(|a| a == "--gazelle") || ppo.boost.get(aoe_rl::envs::fight::GAZELLE).copied().unwrap_or(false);
+    aoe_rl::envs::fight::GAZELLE_ON.store(gazelle, std::sync::atomic::Ordering::Relaxed);
+    println!("hunt gazelle: {}", if gazelle { "on" } else { "off (name it in --try, or --gazelle)" });
+    // The scripts' orders (the elephant hunt) imitated by the policy, each unit's own action.
+    let imitate: f32 = arg(&args, "--imitate", 0.0f32);
+    if imitate > 0.0 {
+        aoe_rl::envs::fight::IMITATE.store(true, std::sync::atomic::Ordering::Relaxed);
+        println!("imitating the scripts' orders × {imitate}");
+    }
     ppo.kl_coef = arg(&args, "--kl-coef", 0.0f32);
     let value_warmup: usize = arg(&args, "--value-warmup", 0);
     println!("epsilon (verb head) {}", ppo.eps);
@@ -160,7 +316,7 @@ fn main() {
             let fmt_grp = |h: usize, t: usize| if t == 0 { "-".to_string() } else { format!("{:.0}%", h as f32 / t as f32 * 100.0) };
             for e in 0..bc_epochs {
                 let (acc, per_verb) = ppo.bc_update(&d.obs, &d.mask, &d.act, &d.ret, &verb_weights, 1);
-                let (sh, st) = per_verb[STEP_BASE..N_VERBS].iter().fold((0usize, 0usize), |a, &(h, t)| (a.0 + h, a.1 + t));
+                let (sh, st) = per_verb[STEP_BASE..aoe_rl::envs::fight::GAZELLE].iter().fold((0usize, 0usize), |a, &(h, t)| (a.0 + h, a.1 + t));
                 let (ch, ct) = per_verb[Verb::Click as usize];
                 let (kh, kt) = per_verb[Verb::Keep as usize];
                 println!(
@@ -227,6 +383,9 @@ fn main() {
     let mut eps: Vec<Episode> = Vec::new();
     let t0 = Instant::now();
     let (mut samples, mut upd) = (0usize, 0usize);
+    // Script orders imitated since the last report, and how many of the last batch's verbs
+    // the policy already picks most.
+    let mut imit_seen = (0usize, 0.0f32);
     while t0.elapsed().as_secs_f64() < minutes * 60.0 {
         let (r, cs) = env.collect(&mut ppo, target, min_batch, wait_us, &mut eps);
         samples += r.rew.len();
@@ -237,7 +396,18 @@ fn main() {
         }
         let t = Instant::now();
         let st = ppo.update(&r);
+        let shown = env.take_shown();
+        let imit = (imitate > 0.0 && !ppo.value_only && !shown.is_empty()).then(|| {
+            let obs: Vec<f32> = shown.iter().flat_map(|x| x.obs.iter().copied()).collect();
+            let mask: Vec<bool> = shown.iter().flat_map(|x| x.mask.iter().copied()).collect();
+            let act: Vec<_> = shown.iter().map(|x| x.act).collect();
+            (shown.len(), ppo.imitate(&obs, &mask, &act, imitate))
+        });
         let ppo_s = t.elapsed().as_secs_f64();
+        if let Some(x) = imit {
+            imit_seen.0 += x.0;
+            imit_seen.1 = x.1;
+        }
         upd += 1;
         let k = eps.len().min(50);
         let last = || eps.iter().rev().take(k);
@@ -292,6 +462,22 @@ fn main() {
                 mix.join(", ")
             );
             println!("         bài tập: {lesson_report}");
+            // The policy's own probability (no exploration) of the actions tried more, and of
+            // the elephant hunt, when legal: whether it learns them for real.
+            let watch: Vec<usize> = (0..N_VERBS).filter(|&v| ppo.boost.get(v).copied().unwrap_or(false) || v == aoe_rl::envs::fight::Verb::Elephant as usize || v == aoe_rl::envs::fight::GAZELLE || v == aoe_rl::envs::fight::HOUSE || v == aoe_rl::envs::fight::SCOUT || v == aoe_rl::envs::fight::BG_SCRIPT || v == aoe_rl::envs::fight::LION || v == aoe_rl::envs::fight::WOOD).collect();
+            let own: Vec<String> = watch
+                .iter()
+                .filter_map(|&v| ppo.own_prob.get(v).filter(|p| p.1 > 0).map(|p| format!("{} {:.1}% ({} lần)", verb_name(v), p.0 / p.1 as f64 * 100.0, p.1)))
+                .collect();
+            if !own.is_empty() || imit_seen.0 > 0 {
+                println!(
+                    "         tự học: xác suất riêng khi được phép: {} | bắt chước script: {} mẫu, mạng đã chọn đúng {:.0}%",
+                    if own.is_empty() { "-".to_string() } else { own.join(", ") },
+                    imit_seen.0,
+                    imit_seen.1 * 100.0
+                );
+                imit_seen.0 = 0;
+            }
             println!(
                 "         ván đủ: thắng bot {}/{} | phút 10: khai thác {:.0}, dân {:.1} | lên đời công cụ {:.0}% (phút {:.1}) | phá {:.0}, mất {:.0}",
                 fr.bot_wins,
