@@ -64,6 +64,11 @@ const HUD_H: f32 = 180.0;
 const MINIMAP_H: f32 = HUD_H - 16.0;
 const SEL_W: f32 = 320.0;
 
+/// Live watching: seconds over which the trainer's pace is measured, and how many seconds
+/// of it are kept in hand (its games stand still for 15 s or so while it learns).
+const LIVE_WINDOW: f32 = 90.0;
+const LIVE_BUFFER: f32 = 30.0;
+
 pub struct AoeApp {
     screen: AppScreen,
     lobby_config: GameConfig,
@@ -117,7 +122,11 @@ pub struct AoeApp {
     /// Live: the trainer's pace (game ticks per real second, smoothed) and when and at which
     /// tick its game last grew.
     live_rate: f32,
-    live_last: Option<(std::time::Instant, u64)>,
+    /// Live: (when, frames received in all so far) over the last `LIVE_WINDOW` seconds, the
+    /// frames of the current game received so far, and that total.
+    live_hist: std::collections::VecDeque<(std::time::Instant, f64)>,
+    live_prev: u64,
+    live_total: f64,
     /// `--replay`: the files' games, played in turn (empty when watching the trainer), the
     /// one playing, and a counter that gives each load a new id.
     watch_files: Vec<aoe_core::Replay>,
@@ -212,7 +221,9 @@ impl AoeApp {
             watch_env: watch.as_ref().map_or(0, |w| w.env),
             watch_live: watch.as_ref().is_some_and(|w| w.live && w.files.is_empty()),
             live_rate: 30.0,
-            live_last: None,
+            live_hist: std::collections::VecDeque::new(),
+            live_prev: 0,
+            live_total: 0.0,
             watch_latest: watch.as_ref().map(|w| {
                 if w.files.is_empty() { crate::watch::start_poller(w) } else { std::sync::Arc::new(std::sync::Mutex::new(None)) }
             }),
@@ -308,20 +319,24 @@ impl AoeApp {
                 if ticks > w.rep.ticks
                     && let Some(r) = latest.lock().unwrap().clone()
                 {
+                    // The trainer plays in bursts (its games stand still while it learns):
+                    // its pace is the mean over the last minute and more, pauses included.
                     let now = std::time::Instant::now();
-                    if let Some((t0, k0)) = self.live_last {
-                        let dt = now.duration_since(t0).as_secs_f32();
-                        if dt > 0.2 {
-                            let inst = ticks.saturating_sub(k0) as f32 / dt;
-                            self.live_rate = 0.7 * self.live_rate + 0.3 * inst;
-                        }
+                    self.live_total += ticks.saturating_sub(self.live_prev) as f64;
+                    self.live_prev = ticks;
+                    self.live_hist.push_back((now, self.live_total));
+                    while self.live_hist.len() > 2 && now.duration_since(self.live_hist[0].0).as_secs_f32() > LIVE_WINDOW {
+                        self.live_hist.pop_front();
                     }
-                    self.live_last = Some((now, ticks));
+                    let (t0, k0) = self.live_hist[0];
+                    let span = now.duration_since(t0).as_secs_f32();
+                    if span > 3.0 {
+                        self.live_rate = ((self.live_total - k0) as f32 / span).max(1.0);
+                    }
                     w.rep = r;
                 }
                 return;
             }
-            self.live_last = None;
         }
         let skip = !self.watch_files.is_empty() && self.watching.is_some() && ctx.input(|i| i.key_pressed(egui::Key::N));
         if let Some(w) = &mut self.watching
@@ -330,7 +345,8 @@ impl AoeApp {
         {
             w.done_for += raw_dt;
         }
-        let ready = self.watch_live || skip || self.watching.as_ref().is_none_or(|w| self.world.tick >= w.rep.ticks && w.done_for > 4.0);
+        // Live: the next game once this one is played to what was received.
+        let ready = skip || self.watch_live && self.watching.as_ref().is_none_or(|w| self.world.tick >= w.rep.ticks) || self.watching.as_ref().is_none_or(|w| self.world.tick >= w.rep.ticks && w.done_for > 4.0);
         if !ready {
             return;
         }
@@ -365,6 +381,7 @@ impl AoeApp {
             } else {
                 self.set_notice(rep.note.clone());
             }
+            self.live_prev = 0;
             self.watching = Some(crate::watch::Watching { rep, next: 0, diverged: None, done_for: 0.0 });
             self.director.reset();
         }
@@ -3241,20 +3258,21 @@ impl AoeApp {
                 && !self.paused
                 && self.world.tick < w.rep.ticks
             {
-                // Live: the trainer's pace, kept about 1.5 real seconds behind what it sent (it
-                // sends in bursts), a little faster when further behind, slower when closer.
+                // Live: the trainer's mean pace, kept `LIVE_BUFFER` real seconds behind what it
+                // sent (enough to ride out its pauses), a little faster when further behind,
+                // slower when closer.
                 if self.watch_live {
                     let lag = (w.rep.ticks - self.world.tick) as f32;
-                    let buffer = (self.live_rate * 1.5).max(60.0);
+                    let buffer = (self.live_rate * LIVE_BUFFER).max(60.0);
                     // Far behind (a game joined late): straight to the buffer.
-                    let jump = if lag > buffer * 6.0 { (lag - buffer) as u64 } else { 0 };
+                    let jump = if lag > buffer * 3.0 { (lag - buffer) as u64 } else { 0 };
                     for _ in 0..jump {
                         if let Err(t) = w.rep.step(&mut self.world, &mut w.next) {
                             w.diverged.get_or_insert(t);
                         }
                     }
                     let lag = (w.rep.ticks - self.world.tick) as f32;
-                    let rate = self.live_rate.max(30.0) + (lag - buffer) * 0.8;
+                    let rate = self.live_rate * (1.0 + 0.5 * ((lag - buffer) / buffer).clamp(-1.0, 1.0));
                     self.sim_accumulator += (raw_dt * rate.max(0.0)).min(lag);
                     let mut steps = 0;
                     while self.sim_accumulator >= 1.0 && steps < 4000 && self.world.tick < w.rep.ticks {

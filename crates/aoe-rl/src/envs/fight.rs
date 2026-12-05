@@ -4,7 +4,9 @@
 //! 0 draw, plus an economy reward kept as it comes (not paid back at the end): [`GATHER_SHAPE`]
 //! per 100 resources brought to a drop site, less the same for the enemy (zero-sum; or own
 //! gathering only, [`GATHER_VS_ENEMY`]), and a reward once each for the Tool and the Bronze Age
-//! ([`AGE_TOOL`], [`AGE_BRONZE`]); the result weighs [`WIN_WEIGHT`]. With a
+//! ([`AGE_TOOL`], [`AGE_BRONZE`]), a light one per 1% of the map explored ([`EXPLORE_SHAPE`],
+//! own only; weighed by age, [`ECO_WEIGHTS`]), the value of enemy units and buildings destroyed less own losses ([`KILL_SHAPE`]);
+//! the result weighs [`WIN_WEIGHT`]. With a
 //! discount below 1 (`train_fight --gamma`) it pays within a few game minutes.
 //!
 //! The policy commands each unit on its own (`docs/RL_DESIGN.md` §7.0g): `Hold`, `Move` to a
@@ -78,6 +80,74 @@ fn age_reward(w: &World, p: PlayerId) -> f32 {
     (age >= aoe_core::Age::Tool) as u8 as f32 * f(&AGE_TOOL) + (age >= aoe_core::Age::Bronze) as u8 as f32 * f(&AGE_BRONZE)
 }
 
+/// Full-game reward per 1% of the map newly explored (since the start), own only, kept;
+/// stored as `f32` bits (`train_fight --explore W`, default 0.01: light, to open the map).
+pub static EXPLORE_SHAPE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3c23_d70a); // 0.01
+
+/// Full-game reward per 100 of value (what they cost) of enemy units and buildings destroyed,
+/// less the same for the side's own losses (zero-sum), kept; stored as `f32` bits
+/// (`train_fight --kill W`, default 0.03). Farms (they run out) are left out.
+pub static KILL_SHAPE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3cf5c28f); // 0.03
+
+/// What a unit or building of `p` is worth when lost: its cost (farms, which run out, and
+/// artifacts are worth nothing).
+fn loss_value(w: &World, p: PlayerId, k: UnitKind) -> f32 {
+    if k == UnitKind::Farm || k.is_artifact() {
+        return 0.0;
+    }
+    let c = w.unit_cost(p, k);
+    c.food + c.wood + c.gold + c.stone
+}
+
+/// Full-game gathering weights by age (`ECO_WEIGHTS`): what a resource brought home is worth
+/// times `GATHER_SHAPE` per 100, by the age the side is in or researching (0 Stone, 1 Tool,
+/// 2 Bronze), and per resource (food, wood, gold, stone). Wood counts in full only up to
+/// `wood_cap` gathered in that age (enough for what the age needs), `over` after.
+#[derive(Clone, Copy, Debug)]
+pub struct EcoWeights {
+    pub w: [[f32; 4]; 3],
+    pub wood_cap: [f32; 3],
+    pub over: f32,
+}
+
+/// Stone Age: food, and wood enough for houses, Granary, Storage Pit, Barracks (350). Tool
+/// Age: food, wood for Market, Stable, farms, houses (750), a little gold. Bronze Age: food,
+/// wood, gold. Stone never (no walls or towers).
+pub static ECO_WEIGHTS: std::sync::RwLock<EcoWeights> = std::sync::RwLock::new(EcoWeights {
+    w: [[1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 0.2, 0.0], [1.0, 1.0, 1.0, 0.0]],
+    wood_cap: [350.0, 750.0, f32::INFINITY],
+    over: 0.1,
+});
+
+/// The age `p` gathers for: the one it is in, or the next once its research has started.
+fn eco_phase(w: &World, p: PlayerId) -> usize {
+    let pl = w.player(p);
+    let age = pl.researching_age.map_or(pl.age, |a| a.max(pl.age));
+    match age {
+        aoe_core::Age::Stone => 0,
+        aoe_core::Age::Tool => 1,
+        _ => 2,
+    }
+}
+
+/// What gathering `by_phase` (per age, per resource) is worth, before `GATHER_SHAPE`.
+fn eco_value(by_phase: &[[f32; 4]; 3]) -> f32 {
+    let ew = *ECO_WEIGHTS.read().unwrap();
+    let mut v = 0.0;
+    for (ph, got) in by_phase.iter().enumerate() {
+        for r in 0..4 {
+            let x = got[r];
+            v += if r == 1 {
+                let cap = ew.wood_cap[ph];
+                ew.w[ph][1] * x.min(cap) + ew.over * (x - cap).max(0.0)
+            } else {
+                ew.w[ph][r] * x
+            };
+        }
+    }
+    v
+}
+
 /// Resources `p` has brought to a drop site so far (counted at the drop, as the engine does).
 pub fn gathered(w: &World, p: PlayerId) -> f32 {
     let r = w.player(p).stats.gathered;
@@ -101,7 +171,11 @@ pub const EXTRA_F: usize = 8;
 pub const F: usize = F_BASE + EXTRA_F;
 pub const G: usize = 32;
 pub const CELLS: usize = G * G;
-pub const GC: usize = 8;
+/// Grid channels: own units, own buildings, enemy units, enemy buildings, trees, bushes and
+/// farms, explored, the asked unit, gold, stone, wildlife and carcasses (hunted meat), own
+/// drop sites for bush food (Granary, TC), own drop sites for wood/gold/stone/meat (Storage
+/// Pit, TC).
+pub const GC: usize = 13;
 /// Scalars: 24 base, the age (one-hot), the techs of `TECHS` (1 done, the part done while
 /// researching).
 pub const S: usize = 24 + 4 + TECHS.len();
@@ -431,6 +505,13 @@ pub struct Side {
     pub eco10: Option<(f32, f32)>,
     /// When the side reached the Tool Age (frame), in a full game.
     pub tool_at: Option<u64>,
+    /// Percent of the map explored: at the start and now (refreshed every game second).
+    pub explored: Option<(f32, f32)>,
+    /// Value lost so far: `[own, the enemy's]` (full games, refreshed every half second).
+    pub lost: [f32; 2],
+    /// Gathering weighed by age (`eco_value`): `[own, the enemy's]` (full games, refreshed
+    /// every half second).
+    pub eco: [f32; 2],
     pub verb_hist: [u32; N_VERBS],
     /// Units that took a step and are asked again as soon as they stand.
     stepped: HashSet<EntityId>,
@@ -465,6 +546,9 @@ impl Side {
             steps: 0,
             eco10: None,
             tool_at: None,
+            explored: None,
+            lost: [0.0; 2],
+            eco: [0.0; 2],
             verb_hist: [0; N_VERBS],
             stepped: HashSet::new(),
             demo_walk: None,
@@ -907,7 +991,7 @@ impl Side {
                 None => {}
             }
         }
-        // Grid: own units, own buildings, enemy units, enemy buildings, trees, food, explored, me.
+        // Grid: see `GC`.
         let g0 = S + P + K * F;
         let cell = |p: Vec2| world_to_cell(w.map.width, w.map.height, p);
         let mut put = |ch: usize, p: Vec2, v: f32| {
@@ -916,6 +1000,18 @@ impl Side {
         };
         for e in b.own_entities().iter().filter(|e| e.is_alive()) {
             put(if e.kind.is_building() { 1 } else { 0 }, e.pos, 0.25);
+            if e.is_completed {
+                match e.kind {
+                    UnitKind::Farm => put(5, e.pos, 0.5),
+                    UnitKind::Granary => put(11, e.pos, 1.0),
+                    UnitKind::StoragePit => put(12, e.pos, 1.0),
+                    UnitKind::TownCenter => {
+                        put(11, e.pos, 1.0);
+                        put(12, e.pos, 1.0);
+                    }
+                    _ => {}
+                }
+            }
         }
         for e in b.enemy_units().iter().filter(|e| !e.is_dying && e.hp > 0.0) {
             put(2, e.pos, 0.25);
@@ -926,11 +1022,16 @@ impl Side {
         for e in b.trees().iter().filter(|e| e.is_live_resource()) {
             put(4, e.pos, 0.05);
         }
-        for e in b.resources().iter().filter(|e| e.is_live_resource() && e.kind == UnitKind::BerryBush) {
-            put(5, e.pos, 0.2);
+        for e in b.resources().iter().filter(|e| e.is_live_resource()) {
+            match e.kind {
+                UnitKind::BerryBush => put(5, e.pos, 0.2),
+                UnitKind::GoldMine => put(8, e.pos, 0.25),
+                UnitKind::StoneMine => put(9, e.pos, 0.25),
+                _ => {}
+            }
         }
-        for e in b.wildlife().iter().filter(|e| e.is_live_wildlife()) {
-            put(5, e.pos, 0.2);
+        for e in b.wildlife().iter().filter(|e| e.is_live_wildlife() || (e.is_carcass && e.is_live_resource())) {
+            put(10, e.pos, 0.25);
         }
         put(7, at, 1.0);
         let (wi, hi) = (b.width, b.height);
@@ -1021,9 +1122,14 @@ impl Side {
         }
         let enemy = side_player(1 - (self.player.0 as usize - 1));
         let k = f32::from_bits(GATHER_SHAPE.load(std::sync::atomic::Ordering::Relaxed));
-        let mine = k * gathered(w, self.player) / 100.0 + age_reward(w, self.player);
-        let theirs = if GATHER_VS_ENEMY.load(std::sync::atomic::Ordering::Relaxed) { k * gathered(w, enemy) / 100.0 + age_reward(w, enemy) } else { 0.0 };
-        mine - theirs
+        let explore = f32::from_bits(EXPLORE_SHAPE.load(std::sync::atomic::Ordering::Relaxed));
+        let explored = self.explored.map_or(0.0, |(start, now)| (now - start).max(0.0));
+        let mine = k * self.eco[0] / 100.0 + age_reward(w, self.player) + explore * explored;
+        // Fighting: value destroyed less value lost (zero-sum whatever `GATHER_VS_ENEMY`).
+        let kill = f32::from_bits(KILL_SHAPE.load(std::sync::atomic::Ordering::Relaxed));
+        let fight = kill * (self.lost[1] - self.lost[0]) / 100.0;
+        let theirs = if GATHER_VS_ENEMY.load(std::sync::atomic::Ordering::Relaxed) { k * self.eco[1] / 100.0 + age_reward(w, enemy) } else { 0.0 };
+        mine - theirs + fight
     }
 
     /// Reward since the last call; the end part once the game is over. A lesson's shaping is
@@ -1067,6 +1173,14 @@ pub struct Game {
     /// A person's game played back (`demo_samples`): its orders move the world, the sides'
     /// answers are only read.
     demo: Option<Demo>,
+    /// Full games: the players' units and buildings alive at the last count (owner, value),
+    /// and the value each player has lost (by player id).
+    alive: HashMap<EntityId, (u8, f32)>,
+    lost: [f32; 3],
+    /// Full games, by player id: resources brought home at the last count, and those
+    /// gathered per age (`eco_phase`) and resource.
+    eco_last: [[f32; 4]; 3],
+    eco_by: [[[f32; 4]; 3]; 3],
 }
 
 /// A demonstration played back: the replay, the first command not played yet, the first
@@ -1233,7 +1347,7 @@ impl Game {
             })
             .collect();
         let bot = (opp == Opponent::Bot).then(|| ScriptedAi::new(side_player(1)));
-        let mut g = Game { w, seed, sides, bot, cur: 0, done: false, lesson, prof: [0.0; 7], stream: None, log: Vec::new(), rec: None, demo: None };
+        let mut g = Game { w, seed, sides, bot, cur: 0, done: false, lesson, prof: [0.0; 7], stream: None, log: Vec::new(), rec: None, demo: None, alive: HashMap::new(), lost: [0.0; 3], eco_last: [[0.0; 4]; 3], eco_by: [[[0.0; 4]; 3]; 3] };
         g.rec = Some(aoe_core::Replay::new(0, g.w.config.clone()));
         g.run();
         g
@@ -1245,7 +1359,7 @@ impl Game {
         side.lesson = lesson;
         side.demo_walk = Some(HashMap::new());
         let demo = Some(Demo { rep, next: 0, diverged: None });
-        let mut g = Game { w, seed: 0, sides: vec![side], bot: None, cur: 0, done: false, lesson, prof: [0.0; 7], stream: None, log: Vec::new(), rec: None, demo };
+        let mut g = Game { w, seed: 0, sides: vec![side], bot: None, cur: 0, done: false, lesson, prof: [0.0; 7], stream: None, log: Vec::new(), rec: None, demo, alive: HashMap::new(), lost: [0.0; 3], eco_last: [[0.0; 4]; 3], eco_by: [[[0.0; 4]; 3]; 3] };
         g.run();
         g
     }
@@ -1342,6 +1456,52 @@ impl Game {
     pub fn set_setup(&mut self, s: aoe_core::WorldSetup) {
         if let Some(r) = &mut self.rec {
             r.setup = Some(s);
+        }
+    }
+
+    /// Units and buildings of the players gone since the last count (dead, destroyed, or
+    /// converted): their value is added to their owner's losses, and the sides told.
+    fn count_losses(&mut self) {
+        let mut now = HashMap::with_capacity(self.alive.len() + 8);
+        for e in &self.w.entities {
+            let o = e.owner.0;
+            if !(o == 1 || o == 2) || e.is_dying() || e.hp <= 0.0 || e.is_carcass {
+                continue;
+            }
+            let v = match self.alive.get(&e.id) {
+                Some(&(po, v)) if po == o => v,
+                _ => loss_value(&self.w, e.owner, e.kind),
+            };
+            now.insert(e.id, (o, v));
+        }
+        for (id, (o, v)) in &self.alive {
+            if now.get(id).is_none_or(|&(no, _)| no != *o) {
+                self.lost[*o as usize] += v;
+            }
+        }
+        self.alive = now;
+        for side in &mut self.sides {
+            let me = side.player.0 as usize;
+            side.lost = [self.lost[me], self.lost[3 - me]];
+        }
+    }
+
+    /// Resources brought home since the last count, put to the age each player gathers for.
+    fn count_gathering(&mut self) {
+        for o in 1..=2usize {
+            let p = side_player(o - 1);
+            let g = self.w.player(p).stats.gathered;
+            let now = [g.food, g.wood, g.gold, g.stone];
+            let ph = eco_phase(&self.w, p);
+            for r in 0..4 {
+                self.eco_by[o][ph][r] += (now[r] - self.eco_last[o][r]).max(0.0);
+            }
+            self.eco_last[o] = now;
+        }
+        let v = [0.0, eco_value(&self.eco_by[1]), eco_value(&self.eco_by[2])];
+        for side in &mut self.sides {
+            let me = side.player.0 as usize;
+            side.eco = [v[me], v[3 - me]];
         }
     }
 
@@ -1463,7 +1623,13 @@ impl Game {
                         if side.tool_at.is_none() && self.w.player(side.player).age >= aoe_core::Age::Tool {
                             side.tool_at = Some(self.w.tick);
                         }
+                        let pct = 100.0 * (1.0 - side.belief.unexplored_fraction());
+                        side.explored = Some((side.explored.map_or(pct, |e| e.0), pct));
                     }
+                }
+                if self.w.tick % 15 == 0 || self.w.winner.is_some() {
+                    self.count_losses();
+                    self.count_gathering();
                 }
                 if self.w.tick == 10 * 60 * 30 {
                     for side in &mut self.sides {
@@ -1572,6 +1738,8 @@ struct FullGame {
     eco10: Option<(f32, f32)>,
     /// When it reached the Tool Age (frame).
     tool_at: Option<u64>,
+    /// Value lost: `[own, the enemy's]`.
+    lost: [f32; 2],
 }
 
 /// The last full games: wins against the bot (self-play wins and losses always balance), the
@@ -1584,6 +1752,9 @@ pub struct FullReport {
     /// Share of sides that reached the Tool Age, and its mean minute among them.
     pub tool_share: f32,
     pub tool_min: f32,
+    /// Mean value per game of enemy units and buildings destroyed, and of own lost.
+    pub killed: f32,
+    pub lost: f32,
 }
 
 /// Timing from [`AsyncFightEnv::collect`].
@@ -1597,7 +1768,7 @@ pub struct CollectStats {
 
 enum Msg {
     Ask { env: usize, side: usize, obs: Vec<f32>, mask: Vec<bool>, rew: Option<f32>, lesson: Lesson },
-    End { env: usize, side: usize, rew: f32, ep: Episode, verbs: [u32; N_VERBS], lesson: Lesson, bot: bool, eco10: Option<(f32, f32)>, tool_at: Option<u64> },
+    End { env: usize, side: usize, rew: f32, ep: Episode, verbs: [u32; N_VERBS], lesson: Lesson, bot: bool, eco10: Option<(f32, f32)>, tool_at: Option<u64>, lost: [f32; 2] },
 }
 
 struct Open {
@@ -1722,7 +1893,7 @@ impl AsyncFightEnv {
                     if g.done {
                         for s in 0..g.sides.len() {
                             let rew = g.end_reward(s);
-                            let msg = Msg::End { env, side: s, rew, ep: g.episode(s), verbs: g.sides[s].verb_hist, lesson: g.lesson, bot: g.bot.is_some(), eco10: g.sides[s].eco10, tool_at: g.sides[s].tool_at };
+                            let msg = Msg::End { env, side: s, rew, ep: g.episode(s), verbs: g.sides[s].verb_hist, lesson: g.lesson, bot: g.bot.is_some(), eco10: g.sides[s].eco10, tool_at: g.sides[s].tool_at, lost: g.sides[s].lost };
                             if req.send(msg).is_err() {
                                 return;
                             }
@@ -1780,6 +1951,8 @@ impl AsyncFightEnv {
             vils10: eco.iter().map(|e| e.1).sum::<f32>() / n,
             tool_share: tool.len() as f32 / self.full_games.len().max(1) as f32,
             tool_min: tool.iter().sum::<u64>() as f32 / tool.len().max(1) as f32 / 1800.0,
+            killed: self.full_games.iter().map(|g| g.lost[1]).sum::<f32>() / self.full_games.len().max(1) as f32,
+            lost: self.full_games.iter().map(|g| g.lost[0]).sum::<f32>() / self.full_games.len().max(1) as f32,
         }
     }
 
@@ -1792,7 +1965,7 @@ impl AsyncFightEnv {
                 }
                 Some(Ask { env, side, lesson, obs, mask })
             }
-            Msg::End { env, side, rew, ep, verbs, lesson, bot, eco10, tool_at } => {
+            Msg::End { env, side, rew, ep, verbs, lesson, bot, eco10, tool_at, lost } => {
                 if let Some(o) = self.open[env * SIDES + side].take() {
                     buf[env * SIDES + side].push(o, rew, true);
                     *n += 1;
@@ -1802,7 +1975,7 @@ impl AsyncFightEnv {
                 }
                 self.curriculum.lock().unwrap().record(lesson, ep.ret);
                 if lesson == Lesson::Full {
-                    self.full_games.push_back(FullGame { bot, result: ep.ret, eco10, tool_at });
+                    self.full_games.push_back(FullGame { bot, result: ep.ret, eco10, tool_at, lost });
                     if self.full_games.len() > 100 {
                         self.full_games.pop_front();
                     }
@@ -2389,6 +2562,7 @@ mod tests {
             }
             if step == 10 {
                 g.w.player_mut(side_player(0)).stats.gathered.food += 300.0;
+                g.count_gathering();
             }
             if step == 20 {
                 g.w.player_mut(side_player(0)).age = aoe_core::Age::Tool;
@@ -2401,14 +2575,65 @@ mod tests {
             side.result = Some(if side.player == side_player(0) { win_reward(g.w.tick) } else { -1.0 });
         }
         g.done = true;
+        g.count_gathering();
         let phi_t: Vec<f32> = g.sides.iter().map(|sd| sd.phi(&g.w)).collect();
-        // 300 food (0.15) and the Tool Age (1.0), less the enemy's nothing.
-        assert!((phi_t[0] - 1.15).abs() < 1e-3 && (phi_t[0] + phi_t[1]).abs() < 1e-4, "zero-sum lead {phi_t:?}");
+        // Less the exploration (own only, not zero-sum): 300 food (0.15) and the Tool Age
+        // (1.0), less the enemy's nothing.
+        let k = f32::from_bits(EXPLORE_SHAPE.load(std::sync::atomic::Ordering::Relaxed));
+        let lead: Vec<f32> = g.sides.iter().zip(&phi_t).map(|(sd, p)| p - k * sd.explored.map_or(0.0, |(a, b)| (b - a).max(0.0))).collect();
+        assert!((lead[0] - 1.15).abs() < 1e-3 && (lead[0] + lead[1]).abs() < 1e-4, "zero-sum lead {lead:?}");
         for s in 0..g.sides.len() {
             total_r[s] += g.end_reward(s);
             let expected = g.sides[s].result.unwrap() + phi_t[s] - phi0[s].unwrap();
             assert!((total_r[s] - expected).abs() < 1e-4, "side {s}: {} vs {expected}", total_r[s]);
         }
+    }
+
+    /// Gathering weighed by age: Stone Age wood counts in full up to its cap, gold not at
+    /// all; once the Tool Age research starts, Tool Age weights.
+    #[test]
+    fn gathering_is_weighed_by_age() {
+        let mut g = Game::new(start(4, None), 4, Opponent::Policy);
+        let p = side_player(0);
+        let ew = *ECO_WEIGHTS.read().unwrap();
+        {
+            let st = &mut g.w.player_mut(p).stats.gathered;
+            st.food += 100.0;
+            st.wood += ew.wood_cap[0] + 100.0;
+            st.gold += 100.0;
+        }
+        g.count_gathering();
+        let stone = 100.0 + ew.wood_cap[0] + ew.over * 100.0;
+        assert!((g.sides[0].eco[0] - stone).abs() < 1e-3, "{:?}", g.sides[0].eco);
+        assert_eq!(g.sides[1].eco, [0.0, g.sides[0].eco[0]]);
+        g.w.player_mut(p).researching_age = Some(aoe_core::Age::Tool);
+        g.w.player_mut(p).stats.gathered.wood += 100.0;
+        g.w.player_mut(p).stats.gathered.gold += 100.0;
+        g.count_gathering();
+        let tool = 100.0 * ew.w[1][1] + 100.0 * ew.w[1][2];
+        assert!((g.sides[0].eco[0] - stone - tool).abs() < 1e-3, "{:?}", g.sides[0].eco);
+    }
+
+    /// A villager of P2 killed: P1 gains its value times `KILL_SHAPE`, P2 loses as much.
+    #[test]
+    fn killing_pays_the_value_destroyed_zero_sum() {
+        let mut g = Game::new(start(4, None), 4, Opponent::Policy);
+        g.count_losses();
+        let phi0: Vec<f32> = g.sides.iter().map(|sd| sd.phi(&g.w)).collect();
+        let (p2, k) = (side_player(1), f32::from_bits(KILL_SHAPE.load(std::sync::atomic::Ordering::Relaxed)));
+        let v = g.w.entities.iter().position(|e| e.owner == p2 && e.kind == UnitKind::Villager).unwrap();
+        let value = loss_value(&g.w, p2, UnitKind::Villager);
+        assert!(value > 0.0);
+        g.w.entities[v].hp = 0.0;
+        g.w.entities[v].state = EntityState::Dying;
+        g.count_losses();
+        assert_eq!(g.sides[0].lost, [0.0, value]);
+        assert_eq!(g.sides[1].lost, [value, 0.0]);
+        let d: Vec<f32> = g.sides.iter().zip(&phi0).map(|(sd, p)| sd.phi(&g.w) - p).collect();
+        assert!((d[0] - k * value / 100.0).abs() < 1e-5 && (d[0] + d[1]).abs() < 1e-5, "{d:?}");
+        // Counted once.
+        g.count_losses();
+        assert_eq!(g.sides[0].lost, [0.0, value]);
     }
 
     #[test]

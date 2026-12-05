@@ -18,6 +18,13 @@
 //!   zero-sum) or own gathering only (0: the economy stage, the sides do not fight yet).
 //! - `--age-tool A`, `--age-bronze B`: full-game reward, kept, when the Tool / Bronze Age is
 //!   done (default 1 and 1.5; 1 is the reward of 2000 resources gathered at `--gather 0.05`).
+//! - `--explore W`: full-game reward per 1% of the map newly explored, own only, kept (default
+//!   0.01: the whole map opened pays 1, as the Tool Age).
+//! - `--wood-cap1 N`, `--wood-cap2 N`: wood counted in full in the Stone / Tool Age (350,
+//!   750), `--wood-over W` after (0.1); `--gold2 W`: gold in the Tool Age (0.2). The age
+//!   counted is the next one once its research has started.
+//! - `--kill W`: full-game reward per 100 of value (cost) of enemy units and buildings
+//!   destroyed less own losses, kept (default 0.03).
 //! - `--win W`: weight of the full game's result in the reward (default 1; 0: economy only).
 //!   The win/loss statistics are not scaled.
 //! - `--gamma G`: discount per decision (default 0.997, ~330 decisions, a few game minutes):
@@ -78,6 +85,20 @@ fn main() {
     aoe_rl::envs::fight::AGE_TOOL.store(age_tool.to_bits(), std::sync::atomic::Ordering::Relaxed);
     aoe_rl::envs::fight::AGE_BRONZE.store(age_bronze.to_bits(), std::sync::atomic::Ordering::Relaxed);
     println!("age reward: Tool {age_tool}, Bronze {age_bronze}");
+    let explore: f32 = arg(&args, "--explore", 0.01);
+    aoe_rl::envs::fight::EXPLORE_SHAPE.store(explore.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    println!("exploration reward {explore} per 1% of the map");
+    {
+        let mut ew = aoe_rl::envs::fight::ECO_WEIGHTS.write().unwrap();
+        ew.wood_cap[0] = arg(&args, "--wood-cap1", ew.wood_cap[0]);
+        ew.wood_cap[1] = arg(&args, "--wood-cap2", ew.wood_cap[1]);
+        ew.over = arg(&args, "--wood-over", ew.over);
+        ew.w[1][2] = arg(&args, "--gold2", ew.w[1][2]);
+        println!("gathering by age (food, wood, gold, stone): {:?}, wood counted in full up to {:?} then × {}", ew.w, ew.wood_cap, ew.over);
+    }
+    let kill: f32 = arg(&args, "--kill", 0.03);
+    aoe_rl::envs::fight::KILL_SHAPE.store(kill.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    println!("fight reward {kill} per 100 of value destroyed less value lost");
     let win_w: f32 = arg(&args, "--win", 1.0);
     aoe_rl::envs::fight::WIN_WEIGHT.store(win_w.to_bits(), std::sync::atomic::Ordering::Relaxed);
     println!("result × {win_w}: win 1 + {fast_bonus} × max(0, 1 − minutes / {fast_min}), loss −1");
@@ -197,7 +218,7 @@ fn main() {
     let target = n_envs * ppo.cfg.n_steps;
     let mut csv = std::fs::File::create(&csv_out).unwrap();
     let lesson_cols: Vec<String> = LESSONS.iter().filter(|l| **l != Lesson::Full).map(|l| format!("{l:?}").to_lowercase()).collect();
-    writeln!(csv, "update,samples,secs,games,win50,loss50,draw50,len50,bot_games,bot_wins,gathered10,vils10,tool_share,tool_min,entropy,approx_kl,clip_frac,explained_var,{}", lesson_cols.join(",")).unwrap();
+    writeln!(csv, "update,samples,secs,games,win50,loss50,draw50,len50,bot_games,bot_wins,gathered10,vils10,tool_share,tool_min,killed,lost,entropy,approx_kl,clip_frac,explained_var,{}", lesson_cols.join(",")).unwrap();
     let mut eps: Vec<Episode> = Vec::new();
     let t0 = Instant::now();
     let (mut samples, mut upd) = (0usize, 0usize);
@@ -225,7 +246,7 @@ fn main() {
         };
         writeln!(
             csv,
-            "{upd},{samples},{:.0},{},{win:.3},{loss:.3},{draw:.3},{len:.2},{},{},{:.0},{:.1},{:.3},{:.2},{:.4},{:.5},{:.4},{:.4},{}",
+            "{upd},{samples},{:.0},{},{win:.3},{loss:.3},{draw:.3},{len:.2},{},{},{:.0},{:.1},{:.3},{:.2},{:.0},{:.0},{:.4},{:.5},{:.4},{:.4},{}",
             t0.elapsed().as_secs_f64(),
             eps.len(),
             fr.bot_games,
@@ -234,6 +255,8 @@ fn main() {
             fr.vils10,
             fr.tool_share,
             fr.tool_min,
+            fr.killed,
+            fr.lost,
             st.entropy,
             st.approx_kl,
             st.clip_frac,
@@ -265,13 +288,15 @@ fn main() {
             );
             println!("         bài tập: {lesson_report}");
             println!(
-                "         ván đủ: thắng bot {}/{} | phút 10: khai thác {:.0}, dân {:.1} | lên đời công cụ {:.0}% (phút {:.1})",
+                "         ván đủ: thắng bot {}/{} | phút 10: khai thác {:.0}, dân {:.1} | lên đời công cụ {:.0}% (phút {:.1}) | phá {:.0}, mất {:.0}",
                 fr.bot_wins,
                 fr.bot_games,
                 fr.gathered10,
                 fr.vils10,
                 fr.tool_share * 100.0,
-                fr.tool_min
+                fr.tool_min,
+                fr.killed,
+                fr.lost
             );
         }
         if eval_job.as_ref().is_some_and(|j| j.0.is_finished()) {

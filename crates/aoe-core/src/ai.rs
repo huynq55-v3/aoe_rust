@@ -156,6 +156,9 @@ impl ScriptedAi {
                             target: tid,
                         },
                     ));
+                } else if let Some(to) = nearest_unexplored(world, self.player, vpos, vid.0 as f32 * 2.399) {
+                    // Nothing known to gather: go and look (each villager its own way).
+                    cmds.push((self.player, Command::Move { units: vec![vid], target: to }));
                 }
             }
         }
@@ -284,6 +287,23 @@ impl ScriptedAi {
 
         cmds
     }
+}
+
+/// The nearest walkable unexplored tile around `from` (rings 6 to 60 tiles out), each ring
+/// searched from angle `start` (radians) so that villagers sent to look spread out.
+fn nearest_unexplored(world: &World, player: PlayerId, from: Vec2, start: f32) -> Option<Vec2> {
+    for r in (6..=60).step_by(3) {
+        let n = (r * 2).max(12);
+        for k in 0..n {
+            let a = start + k as f32 * std::f32::consts::TAU / n as f32;
+            let p = from + Vec2::new(a.cos(), a.sin()) * r as f32;
+            let (x, y) = (p.x as i32, p.y as i32);
+            if world.map.is_walkable(x, y) && world.fog.state_at(player, x, y) == crate::fog::FogState::Unexplored {
+                return Some(Vec2::new(x as f32 + 0.5, y as f32 + 0.5));
+            }
+        }
+    }
+    None
 }
 
 /// The closest resource of `kinds` within `max_dist` that `player` has explored: the bot does
