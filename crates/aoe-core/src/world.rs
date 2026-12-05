@@ -367,6 +367,10 @@ pub struct PlayerState {
     pub score: crate::score::Score,
 }
 
+/// Trips from a resource to its drop site shorter than this (tiles) count in
+/// `PlayerStats::short_trips`.
+pub const SHORT_TRIP: f32 = 10.0;
+
 /// Per-player counters (RL rewards / evaluation). Not part of the original game; game
 /// logic never reads them. "Value" is the victim's resource cost (food+wood+gold+stone).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -389,6 +393,10 @@ pub struct PlayerStats {
     pub converted_value: f32,
     /// Resources delivered to a drop site.
     pub gathered: Resources,
+    /// Short trips: per delivery, the amount times how much less than `SHORT_TRIP` tiles the
+    /// drop site lies from where it was gathered (0 from that far or more), per resource.
+    #[serde(default)]
+    pub short_trips: Resources,
     /// Tribute paid (fee included) and received.
     #[serde(default)]
     pub tribute_sent: Resources,
@@ -4144,6 +4152,8 @@ impl World {
                             let amt = self.entities[idx].carry_amount;
                             self.player_mut(owner).resources.add(rt, amt);
                             self.player_mut(owner).stats.gathered.add(rt, amt);
+                            let short = (SHORT_TRIP - dpos.distance(res_pos)).max(0.0);
+                            self.player_mut(owner).stats.short_trips.add(rt, amt * short);
                         }
                         self.entities[idx].carry_amount = 0.0;
                         self.entities[idx].carry_type = None;

@@ -148,6 +148,18 @@ fn eco_value(by_phase: &[[f32; 4]; 3]) -> f32 {
     v
 }
 
+/// Full-game reward per 1000 of short trips (`stats.short_trips`: amount brought home times
+/// how much less than 10 tiles it was carried), weighed by age and resource like the
+/// gathering (`ECO_WEIGHTS`, without the wood cap), kept, less the enemy's with
+/// `GATHER_VS_ENEMY`; stored as `f32` bits (`train_fight --drop W`, default 0.05).
+pub static DROP_SHAPE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3d4c_cccd); // 0.05
+
+/// What short trips `by_phase` (per age, per resource) are worth, before `DROP_SHAPE`.
+fn trips_value(by_phase: &[[f32; 4]; 3]) -> f32 {
+    let ew = *ECO_WEIGHTS.read().unwrap();
+    by_phase.iter().enumerate().map(|(ph, got)| (0..4).map(|r| ew.w[ph][r] * got[r]).sum::<f32>()).sum()
+}
+
 /// Resources `p` has brought to a drop site so far (counted at the drop, as the engine does).
 pub fn gathered(w: &World, p: PlayerId) -> f32 {
     let r = w.player(p).stats.gathered;
@@ -512,6 +524,8 @@ pub struct Side {
     /// Gathering weighed by age (`eco_value`): `[own, the enemy's]` (full games, refreshed
     /// every half second).
     pub eco: [f32; 2],
+    /// Short trips weighed by age (`trips_value`): `[own, the enemy's]`.
+    pub trips: [f32; 2],
     pub verb_hist: [u32; N_VERBS],
     /// Units that took a step and are asked again as soon as they stand.
     stepped: HashSet<EntityId>,
@@ -549,6 +563,7 @@ impl Side {
             explored: None,
             lost: [0.0; 2],
             eco: [0.0; 2],
+            trips: [0.0; 2],
             verb_hist: [0; N_VERBS],
             stepped: HashSet::new(),
             demo_walk: None,
@@ -580,7 +595,8 @@ impl Side {
                     if self.hunting(e.id) {
                         continue;
                     }
-                    let idle = matches!(e.state, EntityState::Idle);
+                    // A gatherer waiting with nothing left nearby stands as an idle one does.
+                    let idle = matches!(e.state, EntityState::Idle) || e.searching;
                     if let Some(walk) = &mut self.demo_walk
                         && matches!(e.state, EntityState::Move(_) | EntityState::AttackMove(_))
                     {
@@ -601,7 +617,12 @@ impl Side {
                         ask.push((e.id, Why::Idle));
                     } else if !idle && (dropped || hit && since(&self.asked, e.id, HIT_AGAIN)) {
                         ask.push((e.id, Why::Reask));
-                    } else if !idle && since(&self.asked, e.id, if e.kind == UnitKind::Villager { VIL_AGAIN } else { MIL_AGAIN }) {
+                    } else if !idle
+                        // A builder is not asked again while it builds or repairs (asked when it
+                        // stands done, or is hit): a player leaves a builder to its work.
+                        && !matches!(e.state, EntityState::Build(_))
+                        && since(&self.asked, e.id, if e.kind == UnitKind::Villager { VIL_AGAIN } else { MIL_AGAIN })
+                    {
                         ask.push((e.id, Why::Reask));
                     }
                 }
@@ -625,6 +646,24 @@ impl Side {
         for (id, why) in ask {
             self.push(id, why);
         }
+    }
+
+    /// The stock less what the orders given this frame (not yet carried out) will pay.
+    fn spendable(&self, w: &World) -> aoe_core::Resources {
+        let mut r = self.belief.resources_stock;
+        for (_, c) in &self.cmds {
+            let cost = match c {
+                Command::Build { kind, .. } => w.unit_cost(self.player, *kind),
+                Command::Train { kind, .. } => w.unit_cost(self.player, *kind),
+                Command::Research { tech, .. } => w.tech_cost(*tech as usize),
+                _ => continue,
+            };
+            r.food -= cost.food;
+            r.wood -= cost.wood;
+            r.gold -= cost.gold;
+            r.stone -= cost.stone;
+        }
+        r
     }
 
     fn own_drops(&self) -> Vec<Vec2> {
@@ -773,7 +812,7 @@ impl Side {
                 }
                 let can = w.trainable_at(self.player, k);
                 for (i, &u) in TRAIN_KINDS.iter().enumerate() {
-                    m[TRAIN_BASE + i] = room && can.contains(&u) && self.belief.resources_stock.can_afford(w.unit_cost(self.player, u));
+                    m[TRAIN_BASE + i] = room && can.contains(&u) && self.spendable(w).can_afford(w.unit_cost(self.player, u));
                 }
                 // Without a DAT tech tree there is nothing to research.
                 if w.has_tech_tree() {
@@ -808,7 +847,10 @@ impl Side {
                     for i in 0..BUILD_KINDS.len() {
                         let off = N_VERBS + K + (i + 1) * CELLS;
                         m[off..off + CELLS].copy_from_slice(&self.build_masks[i]);
-                        m[BUILD_BASE + i] = self.build_masks[i].iter().any(|&x| x);
+                        // Less what this side's orders of this frame will pay (two villagers
+                        // asked in the same frame must not both spend the same wood).
+                        m[BUILD_BASE + i] = self.build_masks[i].iter().any(|&x| x)
+                            && self.spendable(w).can_afford(w.unit_cost(self.player, BUILD_KINDS[i]));
                     }
                     if GAZELLE_SCRIPT {
                         let (r, h) = self.gazelle_option();
@@ -1124,11 +1166,12 @@ impl Side {
         let k = f32::from_bits(GATHER_SHAPE.load(std::sync::atomic::Ordering::Relaxed));
         let explore = f32::from_bits(EXPLORE_SHAPE.load(std::sync::atomic::Ordering::Relaxed));
         let explored = self.explored.map_or(0.0, |(start, now)| (now - start).max(0.0));
-        let mine = k * self.eco[0] / 100.0 + age_reward(w, self.player) + explore * explored;
+        let kd = f32::from_bits(DROP_SHAPE.load(std::sync::atomic::Ordering::Relaxed));
+        let mine = k * self.eco[0] / 100.0 + kd * self.trips[0] / 1000.0 + age_reward(w, self.player) + explore * explored;
         // Fighting: value destroyed less value lost (zero-sum whatever `GATHER_VS_ENEMY`).
         let kill = f32::from_bits(KILL_SHAPE.load(std::sync::atomic::Ordering::Relaxed));
         let fight = kill * (self.lost[1] - self.lost[0]) / 100.0;
-        let theirs = if GATHER_VS_ENEMY.load(std::sync::atomic::Ordering::Relaxed) { k * self.eco[1] / 100.0 + age_reward(w, enemy) } else { 0.0 };
+        let theirs = if GATHER_VS_ENEMY.load(std::sync::atomic::Ordering::Relaxed) { k * self.eco[1] / 100.0 + kd * self.trips[1] / 1000.0 + age_reward(w, enemy) } else { 0.0 };
         mine - theirs + fight
     }
 
@@ -1181,6 +1224,9 @@ pub struct Game {
     /// gathered per age (`eco_phase`) and resource.
     eco_last: [[f32; 4]; 3],
     eco_by: [[[f32; 4]; 3]; 3],
+    /// The same for short trips.
+    trip_last: [[f32; 4]; 3],
+    trip_by: [[[f32; 4]; 3]; 3],
 }
 
 /// A demonstration played back: the replay, the first command not played yet, the first
@@ -1347,7 +1393,7 @@ impl Game {
             })
             .collect();
         let bot = (opp == Opponent::Bot).then(|| ScriptedAi::new(side_player(1)));
-        let mut g = Game { w, seed, sides, bot, cur: 0, done: false, lesson, prof: [0.0; 7], stream: None, log: Vec::new(), rec: None, demo: None, alive: HashMap::new(), lost: [0.0; 3], eco_last: [[0.0; 4]; 3], eco_by: [[[0.0; 4]; 3]; 3] };
+        let mut g = Game { w, seed, sides, bot, cur: 0, done: false, lesson, prof: [0.0; 7], stream: None, log: Vec::new(), rec: None, demo: None, alive: HashMap::new(), lost: [0.0; 3], eco_last: [[0.0; 4]; 3], eco_by: [[[0.0; 4]; 3]; 3], trip_last: [[0.0; 4]; 3], trip_by: [[[0.0; 4]; 3]; 3] };
         g.rec = Some(aoe_core::Replay::new(0, g.w.config.clone()));
         g.run();
         g
@@ -1359,7 +1405,7 @@ impl Game {
         side.lesson = lesson;
         side.demo_walk = Some(HashMap::new());
         let demo = Some(Demo { rep, next: 0, diverged: None });
-        let mut g = Game { w, seed: 0, sides: vec![side], bot: None, cur: 0, done: false, lesson, prof: [0.0; 7], stream: None, log: Vec::new(), rec: None, demo, alive: HashMap::new(), lost: [0.0; 3], eco_last: [[0.0; 4]; 3], eco_by: [[[0.0; 4]; 3]; 3] };
+        let mut g = Game { w, seed: 0, sides: vec![side], bot: None, cur: 0, done: false, lesson, prof: [0.0; 7], stream: None, log: Vec::new(), rec: None, demo, alive: HashMap::new(), lost: [0.0; 3], eco_last: [[0.0; 4]; 3], eco_by: [[[0.0; 4]; 3]; 3], trip_last: [[0.0; 4]; 3], trip_by: [[[0.0; 4]; 3]; 3] };
         g.run();
         g
     }
@@ -1497,11 +1543,19 @@ impl Game {
                 self.eco_by[o][ph][r] += (now[r] - self.eco_last[o][r]).max(0.0);
             }
             self.eco_last[o] = now;
+            let t = self.w.player(p).stats.short_trips;
+            let now = [t.food, t.wood, t.gold, t.stone];
+            for r in 0..4 {
+                self.trip_by[o][ph][r] += (now[r] - self.trip_last[o][r]).max(0.0);
+            }
+            self.trip_last[o] = now;
         }
         let v = [0.0, eco_value(&self.eco_by[1]), eco_value(&self.eco_by[2])];
+        let t = [0.0, trips_value(&self.trip_by[1]), trips_value(&self.trip_by[2])];
         for side in &mut self.sides {
             let me = side.player.0 as usize;
             side.eco = [v[me], v[3 - me]];
+            side.trips = [t[me], t[3 - me]];
         }
     }
 
@@ -2786,5 +2840,42 @@ mod bench {
                 eprintln!("b={b}: {:.1} ms/call", t.elapsed().as_secs_f64() * 200.0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod builders_left_alone {
+    use super::*;
+    /// A villager building is never asked again for no reason (only once done, or when hit).
+    #[test]
+    fn builders_are_not_asked_again_while_building() {
+        let mut g = Game::new(start(5, None), 5, Opponent::Policy);
+        let mut rng = Rng::new(3);
+        let (mut o, mut m) = (vec![0.0; OBS], vec![false; MASK]);
+        let (mut asked_building, mut built) = (0, 0);
+        while !g.done && g.w.tick < 30 * 60 * 6 {
+            g.ask_reward();
+            g.obs(&mut o, &mut m);
+            let s = g.cur;
+            let (id, why) = { let q = g.sides[s].q.as_ref().unwrap(); (q.0, q.1) };
+            if why == Why::Reask && g.sides[s].belief.own_entity(id).is_some_and(|e| matches!(e.state, EntityState::Build(_))) && g.w.entity(id).is_some_and(|e| e.hp >= e.max_hp) {
+                asked_building += 1;
+            }
+            // Build a House whenever one may be built, else keep at work, else at random.
+            let h = BUILD_BASE + BUILD_KINDS.iter().position(|&k| k == UnitKind::House).unwrap();
+            let a = if m[h] {
+                built += 1;
+                let off = N_VERBS + K + (1 + h - BUILD_BASE) * CELLS;
+                UnitAction { verb: h, slot: 0, cell: (0..CELLS).find(|&c| m[off + c]).unwrap() }
+            } else if m[Verb::Keep as usize] {
+                UnitAction { verb: Verb::Keep as usize, ..Default::default() }
+            } else {
+                let v: Vec<usize> = (0..N_VERBS).filter(|&v| m[v] && !heads().pointer[v] && heads().cell[v].is_none()).collect();
+                UnitAction { verb: v[rng.below(v.len())], ..Default::default() }
+            };
+            g.act(a);
+        }
+        assert!(built > 0);
+        assert_eq!(asked_building, 0);
     }
 }

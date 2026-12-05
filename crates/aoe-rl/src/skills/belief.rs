@@ -69,6 +69,9 @@ pub struct OwnEntity {
     pub carry_from_hunt: bool,
     pub state: EntityState,
     pub train_queue_len: usize,
+    /// A gatherer with nothing left nearby, waiting to look again (`act_gath.cpp` state 3:
+    /// stands for 10 s at a time): as good as idle.
+    pub searching: bool,
 }
 
 impl OwnEntity {
@@ -405,6 +408,7 @@ impl Belief {
                     carry_from_hunt: e.carry_from_hunt,
                     state: e.state.clone(),
                     train_queue_len: e.train_queue.len(),
+                    searching: matches!(e.state, EntityState::Gather { .. }) && e.gather_phase == aoe_core::GatherPhase::Searching,
                 });
                 continue;
             }

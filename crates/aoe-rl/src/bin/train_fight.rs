@@ -23,6 +23,8 @@
 //! - `--wood-cap1 N`, `--wood-cap2 N`: wood counted in full in the Stone / Tool Age (350,
 //!   750), `--wood-over W` after (0.1); `--gold2 W`: gold in the Tool Age (0.2). The age
 //!   counted is the next one once its research has started.
+//! - `--drop W`: full-game reward per 1000 of short trips (amount brought home × how much
+//!   less than 10 tiles it was carried, weighed by age like the gathering), kept (default 0.05).
 //! - `--kill W`: full-game reward per 100 of value (cost) of enemy units and buildings
 //!   destroyed less own losses, kept (default 0.03).
 //! - `--win W`: weight of the full game's result in the reward (default 1; 0: economy only).
@@ -96,6 +98,9 @@ fn main() {
         ew.w[1][2] = arg(&args, "--gold2", ew.w[1][2]);
         println!("gathering by age (food, wood, gold, stone): {:?}, wood counted in full up to {:?} then × {}", ew.w, ew.wood_cap, ew.over);
     }
+    let drop: f32 = arg(&args, "--drop", 0.05);
+    aoe_rl::envs::fight::DROP_SHAPE.store(drop.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    println!("short trip reward {drop} per 1000 of amount × (10 − tiles carried), weighed by age like the gathering");
     let kill: f32 = arg(&args, "--kill", 0.03);
     aoe_rl::envs::fight::KILL_SHAPE.store(kill.to_bits(), std::sync::atomic::Ordering::Relaxed);
     println!("fight reward {kill} per 100 of value destroyed less value lost");
